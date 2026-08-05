@@ -3,6 +3,24 @@ import Testing
 @testable import KnopoCore
 
 @Suite struct SemanticIndexTests {
+
+    /// The scan keeps a running top-N instead of sorting every stored vector, so
+    /// its ordering and tie-breaking are worth pinning down directly.
+    @Test func runningTopScoresOrdersByScoreThenID() {
+        var top = TopScores(limit: 3)
+        for (id, score) in [("d", 0.1), ("a", 0.9), ("c", 0.5), ("b", 0.9), ("e", 0.7)] {
+            top.offer(id: id, score: Float(score))
+        }
+        expectEqual(top.sorted().map(\.id), ["a", "b", "e"])   // ties: id ascending
+        expectEqual(top.count, 3)
+
+        // Fewer offers than the limit still come back sorted.
+        var small = TopScores(limit: 5)
+        small.offer(id: "y", score: 0.2)
+        small.offer(id: "x", score: 0.8)
+        expectEqual(small.sorted().map(\.id), ["x", "y"])
+    }
+
     private let model = "test-model-v1"
 
     @Test func cosineAndNearestAreDeterministic() {

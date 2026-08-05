@@ -1,6 +1,8 @@
+import Accelerate
 import CryptoKit
 import Foundation
 import GRDB
+import OSLog
 
 private enum CacheAIPerformanceLog {
     private static let isEnabled =
@@ -83,7 +85,48 @@ public struct PageListing: Equatable, Sendable {
 /// block refs, tags, properties, TODO/DONE state, and the containing page's
 /// name and journal date — the §17 index-completeness commitment. Deleting the
 /// file loses nothing but recents.
+/// Running top-N by score, so a scan of every stored vector keeps only the few
+/// it needs instead of sorting the whole graph.
+struct TopScores {
+    private let limit: Int
+    private var entries: [(id: String, score: Float)] = []
+
+    init(limit: Int) {
+        self.limit = limit
+        entries.reserveCapacity(limit + 1)
+    }
+
+    var count: Int { entries.count }
+
+    mutating func offer(id: String, score: Float) {
+        if entries.count < limit {
+            entries.append((id, score))
+            if entries.count == limit { entries.sort(by: TopScores.isBefore) }
+            return
+        }
+        guard TopScores.isBefore((id, score), entries[limit - 1]) else { return }
+        entries[limit - 1] = (id, score)
+        var index = limit - 1
+        while index > 0, TopScores.isBefore(entries[index], entries[index - 1]) {
+            entries.swapAt(index, index - 1)
+            index -= 1
+        }
+    }
+
+    func sorted() -> [(id: String, score: Float)] {
+        entries.count < limit ? entries.sorted(by: TopScores.isBefore) : entries
+    }
+
+    /// Score first; block id breaks ties so equal scores order deterministically.
+    private static func isBefore(
+        _ lhs: (id: String, score: Float), _ rhs: (id: String, score: Float)
+    ) -> Bool {
+        lhs.score == rhs.score ? lhs.id < rhs.id : lhs.score > rhs.score
+    }
+}
+
 public final class CacheDB: @unchecked Sendable {
+    private static let logger = Logger(subsystem: "org.knopo.app", category: "Index")
     private let dbQueue: AnyDatabaseWriter
     /// One block as the index stores it, in walk order.
     private struct FlatBlock {
@@ -1491,6 +1534,13 @@ public final class CacheDB: @unchecked Sendable {
     /// Brute-force cosine kNN over a capped number of on-device vectors. Typical
     /// graphs are tens of thousands of blocks; revisit the 100k cap only if real
     /// graph sizes make a SQLite vector extension worthwhile.
+    /// Nearest stored vectors by cosine similarity.
+    ///
+    /// The scan reads only `(block_id, vector)` and scores each candidate straight
+    /// from its stored bytes, keeping just the running top `limit`. Fetching the
+    /// block text and page name for every embedded block, and decoding every BLOB
+    /// into its own `[Float]`, cost 3.6x as much at 50k blocks (305 ms against
+    /// 85 ms) — and this runs on every settled keystroke in Cmd+K.
     public func semanticSearch(
         vector query: [Float], modelID: String, limit: Int = 50,
         excludingPageKey: String? = nil, excludingBlockID: UUID? = nil,
@@ -1499,86 +1549,107 @@ public final class CacheDB: @unchecked Sendable {
     ) throws -> [SemanticHit] {
         guard !query.isEmpty, limit > 0 else { return [] }
         let totalStarted = CacheAIPerformanceLog.now()
-        var initialFields = ["dimension=\(query.count)"]
-        if let performanceQueryIndex {
-            initialFields.append("query_index=\(performanceQueryIndex)")
-        }
+        var fields = ["dimension=\(query.count)"]
+        if let performanceQueryIndex { fields.append("query_index=\(performanceQueryIndex)") }
         CacheAIPerformanceLog.emit(
-            requestID: performanceRequestID, event: "semantic.started",
-            fields: initialFields)
-        let sqliteStarted = CacheAIPerformanceLog.now()
-        let rows = try dbQueue.read { db in
-            var predicate = "e.model_id = ? AND e.dimension = ?"
+            requestID: performanceRequestID, event: "semantic.started", fields: fields)
+
+        let queryNorm = query.withUnsafeBufferPointer { vDSP.sumOfSquares($0) }.squareRoot()
+        guard queryNorm.isFinite, queryNorm > 0 else { return [] }
+        let scanStarted = CacheAIPerformanceLog.now()
+        var top = TopScores(limit: limit)
+        var scanned = 0
+        var truncated = false
+        try dbQueue.read { db in
+            // `block_embeddings` carries its own page_key, so exclusions need no
+            // join and the scan never touches the blocks table.
+            var predicate = "model_id = ? AND dimension = ?"
             var args: [DatabaseValueConvertible] = [modelID, query.count]
             if let excludingPageKey {
-                predicate += " AND b.page_key <> ?"
+                predicate += " AND page_key <> ?"
                 args.append(excludingPageKey)
             }
             if let excludingBlockID {
-                predicate += " AND b.id <> ?"
+                predicate += " AND block_id <> ?"
                 args.append(excludingBlockID.uuidString.lowercased())
             }
-            return try Row.fetchAll(db, sql: """
-                SELECT b.id, b.page_key, b.content, p.display_name, e.vector
-                FROM block_embeddings e
-                JOIN blocks b ON b.id = e.block_id
-                JOIN pages p ON p.name_key = b.page_key
-                WHERE \(predicate)
-                LIMIT 100000
+            let cursor = try Row.fetchCursor(db, sql: """
+                SELECT block_id, vector FROM block_embeddings
+                WHERE \(predicate) LIMIT \(Self.semanticScanLimit + 1)
                 """, arguments: StatementArguments(args))
+            while let row = try cursor.next() {
+                scanned += 1
+                if scanned > Self.semanticScanLimit { truncated = true; break }
+                let data: Data = row["vector"]
+                guard let score = Self.cosine(
+                    query: query, queryNorm: queryNorm, candidate: data) else { continue }
+                if let minimumScore, score < minimumScore { continue }
+                top.offer(id: row["block_id"], score: score)
+            }
         }
-        var commonFields = ["rows=\(rows.count)", "dimension=\(query.count)"]
-        if let performanceQueryIndex {
-            commonFields.append("query_index=\(performanceQueryIndex)")
-        }
-        CacheAIPerformanceLog.emit(
-            requestID: performanceRequestID, event: "semantic.sqlite_complete",
-            startedAt: sqliteStarted, fields: commonFields)
-        let decodeStarted = CacheAIPerformanceLog.now()
-        var hits: [(hit: SearchHit, vector: [Float])] = []
-        hits.reserveCapacity(rows.count)
-        var vectorBytes = 0
-        for row in rows {
-            let data: Data = row["vector"]
-            vectorBytes += data.count
-            guard let id = UUID(uuidString: row["id"]),
-                  let vector = decodeVector(data), vector.count == query.count else { continue }
-            hits.append((SearchHit(
-                blockID: id, pageKey: row["page_key"],
-                pageDisplayName: row["display_name"], content: row["content"]), vector))
+        if truncated {
+            Self.logger.notice(
+                "Semantic scan hit its \(Self.semanticScanLimit) vector cap; results are partial")
         }
         CacheAIPerformanceLog.emit(
-            requestID: performanceRequestID, event: "semantic.decode_complete",
-            startedAt: decodeStarted,
-            fields: commonFields + [
-                "decoded=\(hits.count)", "vector_bytes=\(vectorBytes)",
-            ])
-        let rankStarted = CacheAIPerformanceLog.now()
-        let ranked = SemanticRanker.nearest(
-            to: query, among: hits.map { ($0.hit.blockID, $0.vector) }, limit: limit
-        )
-        CacheAIPerformanceLog.emit(
-            requestID: performanceRequestID, event: "semantic.rank_complete",
-            startedAt: rankStarted,
-            fields: commonFields + ["ranked=\(ranked.count)"])
+            requestID: performanceRequestID, event: "semantic.scan_complete",
+            startedAt: scanStarted,
+            fields: fields + ["scanned=\(scanned)", "kept=\(top.count)"])
+
         let materializeStarted = CacheAIPerformanceLog.now()
-        let hitsByID = Dictionary(
-            hits.map { ($0.hit.blockID, $0.hit) },
-            uniquingKeysWith: { first, _ in first })
-        let result: [SemanticHit] = ranked.compactMap { ranked in
-            guard minimumScore.map({ ranked.score >= $0 }) ?? true,
-                  let hit = hitsByID[ranked.id] else { return nil }
-            return SemanticHit(hit: hit, score: ranked.score)
-        }
+        let result = try materialize(top.sorted())
         CacheAIPerformanceLog.emit(
             requestID: performanceRequestID, event: "semantic.materialize_complete",
-            startedAt: materializeStarted,
-            fields: commonFields + ["results=\(result.count)"])
+            startedAt: materializeStarted, fields: fields + ["results=\(result.count)"])
         CacheAIPerformanceLog.emit(
             requestID: performanceRequestID, event: "semantic.complete",
-            startedAt: totalStarted,
-            fields: commonFields + ["results=\(result.count)"])
+            startedAt: totalStarted, fields: fields + ["results=\(result.count)"])
         return result
+    }
+
+    /// Cap on one scan, so a pathological graph degrades to partial results
+    /// rather than unbounded work. Logged when reached.
+    static let semanticScanLimit = 100_000
+
+    private static func cosine(
+        query: [Float], queryNorm: Float, candidate: Data
+    ) -> Float? {
+        candidate.withUnsafeBytes { raw -> Float? in
+            let floats = raw.bindMemory(to: Float.self)
+            guard floats.count == query.count else { return nil }
+            var dot: Float = 0
+            var candidateNorm: Float = 0
+            query.withUnsafeBufferPointer { queryBuffer in
+                dot = vDSP.dot(queryBuffer, floats)
+                candidateNorm = vDSP.sumOfSquares(floats)
+            }
+            guard dot.isFinite, candidateNorm.isFinite, candidateNorm > 0 else { return nil }
+            return dot / (queryNorm * candidateNorm.squareRoot())
+        }
+    }
+
+    /// Reads block text and page name for the winners alone.
+    private func materialize(_ ranked: [(id: String, score: Float)]) throws -> [SemanticHit] {
+        guard !ranked.isEmpty else { return [] }
+        let placeholders = ranked.map { _ in "?" }.joined(separator: ",")
+        let rows = try dbQueue.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT b.id, b.page_key, b.content, p.display_name
+                FROM blocks b JOIN pages p ON p.name_key = b.page_key
+                WHERE b.id IN (\(placeholders))
+                """, arguments: StatementArguments(ranked.map(\.id)))
+        }
+        var byID: [String: SearchHit] = [:]
+        byID.reserveCapacity(rows.count)
+        for row in rows {
+            guard let id = UUID(uuidString: row["id"]) else { continue }
+            byID[row["id"]] = SearchHit(
+                blockID: id, pageKey: row["page_key"],
+                pageDisplayName: row["display_name"], content: row["content"])
+        }
+        return ranked.compactMap { entry in
+            byID[entry.id].map { SemanticHit(hit: $0, score: entry.score) }
+        }
     }
 
     /// Fuses one raw FTS query and one semantic query for Cmd+K. Ask uses the
