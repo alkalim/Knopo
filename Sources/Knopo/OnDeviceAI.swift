@@ -238,6 +238,9 @@ enum AskQueryAnalyzer {
     private static let directResultCommands: Set<String> = [
         "find", "search", "look", "list", "locate", "browse",
     ]
+    private static let openingPoliteness: Set<String> = [
+        "please", "can", "could", "would", "you", "kindly", "just",
+    ]
     private static let noteContainerWords: Set<String> = [
         "note", "notes", "block", "blocks", "page", "pages",
     ]
@@ -350,7 +353,12 @@ enum AskQueryAnalyzer {
 
     private static func responseMode(for words: [Word]) -> AskResponseMode {
         let keys = Set(words.map(\.key))
-        if !keys.isDisjoint(with: directResultCommands) { return .retrievedNotes }
+        // "find"/"search"/"list" only mean *give me the notes* when the question
+        // opens with the command. Anywhere else they are part of the subject —
+        // "how do I find the index format?" is a question to answer, not a list
+        // to show. Leading politeness is skipped so "please find …" still counts.
+        let opening = words.drop { openingPoliteness.contains($0.key) }.first?.key
+        if let opening, directResultCommands.contains(opening) { return .retrievedNotes }
         let namesNotes = !keys.isDisjoint(with: noteContainerWords)
         let asksToShow = keys.contains("show")
         let describesMatches = !keys.isDisjoint(with: searchActionMarkers)

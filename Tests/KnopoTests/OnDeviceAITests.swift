@@ -99,6 +99,23 @@ import Testing
         #expect(plan.responseMode == .retrievedNotes)
     }
 
+    /// A search verb only means "give me the notes" when the question opens with
+    /// it. Anywhere else it belongs to the subject, and answering "how do I find
+    /// the index format?" with a bare list of notes is not what was asked.
+    @Test func aSearchVerbInsideAQuestionStillWantsAnAnswer() throws {
+        let mid = try #require(AskQueryAnalyzer.analyze("How do I find the index format?"))
+        #expect(mid.responseMode == .generatedAnswer)
+        let listed = try #require(AskQueryAnalyzer.analyze("Where do I look for the cache path?"))
+        #expect(listed.responseMode == .generatedAnswer)
+
+        // Opening with the command still asks for the notes themselves…
+        let command = try #require(AskQueryAnalyzer.analyze("Find the index format"))
+        #expect(command.responseMode == .retrievedNotes)
+        // …including past ordinary politeness.
+        let polite = try #require(AskQueryAnalyzer.analyze("Please list the index formats"))
+        #expect(polite.responseMode == .retrievedNotes)
+    }
+
     @Test func queryAnalysisRejectsQuestionsWithoutASearchableTopic() {
         #expect(AskQueryAnalyzer.analyze("show me notes") == nil)
     }
