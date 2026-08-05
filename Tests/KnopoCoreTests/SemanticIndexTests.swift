@@ -4,6 +4,28 @@ import Testing
 
 @Suite struct SemanticIndexTests {
 
+    /// The embedding model is chosen from a sample of the graph's own prose, so
+    /// the sample has to be spread across pages: taken from the first rows, one
+    /// long English page could decide the model for a Russian graph.
+    @Test func languageSampleSpreadsAcrossPages() throws {
+        let cache = try CacheDB()
+        for pageIndex in 0..<40 {
+            let text = pageIndex == 0
+                ? "A long English page that would otherwise dominate the sample entirely."
+                : "Это заметка на русском языке про индексирование и поиск."
+            try cache.indexPage(PageDocument(
+                name: "Page \(pageIndex)",
+                blocks: (0..<10).map { Block(content: "\(text) \($0)") },
+                isJournal: false, fileExists: true), stamp: nil)
+        }
+        let sample = try cache.languageSampleText(characterLimit: 2_000)
+        expectFalse(sample.isEmpty)
+        // Both pages contribute, and the majority language dominates the sample.
+        let russianLines = sample.split(separator: "\n").filter { $0.contains("русском") }
+        let englishLines = sample.split(separator: "\n").filter { $0.contains("English") }
+        expectTrue(russianLines.count > englishLines.count)
+    }
+
     /// The scan keeps a running top-N instead of sorting every stored vector, so
     /// its ordering and tie-breaking are worth pinning down directly.
     @Test func runningTopScoresOrdersByScoreThenID() {

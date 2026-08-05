@@ -1478,6 +1478,30 @@ public final class CacheDB: @unchecked Sendable {
     /// Tight page-sized query text for the Related surface. It uses the same
     /// prose filter as backfill and caps input before NaturalLanguage's own
     /// token truncation.
+    /// A spread-out sample of the graph's prose, for deciding which language's
+    /// embedding model to load. Sampled across pages rather than taken from the
+    /// first rows, so one long English page in a Russian graph cannot decide it.
+    public func languageSampleText(characterLimit: Int = 4_000) throws -> String {
+        guard characterLimit > 0 else { return "" }
+        return try dbQueue.read { db in
+            let contents = try String.fetchAll(db, sql: """
+                SELECT b.content FROM blocks b
+                WHERE (\(embeddingEligibleSQL(alias: "b"))) AND LENGTH(b.content) >= 24
+                ORDER BY b.page_key, b.position
+                """)
+            guard !contents.isEmpty else { return "" }
+            let stride = max(1, contents.count / 200)
+            var result = ""
+            for index in Swift.stride(from: 0, to: contents.count, by: stride) {
+                let separator = result.isEmpty ? "" : "\n"
+                let room = characterLimit - result.count - separator.count
+                guard room > 0 else { break }
+                result += separator + String(contents[index].prefix(room))
+            }
+            return result
+        }
+    }
+
     public func embeddingText(forPageKey pageKey: String, characterLimit: Int = 4_000) throws -> String {
         guard characterLimit > 0 else { return "" }
         return try dbQueue.read { db in

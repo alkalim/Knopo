@@ -1150,8 +1150,13 @@ actor OnDeviceAIService {
             }
             return embeddingModel
         }
-        guard let model = NLContextualEmbedding(language: .english) else {
+        guard let model = Self.embeddingModel(forGraphSampledBy: cache) else {
             throw OnDeviceAIError.embeddingModelUnavailable
+        }
+        if let traceID {
+            AIPerformanceLog.emit(
+                requestID: traceID, event: "embedding_model.selected",
+                fields: ["model=\(model.modelIdentifier)"])
         }
         if !model.hasAvailableAssets {
             let assetsStarted = AIPerformanceLog.now()
@@ -1186,6 +1191,47 @@ actor OnDeviceAIService {
                 fields: ["dimension=\(model.dimension)"])
         }
         return model
+    }
+
+    /// Which language's embedding model to load. Hardcoding English gave notes in
+    /// any other language near-meaningless vectors — Related and semantic search
+    /// looked broken rather than erroring — so the graph's own dominant language
+    /// chooses. Apple's models are per-script and cover several languages each, so
+    /// the script fallback still serves a language the direct lookup declines.
+    ///
+    /// One model per graph, not per block: vectors from different models occupy
+    /// different spaces and cosine between them is meaningless. A mixed graph
+    /// therefore embeds everything with its majority language's model. The choice
+    /// is recorded per row as `model_id`, so changing it re-embeds rather than
+    /// silently comparing across spaces.
+    private static func embeddingModel(
+        forGraphSampledBy cache: CacheDB
+    ) -> NLContextualEmbedding? {
+        let sample = (try? cache.languageSampleText()) ?? ""
+        guard let language = AskTextLanguage.dominant(in: sample, minimumLetters: 40) else {
+            return NLContextualEmbedding(language: .english)
+        }
+        if let model = NLContextualEmbedding(language: language) { return model }
+        if let script = script(for: language),
+           let model = NLContextualEmbedding(script: script) {
+            return model
+        }
+        return NLContextualEmbedding(language: .english)
+    }
+
+    private static func script(for language: NLLanguage) -> NLScript? {
+        switch language {
+        case .russian, .ukrainian, .bulgarian, .mongolian: return .cyrillic
+        case .simplifiedChinese, .traditionalChinese: return .simplifiedChinese
+        case .japanese: return .japanese
+        case .korean: return .korean
+        case .arabic, .urdu, .persian: return .arabic
+        case .hebrew: return .hebrew
+        case .hindi, .marathi: return .devanagari
+        case .greek: return .greek
+        case .thai: return .thai
+        default: return .latin
+        }
     }
 
     private func embedding(
