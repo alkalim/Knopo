@@ -18,9 +18,10 @@ final class AppState: ObservableObject {
     /// Nil until the background semantic model starts; then tracks its
     /// rebuildable, per-block cache progress for Related/search UI.
     @Published private(set) var embeddingIndexStatus: EmbeddingIndexStatus?
-    /// Bumped after embedding batches so Related surfaces can refresh as the
-    /// first-run index fills without tying themselves to every progress label.
-    @Published private(set) var semanticDataVersion = 0
+    /// Bumped when the semantic index *finishes* filling, not per batch. Related
+    /// keys its refresh on this: a bump per 24-block batch re-ran the whole scan
+    /// every half second during a backfill and flashed a spinner each time.
+    @Published private(set) var semanticIndexGeneration = 0
     @Published private(set) var semanticUnavailableReason: String?
     /// Shared by every All Pages view for this graph and persisted in config.
     @Published private(set) var allPagesCollapsedSections: Set<String> = []
@@ -147,9 +148,11 @@ final class AppState: ObservableObject {
         embeddingBackfillTask = Task { [weak self] in
             let unavailableReason = await service.backfill { [weak self] status in
                 guard let self, self.embeddingBackfillGeneration == generation else { return }
-                let completedChanged = self.embeddingIndexStatus?.completed != status.completed
+                let wasIncomplete = self.embeddingIndexStatus?.isComplete == false
                 self.embeddingIndexStatus = status
-                if completedChanged { self.semanticDataVersion += 1 }
+                // Only when it crosses into being complete — that is the moment
+                // Related can show something it could not show before.
+                if wasIncomplete, status.isComplete { self.semanticIndexGeneration += 1 }
             }
             guard let self, self.embeddingBackfillGeneration == generation else { return }
             self.semanticUnavailableReason = unavailableReason

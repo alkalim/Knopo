@@ -45,6 +45,12 @@ struct AskPanel: View {
                     Text("Checking Apple Intelligence…")
                         .font(.callout).foregroundStyle(.secondary)
                 }
+            } else if let status = app.embeddingIndexStatus, !status.isComplete,
+                      status.total > 0 {
+                // Worth saying here, unlike in a page's Related section: an
+                // unfinished index changes which notes an answer can draw on.
+                Text("Still preparing your notes — an answer may miss some of them.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
 
             if asking {

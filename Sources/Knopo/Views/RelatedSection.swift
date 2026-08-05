@@ -10,57 +10,43 @@ struct RelatedSection: View {
     var blockID: UUID? = nil
 
     @State private var hits: [SemanticHit] = []
-    @State private var loading = true
 
     var body: some View {
-        let refreshID = "\(PageName.key(pageName))#\(blockID?.uuidString ?? "page")#\(app.dataVersion)#\(app.semanticDataVersion)"
-        let status = app.embeddingIndexStatus
-        let unavailable = app.semanticUnavailableReason
+        // Deliberately *not* keyed on `app.dataVersion`: meaning-near blocks are
+        // worth recomputing when you arrive at a page, not after every save of
+        // any page in the graph — that made the heaviest query in the app run on
+        // every keystroke's save, and flashed a spinner each time.
+        let refreshID = "\(PageName.key(pageName))#\(blockID?.uuidString ?? "page")"
+            + "#\(app.semanticIndexGeneration)"
 
+        // Only ever related blocks. Backfill progress and "semantic search is
+        // unavailable" are properties of the *graph*, not of this page, and
+        // belong in one global place (the sidebar) rather than inventing a
+        // "Related" heading on a page that has nothing related.
         Group {
-            if unavailable != nil || loading || !hits.isEmpty || status?.isComplete == false {
+            if !hits.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
                         Text("Related").font(.headline)
-                        if !hits.isEmpty {
-                            Text("\(hits.count)")
-                                .font(.caption).padding(.horizontal, 6).padding(.vertical, 1)
-                                .background(Capsule().fill(Color.accentColor.opacity(0.2)))
-                        }
+                        Text("\(hits.count)")
+                            .font(.caption).padding(.horizontal, 6).padding(.vertical, 1)
+                            .background(Capsule().fill(Color.accentColor.opacity(0.2)))
                     }
-
-                    if let unavailable {
-                        Text(unavailable)
-                            .font(.caption).foregroundStyle(.secondary)
-                    } else if hits.isEmpty, loading {
-                        HStack(spacing: 7) {
-                            ProgressView().controlSize(.small)
-                            Text("Finding related notes…")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                    } else if !hits.isEmpty {
-                        LazyVStack(alignment: .leading, spacing: 0) {
-                            ForEach(hits, id: \.hit.blockID) { semantic in
-                                relatedRow(semantic.hit)
-                            }
-                        }
-                    }
-
-                    if let status, !status.isComplete, status.total > 0 {
-                        HStack(spacing: 8) {
-                            ProgressView(value: Double(status.completed), total: Double(status.total))
-                                .frame(width: 90)
-                            Text("Preparing semantic index \(status.completed) of \(status.total)")
-                                .font(.caption2).foregroundStyle(.tertiary)
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(hits, id: \.hit.blockID) { semantic in
+                            relatedRow(semantic.hit)
                         }
                     }
                 }
             }
         }
         .task(id: refreshID) {
-            loading = true
-            hits = await app.related(toPageNamed: pageName, blockID: blockID)
-            loading = false
+            // Previous results stay put while the new ones are computed, so
+            // arriving results replace them in one step instead of blinking
+            // through an empty or spinner state.
+            let fresh = await app.related(toPageNamed: pageName, blockID: blockID)
+            guard !Task.isCancelled else { return }
+            hits = fresh
         }
     }
 

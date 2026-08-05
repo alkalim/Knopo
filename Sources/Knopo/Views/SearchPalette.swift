@@ -74,7 +74,7 @@ struct SearchPalette: View {
         .frame(width: 560)
         .onAppear { fieldFocused = true }
         .onChange(of: query) { _, _ in selection = 0 }
-        .task(id: "\(query)#\(app.semanticDataVersion)") {
+        .task(id: "\(query)#\(app.semanticIndexGeneration)") {
             let requested = query
             guard !requested.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 rankedHits = []

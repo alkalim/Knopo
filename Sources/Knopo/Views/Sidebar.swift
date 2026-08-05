@@ -124,8 +124,41 @@ struct Sidebar: View {
         }
         .listStyle(.sidebar)
         .frame(maxHeight: .infinity)
+        .safeAreaInset(edge: .bottom, spacing: 0) { indexingFooter }
         .onAppear { mergeRecents() }
         .onChange(of: app.dataVersion) { _, _ in mergeRecents() }
+    }
+
+    /// Preparing the semantic index is a property of the *graph*, so it belongs
+    /// here once rather than inside each page's Related section — where it
+    /// invented a "Related" heading on pages that had nothing related, and read
+    /// as though it described that page. Absent entirely when there is nothing
+    /// to report.
+    @ViewBuilder
+    private var indexingFooter: some View {
+        if let reason = app.semanticUnavailableReason {
+            footerRow {
+                Text(reason).font(.caption2).foregroundStyle(.tertiary)
+                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+            }
+        } else if let status = app.embeddingIndexStatus, !status.isComplete, status.total > 0 {
+            footerRow {
+                ProgressView(value: Double(status.completed), total: Double(status.total))
+                    .controlSize(.small)
+                Text("Preparing for natural language search")
+                    .font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
+            }
+        }
+    }
+
+    private func footerRow<Content: View>(
+        @ViewBuilder _ content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4, content: content)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.bar)
     }
 
     // MARK: - Recents stability
