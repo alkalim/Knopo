@@ -45,6 +45,13 @@ enum AIPerformanceLog {
     }
 }
 
+/// Which half of an Ask is running, so the panel can say what it is doing
+/// instead of showing "Reading relevant notes…" through the slow generation too.
+enum AskPhase: Equatable, Sendable {
+    case retrieving
+    case writing
+}
+
 enum AskAvailability: Equatable, Sendable {
     case available
     case unavailable(String)
@@ -798,7 +805,8 @@ actor OnDeviceAIService {
     }
 
     func answer(
-        _ question: String, requestID: String, submittedAt: UInt64
+        _ question: String, requestID: String, submittedAt: UInt64,
+        phase: @MainActor @escaping @Sendable (AskPhase) -> Void = { _ in }
     ) async throws -> GroundedAnswer {
         let actorStarted = AIPerformanceLog.now()
         AIPerformanceLog.emit(
@@ -846,6 +854,7 @@ actor OnDeviceAIService {
                     "semantic_query_utf8=\(plan.semanticQuery.utf8.count)",
                     "lexical_terms=\(plan.lexicalTerms.count)",
                 ])
+            await phase(.retrieving)
             let sources = try await retrieveEvidence(using: plan, requestID: requestID)
             guard !sources.isEmpty else { throw OnDeviceAIError.noSources }
             if plan.responseMode == .retrievedNotes {
@@ -865,6 +874,7 @@ actor OnDeviceAIService {
                     ])
                 return answer
             }
+            await phase(.writing)
             let answer = try await generateAnswer(
                 question: question, sources: sources, requestID: requestID)
             AIPerformanceLog.emit(

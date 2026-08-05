@@ -13,6 +13,7 @@ struct AskPanel: View {
     @State private var answer: GroundedAnswer?
     @State private var errorMessage: String?
     @State private var asking = false
+    @State private var phase = AskPhase.retrieving
     @State private var answerTask: Task<Void, Never>?
     @FocusState private var questionFocused: Bool
 
@@ -49,7 +50,9 @@ struct AskPanel: View {
             if asking {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("Reading relevant notes…")
+                    Text(phase == .retrieving
+                        ? "Reading relevant notes…"
+                        : "Writing an answer from them…")
                         .font(.callout).foregroundStyle(.secondary)
                 }
             } else if let errorMessage {
@@ -115,8 +118,6 @@ struct AskPanel: View {
 
             Spacer(minLength: 0)
             HStack {
-                Text("Every displayed claim includes verified source text.")
-                    .font(.caption2).foregroundStyle(.tertiary)
                 Spacer()
                 Button("Ask", action: ask)
                     .keyboardShortcut(.defaultAction)
@@ -147,11 +148,12 @@ struct AskPanel: View {
         let submitted = question.trimmingCharacters(in: .whitespacesAndNewlines)
         answerTask?.cancel()
         asking = true
+        phase = .retrieving
         answer = nil
         errorMessage = nil
         answerTask = Task { @MainActor in
             do {
-                let result = try await app.answerNotesQuestion(submitted)
+                let result = try await app.answerNotesQuestion(submitted) { phase = $0 }
                 guard !Task.isCancelled else { return }
                 answer = result
             } catch {

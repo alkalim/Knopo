@@ -176,7 +176,9 @@ final class AppState: ObservableObject {
         await localAI.askAvailability()
     }
 
-    func answerNotesQuestion(_ question: String) async throws -> GroundedAnswer {
+    func answerNotesQuestion(
+        _ question: String, phase: @MainActor @escaping @Sendable (AskPhase) -> Void = { _ in }
+    ) async throws -> GroundedAnswer {
         let requestID = String(UUID().uuidString.prefix(8)).lowercased()
         let submittedAt = AIPerformanceLog.now()
         AIPerformanceLog.emit(
@@ -184,7 +186,7 @@ final class AppState: ObservableObject {
             fields: ["question_utf8=\(question.utf8.count)"])
         startLocalAI()
         return try await localAI.answer(
-            question, requestID: requestID, submittedAt: submittedAt)
+            question, requestID: requestID, submittedAt: submittedAt, phase: phase)
     }
 
     // MARK: - Day rollover
