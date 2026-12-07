@@ -190,33 +190,28 @@ import KnopoCore
             target(UUID(), "", position: 1), in: blanks, pathAtPosition: paths) == 1)
     }
 
-    /// A result click's scroll is aimed at row geometry that is still provisional:
-    /// heights are measured against the table's width, and every height is asked for
-    /// before SwiftUI puts the table in the hierarchy — 100 pt bounds, no clip view,
-    /// no window — so the rows stand several times too tall. The reveal therefore
-    /// keeps aiming until the row it wants is in sight and has stopped moving.
+    /// After scrolling, the target row must be visible and its position must have settled.
     @MainActor
     @Test func aRevealKeepsAimingUntilTheRowIsInSightAndStill() {
         let visible = NSRect(x: 0, y: 100, width: 700, height: 900)
         let toolbar: CGFloat = 52
 
-        // Never scrolled yet: nothing is settled.
+        // The first scroll is still pending.
         #expect(!OutlineEditorController.revealHasSettled(
             rowRect: NSRect(x: 0, y: 300, width: 700, height: 27),
             visibleRect: visible, topOverlap: toolbar, scrolledTo: nil))
 
-        // Scrolled to, still there, well inside: done.
+        // The row is fully visible at the previous scroll target.
         #expect(OutlineEditorController.revealHasSettled(
             rowRect: NSRect(x: 0, y: 300, width: 700, height: 27),
             visibleRect: visible, topOverlap: toolbar, scrolledTo: 300))
 
-        // Re-measured out from under the scroll: aim again.
+        // Layout moved the row after the scroll.
         #expect(!OutlineEditorController.revealHasSettled(
             rowRect: NSRect(x: 0, y: 1500, width: 700, height: 27),
             visibleRect: visible, topOverlap: toolbar, scrolledTo: 300))
 
-        // In the visible rect but inside the band the toolbar covers — a sliver the
-        // reader cannot see, which is where `scrollRowToVisible` used to stop.
+        // The toolbar covers the row even though it lies inside AppKit's visible rect.
         #expect(!OutlineEditorController.revealHasSettled(
             rowRect: NSRect(x: 0, y: 120, width: 700, height: 27),
             visibleRect: visible, topOverlap: toolbar, scrolledTo: 120))

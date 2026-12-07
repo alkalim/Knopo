@@ -540,9 +540,7 @@ public enum InlineParser {
                 }
 
             case "{":
-                // `{{embed ((uuid))}}` / `{{embed [[Page]]}}` → an embed node.
-                // Any other `{{…}}` (e.g. future `{{query …}}`) stays literal,
-                // honouring the §17 reservation.
+                // Recognize embeds and queries. Keep unknown `{{…}}` forms as literal text (§17).
                 if i + 1 < chars.count, chars[i + 1] == "{",
                    let end = search.find(["}", "}"], from: i + 2) {
                     let inner = slice(i + 2, end)

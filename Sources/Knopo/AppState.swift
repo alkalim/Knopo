@@ -709,14 +709,8 @@ final class AppState: ObservableObject {
     }
 }
 
-/// Match closeness of `query` against `candidate`, case-insensitive; nil if no
-/// match. Lower is closer: 0 exact, 1 prefix, 2 substring, 3 loose subsequence.
-/// Normalizes a page name or query for search: case- *and* accent-insensitive,
-/// and locale-independent so ranking is the same in every region.
-///
-/// Block search folds accents through FTS5's `remove_diacritics 2`, so page-name
-/// search has to fold them too - otherwise `cafe` finds a block mentioning Café
-/// but not the page named Café.
+/// Fold case and accents for page-name search. This matches block search with FTS5's
+/// `remove_diacritics 2`, so `cafe` also finds the page named Café.
 func searchFolded(_ text: String) -> String {
     // Folding costs ~5x lowercasing, and page names are usually plain ASCII,
     // where the two agree. This is on every row of every keystroke.
@@ -724,6 +718,8 @@ func searchFolded(_ text: String) -> String {
     return text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
 }
 
+/// Match ranks are 0 for exact, 1 for prefix, 2 for substring, and 3 for subsequence.
+/// Returns nil if none match.
 func matchTier(query: String, in candidate: String) -> Int? {
     let q = searchFolded(query), c = searchFolded(candidate)
     if c == q { return 0 }

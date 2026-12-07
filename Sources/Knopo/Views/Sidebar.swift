@@ -24,7 +24,6 @@ struct Sidebar: View {
     @AppStorage("sidebar.recentsExpanded") private var recentsExpanded = true
     @AppStorage("sidebar.tagsExpanded") private var tagsExpanded = true
 
-    /// Per-section display cap. Hardcoded for now; a Settings knob later.
     private let sectionLimit = 15
 
     enum RowID: Hashable {

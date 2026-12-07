@@ -369,14 +369,7 @@ final class OutlineRowCell: NSTableCellView {
         updateFoldVisibility()
     }
 
-    /// Briefly washes the row in a warm highlight, then fades out — used to draw
-    /// the eye to a block just navigated to (from a query/backlink/tag result).
-    /// The overlay sits behind the text (which is on a clear background), so the
-    /// content stays readable through the wash.
-    /// The running flash, so it can be called off. A cell is reused for other
-    /// rows, and a flash left to fade on its own would go on lighting up whatever
-    /// row the cell shows by then — two highlighted rows, neither necessarily the
-    /// one that was clicked.
+    /// Cancel the flash when the cell is reused so it cannot highlight a different block.
     private var flashOverlay: NSView?
     private var flashFade: DispatchWorkItem?
 
@@ -882,15 +875,9 @@ final class RenderedTextView: NSTextView {
             guard let start = tcs.location(tcs.documentRange.location, offsetBy: range.location),
                   let end = tcs.location(start, offsetBy: range.length),
                   let textRange = NSTextRange(location: start, end: end) else { continue }
-            // `.standard` segments hug their own line's glyphs, so a wrapped run
-            // hugs the text on every line (no fill to the trailing margin) and
-            // each line stays vertically aligned. But one line can yield several
-            // segments (the mono code and the proportional padding split at the
-            // font boundary); merge each line's into one rect before filling, or
-            // the translucent fill would darken where overlapping pills seam.
-            // Track whether each line carries any non-whitespace: a wrap can
-            // strand a run's leading/trailing padding space alone on a line
-            // (even the tall image line), and that line shouldn't get a pill.
+            // TextKit can split one line at a font change, such as the padding beside inline code.
+            // Merge the segments before drawing so translucent fills don't darken where they overlap.
+            // Skip lines that contain only wrapped padding.
             var lines: [(rect: CGRect, content: Bool)] = []
             tlm.enumerateTextSegments(in: textRange, type: .standard, options: []) { segRange, frame, _, _ in
                 guard frame.width > 0 else { return true }
@@ -910,13 +897,8 @@ final class RenderedTextView: NSTextView {
             }
             for line in lines where line.content {
                 let rect = line.rect
-                // A `.standard` segment is the full line-fragment height. Only a
-                // line made tall by something like a big inline image exceeds a
-                // normal fragment (line height + inter-line spacing); there,
-                // clamp the pill to the run's own line height and anchor it to
-                // the baseline band (bottom), where the text sits. Every normal
-                // line — including wrapped and high-spacing ones — is left
-                // exactly as it was, so this can't shift existing pills.
+                // An inline image can increase the line fragment height. On tall lines, keep the pill
+                // at the text baseline and limit it to the run's line height.
                 let hugged: CGRect
                 if rect.height > lineHeight + spacing + 2 {
                     hugged = CGRect(x: rect.minX, y: rect.maxY - lineHeight,

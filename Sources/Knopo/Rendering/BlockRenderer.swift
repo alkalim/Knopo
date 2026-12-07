@@ -8,59 +8,38 @@ import KnopoCore
 enum BlockRenderer {
 
     struct Context {
-        /// Resolves `((id))` to the referenced block's live content (§7.2);
-        /// nil = broken reference (§7.3).
+        /// Resolves `((id))` to the referenced block's content (§7.2).
+        /// A nil result marks a broken reference (§7.3).
         var resolveBlockRef: (UUID) -> String?
-        /// Whether a `[[name]]` target currently exists (stub refs render the
-        /// same; kept for future styling).
+        /// Base directory for relative image paths.
         var assetsDir: URL?
-        /// When true, quotes carry an inline bar character per line (for
-        /// SwiftUI Text). The outline editor sets false and draws a single
-        /// continuous bar at the row level instead; the renderer then only
-        /// indents the quote text.
+        /// SwiftUI text uses a bar on each quoted line. Outline rows draw one
+        /// continuous bar beside the indented text.
         var inlineQuoteBar = true
-        /// Optional resolver for a non-date page's display title (a `title::`
-        /// override). Returns nil to fall back to the literal name. Date pages
-        /// are handled without this — their title is a pure function.
+        /// Looks up the `title::` override for a non-date page. A nil result uses the literal page name.
         var pageDisplayTitle: ((String) -> String?)?
-        /// Journal-title format. Defaults to the app-wide preference so every
-        /// render site honours it; passed explicitly only by tests.
+        /// Defaults to the app-wide journal title format.
         var journalDateFormat: JournalDateFormat
-        /// The locale the built-in date styles render in. A test pins it; the
-        /// app always wants the user's.
+        /// Tests can supply a fixed locale for date formatting.
         var journalLocale: Locale = .current
-        /// Whether to draw faint `[[ ]]` around page references. Defaults to
-        /// the user's stored preference so every render site honours it.
+        /// Shows faint `[[ ]]` around page references. Defaults to the user's preference.
         var pageRefBrackets: Bool = BlockRenderer.bracketsEnabled
-        /// Renders a `{{embed …}}` target's subtree (read-only); nil = broken
-        /// embed (rendered literally). §7.6.
+        /// Renders a read-only `{{embed …}}` subtree (§7.6). A nil result displays a link to the target.
         var resolveEmbed: (EmbedTarget) -> NSAttributedString?
-        /// Renders a `{{query …}}` expression's results (read-only); nil = no
-        /// resolver in this context (rendered as a muted chip). §17.
+        /// Renders read-only `{{query …}}` results (§17). A nil result displays a muted query label.
         var resolveQuery: (QueryExpr) -> NSAttributedString?
-        /// Whether a table block renders as a laid-out table. False in the
-        /// constrained contexts that show block content as a snippet — reference
-        /// lists, previews, query results, SwiftUI `Text` — where a grid
-        /// has no room and nothing draws it; there the raw pipe source shows
-        /// instead (SPEC §5.2).
+        /// Set to false in snippets that display the table's pipe source (SPEC §5.2).
         var tables = true
-        /// Width available to this block's content, when the caller knows it (the
-        /// outline row does; a SwiftUI `Text` doesn't). A table lays its columns
-        /// out against this, so it always fits. Nil → columns take their natural
-        /// widths, as if the row were unbounded.
+        /// Available width for table columns. A nil width uses their natural sizes.
         var contentWidth: CGFloat?
-        /// The block's `table-width::` choice (SPEC §5.2). Only meaningful with
-        /// `contentWidth` set — there's nothing to fill without a width.
+        /// The block's `table-width::` setting applies when `contentWidth` is known (SPEC §5.2).
         var tableWidth: TableWidth = .max
-        /// The block being rendered, when known — its TODO checkbox then carries
-        /// a `knopo://toggle-todo?block=<id>` link so a click can toggle the
-        /// right block even in a query result or embed (where the surrounding
-        /// row/region navigates elsewhere). Nil → the bare `knopo://toggle-todo`.
+        /// Identifies the source task when its checkbox appears in an embed or query result.
+        /// Without an ID, the checkbox uses the row's `knopo://toggle-todo` link.
         var todoBlockID: UUID?
         /// Inline references show one line and do not expand nested transclusions.
         var inlineReference = false
-        /// Reference lists show a heading at body size, bold, so one heading
-        /// block does not outweigh the list around it.
+        /// Reference lists show headings in bold at body size.
         var compactHeadings = false
         var generatedRegionOnNewLine = false
 
@@ -93,40 +72,33 @@ enum BlockRenderer {
         }
     }
 
-    /// A two-way appearance-adaptive colour.
     static func dynamicColor(light: NSColor, dark: NSColor) -> NSColor {
         NSColor(name: nil) { appearance in
             appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
         }
     }
 
-    /// Tag colour: a muted "dusty violet" rather than vivid `systemPurple` —
-    /// calmer but still clearly readable in both appearances.
+    /// Muted violet for tag text in both appearances.
     static let tagColor = dynamicColor(
         light: NSColor(srgbRed: 0.42, green: 0.36, blue: 0.64, alpha: 1),
         dark: NSColor(srgbRed: 0.72, green: 0.66, blue: 0.88, alpha: 1))
-    /// The faint pill behind a tag — the same hue, low alpha (a touch stronger
-    /// in the dark so it still registers).
+    /// Uses the tag text's hue with a higher background opacity in dark mode.
     static let tagBackground = dynamicColor(
         light: NSColor(srgbRed: 0.42, green: 0.36, blue: 0.64, alpha: 0.10),
         dark: NSColor(srgbRed: 0.72, green: 0.66, blue: 0.88, alpha: 0.16))
 
-    /// Shown in an empty block that is a page's only content (SPEC §5.4) — the
-    /// app's single empty-state affordance, whether the block is focused or not.
-    /// Computed: a stored `let` would freeze the string at first access.
+    /// Hint for the only block on an empty page, including while editing (SPEC §5.4).
+    /// Look up the localized string each time the hint is requested.
     static var emptyBlockHint: String {
         String(localized: "Start typing, or / for commands",
                comment: "Placeholder in the only, empty block of a page")
     }
 
-    /// Draws `hint` where the block's first glyph would go. Both the focused
-    /// editor and the rendered row call this, so the hint doesn't shift or change
-    /// weight when the block takes focus. Drawn, never inserted: hint text in a
-    /// text storage would be saved, indexed, found by `⌘F`, and measured into the
-    /// row height.
+    /// Draw the hint at the same baseline and weight in both focus states. It must stay out of
+    /// text storage so it can't affect saving, indexing, search, or row height.
     static func drawEmptyHint(_ hint: String, in view: NSTextView) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
-        // A hair of inset so the caret doesn't sit on the hint's first glyph.
+        // Leave room for the caret before the first glyph.
         let x = view.textContainerOrigin.x + 2
         let width = max(0, view.bounds.width - x - 2)
         guard width > 0 else { return }
@@ -135,8 +107,7 @@ enum BlockRenderer {
             .foregroundColor: NSColor.tertiaryLabelColor,
         ])
         var line = CTLineCreateWithAttributedString(attributed)
-        // At maximum zoom in a narrow pane the hint is wider than the row; a
-        // CTLine never wraps, so truncate rather than let it run off the edge.
+        // A CTLine never wraps. Truncate the hint when it exceeds the row width.
         if CTLineGetTypographicBounds(line, nil, nil, nil) > Double(width) {
             let ellipsis = CTLineCreateWithAttributedString(
                 NSAttributedString(string: "\u{2026}",
@@ -146,7 +117,7 @@ enum BlockRenderer {
             }
         }
         context.saveGState()
-        // Core Text draws bottom-up; the text view is flipped.
+        // Flip the text view's coordinates for Core Text.
         context.textMatrix = .identity
         context.translateBy(x: 0, y: view.bounds.height)
         context.scaleBy(x: 1, y: -1)
@@ -155,22 +126,13 @@ enum BlockRenderer {
         context.restoreGState()
     }
 
-    /// Where the block's first glyph sits, measured from a throwaway TextKit
-    /// layout built exactly like a one-line block.
-    ///
-    /// Blocks pin their line height *below* the font's natural height
-    /// (`lineHeightScale`), and `NSAttributedString.draw` places a clamped line's
-    /// baseline its own way — differently again on macOS 15, where the hint drew
-    /// visibly above the line it stands in for. So the baseline is measured from
-    /// the app's own layout and the glyphs are drawn on it directly. Asking the
-    /// empty view is no good (an empty document has no line fragment to report),
-    /// hence the throwaway layout.
+    /// An empty view has no line fragment to measure. Use a one-line TextKit layout with
+    /// the block's pinned height. On macOS 15, `NSAttributedString.draw` places the hint too high.
     private static func baseline(in view: NSTextView) -> CGFloat {
         view.textContainerOrigin.y + firstBaselineOffset()
     }
 
-    /// Cached per font/zoom/weight — the measurement is cheap but runs on every
-    /// draw of every empty row otherwise.
+    /// Reuse the baseline when drawing empty rows with the same text settings.
     private static var cachedBaseline: (key: String, offset: CGFloat)?
 
     /// Distance from a block's line-box top to its first baseline, as TextKit
@@ -202,31 +164,23 @@ enum BlockRenderer {
         return offset
     }
 
-    /// The band behind a table's header row — barely-there, like the grid rules,
-    /// so the table reads as structure and not as a filled box.
     static let tableHeaderFill = dynamicColor(
         light: NSColor(white: 0, alpha: 0.045),
         dark: NSColor(white: 1, alpha: 0.07))
 
-    /// User preference: show faint `[[ ]]` brackets around page references.
-    /// Per-app (a viewing/aesthetic choice), not per-graph data.
+    /// App-wide preference for showing `[[ ]]` around page references.
     static let pageRefBracketsKey = "showPageRefBrackets"
     static var bracketsEnabled = UserDefaults.standard.bool(forKey: pageRefBracketsKey)
 
-    /// Journal date format: an app-wide viewing preference, like the weight and
-    /// zoom below, so every graph and window renders a journal title the same
-    /// way. The key predates the move off per-graph config, so an existing
-    /// preference carries over unchanged.
+    /// All graphs use the same journal date format. Keep the existing key for saved preferences.
     static let journalDateFormatKey = "defaultJournalDateFormat"
     static var journalDateFormat: JournalDateFormat = {
         UserDefaults.standard.string(forKey: journalDateFormatKey)
             .flatMap(JournalDateFormat.init(validating:)) ?? .default
     }()
 
-    /// The text shown for a `[[name]]` reference: a date renders as its display
-    /// title ("Jun 10th, 2026"), other pages use a `title::` override if the
-    /// context supplies one, else the literal name. The link target is always
-    /// the literal name (stable identity).
+    /// Date references show the formatted journal date. Other references use the page's
+    /// `title::` override or its literal name. The link always targets the literal name.
     static func pageRefDisplay(_ name: String, context: Context) -> String {
         if let date = JournalDate(pageName: name) {
             return date.displayName(
@@ -243,55 +197,38 @@ enum BlockRenderer {
     static let minZoom: CGFloat = 0.6
     static let maxZoom: CGFloat = 2.6
     static let zoomKey = "contentZoom"
-    /// Global content zoom (Cmd +/−/0), persisted per app. Scales the base font
-    /// size — and thus everything derived from it (headings, code, TODO box,
-    /// emoji, the editor) — across the main view and the right pane alike.
+    /// App-wide content zoom (Cmd +/−/0) for the editor and rendered text in both panes.
     static var zoom: CGFloat = {
         let saved = UserDefaults.standard.double(forKey: zoomKey)
         return saved <= 0 ? 1 : min(max(saved, minZoom), maxZoom)
     }()
-    /// Page-title size. The journal feed's day headings are page titles too — a
-    /// day rendered in the feed and the same day opened on its own must not change
-    /// size — so both take it from here.
+    /// A journal title uses the same size in the feed and on its own page.
     static var pageTitleFontSize: CGFloat { 24 * zoom }
 
-    /// On-screen base text size (base × zoom). Everything sizes off this.
+    /// Base text size at the current zoom.
     static var baseFontSize: CGFloat { baseSize * zoom }
 
-    /// Marks an inline `code` run so `RenderedTextView` can draw a padded,
-    /// rounded pill behind it (an attributed `.backgroundColor` is a tight,
-    /// square rect with no breathing room).
+    /// Marks inline code for `RenderedTextView` to draw a padded, rounded background.
     static let inlineCodeKey = NSAttributedString.Key("knopoInlineCode")
-    /// Marks a `#tag` run so `RenderedTextView` draws its pill the same way as
-    /// inline code (clamped to the run's line height), instead of a
-    /// `.backgroundColor` that fills the whole line fragment.
+    /// Marks a tag for `RenderedTextView` to draw a background at the run's line height.
     static let tagKey = NSAttributedString.Key("knopoTag")
     /// Ordinal of an image token within one top-level block render. Attached to
     /// the object-replacement character so the row view can rewrite its source.
     static let imageIndexKey = NSAttributedString.Key("knopoImageIndex")
     /// The file a rendered image was loaded from, for its context menu.
     static let imageFileKey = NSAttributedString.Key("knopoImageFile")
-    /// Source offset (UTF-16, into the block's content) that a rendered run came
-    /// from, so a click in rendered text can be mapped back to the source the
-    /// editor shows. Absent where the mapping isn't tracked (fences, tables,
-    /// quotes, generated regions), and the caller then falls back to clamping.
+    /// UTF-16 offset in the block source for placing the caret after a click.
+    /// The editor clamps the clicked offset when a run has no source mapping.
     static let sourceOffsetKey = NSAttributedString.Key("knopoSourceOffset")
-    /// Marks a run whose rendered text *is* its source text, so an offset within
-    /// the run carries over character for character. Runs without it map as a
-    /// whole to their token's start (a page ref renders as its title, so an
-    /// offset inside it means nothing in the source).
+    /// Offsets within verbatim runs map character for character. For other runs,
+    /// a click maps to the start of the source token, even if its display title differs.
     static let sourceVerbatimKey = NSAttributedString.Key("knopoSourceVerbatim")
-    /// Marks a rendered table's whole run and carries its column geometry, so
-    /// `RenderedTextView` can draw the grid and header band (TextKit 2 has no
-    /// `NSTextTable`, so the columns are tab stops and the rules are drawn).
+    /// Stores the column geometry for `RenderedTextView` to draw the grid and header.
+    /// TextKit 2 has no `NSTextTable`, so the renderer positions cells with tab stops.
     static let tableKey = NSAttributedString.Key("knopoTable")
 
-    /// Where a rendered table's vertical grid lines sit, as x offsets from the
-    /// text container's leading edge — `columns + 1` of them, outer borders
-    /// included — and how many lines of the block are table rows. The row count
-    /// bounds the drawing: a block can render more lines than its table (its
-    /// visible `key:: value` property lines follow it), and those must not get
-    /// grid rules. A class so it rides along as an attribute value.
+    /// Column edges include both outer borders and are measured from the text container's
+    /// leading edge. The row count keeps grid lines off `key:: value` lines below the table.
     final class TableGeometry: NSObject {
         let columnEdges: [CGFloat]
         let rowCount: Int
@@ -301,39 +238,29 @@ enum BlockRenderer {
         }
     }
 
-    /// Horizontal breathing room between a cell's text and its column rules.
+    /// Horizontal padding between cell text and grid lines.
     static var tableCellPad: CGFloat { (10 * zoom).rounded() }
-    /// Vertical breathing room above and below a row's text. Added as paragraph
-    /// spacing rather than line height, so the row grows but a tag or inline-code
-    /// pill inside a cell still hugs its text instead of filling the whole row.
+    /// Use paragraph spacing for vertical padding so tag and inline-code backgrounds
+    /// keep the height of the text inside a cell.
     static var tableRowPad: CGFloat { (4 * zoom).rounded() }
-    /// Slack added to every column so a hair of measurement drift between
-    /// `size()` (which sizes the columns) and TextKit 2 (which lays the row out)
-    /// can never push a cell past its own tab stop and scramble the row.
+    /// Allows for differences between `size()` and TextKit 2 measurement.
+    /// If text extends past the next tab stop, the following cell skips a column.
     static let tableColumnSlack: CGFloat = 2
-    /// Widest a column may get from its *content* before its cells tail-truncate.
-    /// Caps how much one long-text column can dominate the proportions; the
-    /// table's real width comes from `TableWidth` and the row width.
+    /// Caps each column's natural content width before the table is fitted to the row.
     static var tableMaxColumnWidth: CGFloat { (baseFontSize * 22).rounded() }
-    /// Narrowest a column's *content* may be squeezed to when a table has to
-    /// fit — room for an ellipsis — so no column collapses into its rules.
+    /// Reserves room for an ellipsis when calculating cell padding.
     static var tableMinColumnWidth: CGFloat { baseFontSize }
 
-    /// How wide a table lays itself out, from `table-width:: max | min` on the
-    /// block (SPEC §5.2). Either way the table never exceeds the row — columns
-    /// are scaled to fit rather than clipped at the edge.
+    /// The block's `table-width:: max | min` setting (SPEC §5.2). Both modes shrink columns to fit the row.
     enum TableWidth: String, CaseIterable {
-        /// As wide as the row allows: columns share the full content width in
-        /// proportion to their natural widths. The default.
+        /// Fill the row in proportion to the columns' natural widths. The default.
         case max
-        /// Only as wide as the content needs — but still scaled down if that
-        /// would overflow the row.
+        /// Use the natural widths if they fit.
         case min
 
         static let propertyKey = "table-width"
 
-        /// Lenient parse of a hand-typed property value; an unrecognized value
-        /// falls back to the default rather than mangling the table.
+        /// Unrecognized property values use the default width.
         init(propertyValue: String) {
             self = TableWidth(
                 rawValue: propertyValue.trimmingCharacters(in: .whitespaces).lowercased()
@@ -342,18 +269,13 @@ enum BlockRenderer {
 
     }
 
-    /// Inline-code glyph color: a dark grey (not pure body-text black) so it
-    /// reads as distinct on the code pill. Adapts to light/dark.
     static let codeTextColor: NSColor = NSColor(name: "knopoCode") { appearance in
         appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             ? NSColor(white: 0.78, alpha: 1)
             : NSColor(white: 0.30, alpha: 1)
     }
 
-    /// Body-text color: a hair softer than the system `textColor` (pure black /
-    /// pure white) so long outlines read less harshly, closer to the Logseq/Bear
-    /// feel. Used by both the rendered rows and the focused editor so text
-    /// doesn't shift on focus. Adapts to light/dark automatically.
+    /// Use the same body text color for rendered rows and the focused editor.
     static let bodyColor: NSColor = NSColor(name: "knopoBody") { appearance in
         appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             ? NSColor(white: 0.88, alpha: 1)   // soft off-white on dark
@@ -363,40 +285,28 @@ enum BlockRenderer {
     static let minDensity: CGFloat = 0.5
     static let maxDensity: CGFloat = 2.0
     static let densityKey = "contentDensity"
-    /// Global text-density multiplier (View ▸ Increase/Decrease Line Spacing),
-    /// persisted, in 10% steps. Scales vertical breathing room — the gap between
-    /// wrapped lines *within* a block and the gap *between* blocks — without
-    /// touching font size. 1.0 = default; higher = airier.
+    /// The View menu adjusts line and block spacing in 10% steps. The default is 1.0.
     static var density: CGFloat = {
         let saved = UserDefaults.standard.double(forKey: densityKey)
         return saved <= 0 ? 1 : min(max(saved, minDensity), maxDensity)
     }()
-    /// Body-text font weight (General Settings). "Medium" is the app's
-    /// original weight (`.regular`); light/heavy step around it. A per-app
-    /// aesthetic choice (not per-graph data), persisted. Applied to body text
-    /// in both the rendered rows and the focused editor so weight never shifts
-    /// on focus. Headings keep their own bold weight.
+    /// App-wide body weight for the editor and rendered rows. Medium uses the original
+    /// regular weight. Headings use their own bold weight.
     enum ContentWeight: String, CaseIterable {
         case light, medium, heavy
 
-        /// Value on the SF `wght` variation axis (≈ CSS weight numbers). We use
-        /// the axis rather than `NSFont.Weight`, which snaps to nine discrete
-        /// stops with nothing between Light (≈300) and Regular (400) — too
-        /// coarse for the intermediate light/heavy steps we want.
+        /// The SF `wght` axis supports weights between the fixed `NSFont.Weight` values.
         var wght: CGFloat {
             switch self {
             case .light: return 330    // ~10% above SF Light (≈300)
-            case .medium: return 400   // Regular — the original default
-            case .heavy: return 480    // clearly above medium, well below semibold (≈590)
+            case .medium: return 400   // SF Regular
+            case .heavy: return 480    // Between Regular and Semibold (≈590)
             }
         }
 
-        /// Separate literals on purpose - do not "simplify" into
-        /// `rawValue.capitalized`, which is the persisted value.
-        ///
-        /// Its own table because "Light" is also an appearance theme, and the two
-        /// want different words in most languages. The name must be a literal:
-        /// `scripts/l10n-extract.sh` cannot see it through a constant.
+        /// Keep the display labels separate from the stored raw values. The `FontWeight` table
+        /// lets translators distinguish “Light” as a weight from “Light” as a theme. Its name
+        /// must be a literal for `scripts/l10n-extract.sh` to find it.
         var title: String {
             switch self {
             case .light:
@@ -409,10 +319,7 @@ enum BlockRenderer {
         }
     }
 
-    /// UserDefaults key for the persisted weight. Exposed so the View menu can
-    /// bind an `@AppStorage` to the same key — that makes its radio checkmark
-    /// reactive (a menu-bar Picker/focused-value binding does not reliably
-    /// re-render on change).
+    /// The View menu observes this key with `@AppStorage` so its checkmark updates on change.
     static let contentWeightKey = "contentWeight"
     static var contentWeight: ContentWeight = {
         ContentWeight(rawValue: UserDefaults.standard.string(forKey: contentWeightKey) ?? "") ?? .medium
@@ -422,22 +329,18 @@ enum BlockRenderer {
     private static let weightAxis = 0x77676874
     private static let variationKey =
         NSFontDescriptor.AttributeName(kCTFontVariationAttribute as String)
-    /// The system font at `size` and the current content weight. `.medium` is
-    /// plain Regular (no variation); light/heavy ride the `wght` axis.
+    /// Medium uses the regular system font. Light and heavy set the `wght` axis.
     static func weightedSystemFont(ofSize size: CGFloat) -> NSFont {
         applyingWeight(contentWeight.wght, to: NSFont.systemFont(ofSize: size),
                        skipIf: contentWeight == .medium)
     }
 
-    /// Weight for **bold** runs: a fixed step above the body weight, so bold
-    /// stays clearly bolder as the body weight rises (at heavy, plain `.bold`
-    /// is barely above the body). Medium's 400 → 700 matches ordinary bold.
+    /// Use a fixed weight increase so bold stays distinct even at the heavy body weight.
+    /// At medium, this gives the usual change from 400 to 700.
     static var boldWght: CGFloat { min(contentWeight.wght + 300, 900) }
 
-    /// A bold rendition of `font` via the `wght` axis. The `.bold` *symbolic
-    /// trait* is swallowed when the descriptor already pins an explicit `wght`
-    /// (our light/heavy body text), so bold text wouldn't thicken; setting the
-    /// axis directly does. Existing traits (italic) are preserved.
+    /// An explicit `wght` can override the symbolic bold trait. Set the axis directly
+    /// to keep bold visible and preserve other traits such as italic.
     static func bolder(_ font: NSFont) -> NSFont {
         applyingWeight(boldWght, to: font, skipIf: false)
     }
@@ -452,13 +355,9 @@ enum BlockRenderer {
         return NSFont(descriptor: descriptor, size: font.pointSize) ?? font
     }
 
-    /// Line height is pinned to the font metrics times this factor — tightens
-    /// vertical spacing without shrinking text.
+    /// Scale the line height independently of the font size.
     static let lineHeightScale: CGFloat = 0.9
-    /// Extra gap between the *wrapped* lines within a block (not after the last
-    /// line), so multi-line blocks breathe like Logseq. Single-line blocks are
-    /// unaffected, so inter-block spacing stays compact. Scales with zoom and the
-    /// text-density control.
+    /// Extra space between wrapped lines. No gap is added after the last line.
     static var lineSpacing: CGFloat { 7 * zoom * density }
     /// Emoji render this much smaller than surrounding text.
     static let emojiScale: CGFloat = 0.9
@@ -493,9 +392,7 @@ enum BlockRenderer {
         }
         let attachment = NSTextAttachment()
         attachment.image = image
-        // Centered on the cap-height band: bottom edge a hair under the
-        // baseline, top well inside the font's ascent — the line keeps its
-        // pinned height.
+        // Center the checkbox on the font's cap height so it fits the pinned line height.
         attachment.bounds = CGRect(
             x: 0, y: ((font.capHeight - side) / 2).rounded(), width: side, height: side
         )
@@ -506,8 +403,6 @@ enum BlockRenderer {
     static func todoCheckbox(done: Bool, blockID: UUID? = nil, font: NSFont = baseFont()) -> NSMutableAttributedString {
         let out = NSMutableAttributedString(attachment: todoAttachment(done: done, font: font))
         out.append(NSAttributedString(string: " ", attributes: [.font: font]))
-        // Carry the block id when known so a click in a query result / embed
-        // toggles the right block, not whatever the surrounding row links to.
         let link = blockID.map { "knopo://toggle-todo?block=\($0.uuidString.lowercased())" }
             ?? "knopo://toggle-todo"
         out.addAttribute(
@@ -517,16 +412,13 @@ enum BlockRenderer {
         return out
     }
 
-    /// Shared with the raw-source editor so heading rows keep their size when
-    /// focused (no height "vibration" between edit and rendered modes).
+    /// The editor and renderer share heading sizes to keep row height stable on focus.
     static func headingFont(level: Int) -> NSFont {
         let sizes: [CGFloat] = [26, 22, 19, 17, 15.5, 14.5]
         return NSFont.systemFont(ofSize: sizes[min(max(level, 1), 6) - 1] * zoom, weight: .bold)
     }
 
-    /// The font whose metrics drive a block's line height — heading size for
-    /// headings, base size otherwise. The editor and the rendered view must
-    /// agree on this so focusing a block never changes its height (SPEC §5.4).
+    /// Both views use this font to measure the block so focusing it preserves its height (SPEC §5.4).
     static func pinnedFont(forSource source: String) -> NSFont {
         if case .heading(let level, _) = BlockKind.classify(source) {
             return headingFont(level: level)
@@ -534,9 +426,7 @@ enum BlockRenderer {
         return weightedSystemFont(ofSize: baseFontSize)
     }
 
-    /// Fixed line height for a block's source. Pinning to the base font's
-    /// metrics stops emoji (whose substituted font carries extra leading) from
-    /// making a line taller in one render mode than the other.
+    /// Pin line height to the block font so extra leading from an emoji font cannot change the row height.
     static func lineHeight(forSource source: String) -> CGFloat {
         lineHeight(for: pinnedFont(forSource: source))
     }
@@ -567,8 +457,7 @@ enum BlockRenderer {
         return height
     }
 
-    /// Applies a fixed `lineHeight` across the string, preserving any existing
-    /// paragraph style (e.g. quote indent).
+    /// Set a fixed line height and keep other paragraph settings such as quote indentation.
     static func pinLineHeight(
         _ string: NSMutableAttributedString, _ lineHeight: CGFloat, lineSpacing: CGFloat = 0,
         range: NSRange? = nil
@@ -576,9 +465,8 @@ enum BlockRenderer {
         let full = range ?? NSRange(location: 0, length: string.length)
         guard full.length > 0 else { return }
         string.enumerateAttribute(.paragraphStyle, in: full) { value, range, _ in
-            // Generated regions (embeds, query results) manage their own per-line
-            // heights via `pinLineHeightPerParagraph` — a blanket base-height pin
-            // here would flatten an embedded `## heading` and clip its top.
+            // Embeds and query results set their own paragraph heights. Forcing body height
+            // here would clip embedded headings.
             if string.attribute(.embedRegion, at: range.location, effectiveRange: nil) != nil {
                 return
             }
@@ -592,11 +480,7 @@ enum BlockRenderer {
         }
     }
 
-    /// Pins each line to a fixed height derived from the *tallest* font on that
-    /// line. Unlike a single blanket pin, this keeps a heading line (or any
-    /// larger-font line) at its full height instead of clipping it to the base
-    /// metrics — used for generated regions (embeds, query results) that mix
-    /// heading and body blocks.
+    /// Size each paragraph for its tallest font so headings in embeds and query results fit.
     static func pinLineHeightPerParagraph(_ string: NSMutableAttributedString) {
         let ns = string.string as NSString
         var lineStart = 0
@@ -640,17 +524,14 @@ enum BlockRenderer {
         let body = renderBody(content: content, kind: kind, context: context, imageIndex: &imageIndex)
         guard let mutable = body.mutableCopy() as? NSMutableAttributedString else { return body }
         shrinkEmoji(mutable, scale: emojiScale)
-        // A table's "wrapped lines" are its rows: they must abut so the grid
-        // reads as one figure, so it takes no inter-line spacing.
+        // Table rows must touch so the grid lines connect.
         let isTable = context.tables && kind.isTable
         pinBlockLineHeights(mutable, kind: context.compactHeadings ? .paragraph(text: "", todo: nil) : kind,
                            lineSpacing: isTable ? 0 : lineSpacing)
         return mutable
     }
 
-    /// Scales emoji down relative to the surrounding text (emoji otherwise
-    /// render visually larger than the text at the same point size). Shared with
-    /// the focused editor so emoji are the same size focused and unfocused.
+    /// Scale emoji in both the editor and rendered text. At the surrounding font size they appear larger.
     static func shrinkEmoji(_ string: NSMutableAttributedString, scale: CGFloat) {
         // Most blocks have no emoji. Avoid enumerating composed characters
         // through Foundation unless a scalar actually needs this adjustment.
@@ -676,8 +557,7 @@ enum BlockRenderer {
         content: String, kind: BlockKind, context: Context, imageIndex: inout Int
     ) -> NSAttributedString {
         var kind = kind
-        // Where a table can't be laid out or drawn (§5.2), it reads as its raw
-        // pipe source — the honest snippet, not a half-rendered grid.
+        // Snippet views show the table's pipe source (§5.2).
         if kind.isTable, !context.tables { kind = .paragraph(text: content, todo: nil) }
         switch kind {
         case .horizontalRule:
@@ -688,9 +568,8 @@ enum BlockRenderer {
             )
         case .fence(let language, let code):
             let out = NSMutableAttributedString()
-            // Both the language tag and the code are verbatim slices of the
-            // source — the tag three characters past the opening fence, the code
-            // one line further — so a click in either maps exactly.
+            // The language starts after the three opening backticks. The code starts on the next
+            // line. Both runs keep their source offsets for caret placement.
             let firstLine = content.components(separatedBy: "\n").first ?? content
             let codeStart = (firstLine as NSString).length + 1
             if !language.isEmpty {
@@ -701,8 +580,7 @@ enum BlockRenderer {
                     sourceVerbatimKey: true,
                 ]))
             }
-            // No per-glyph background — the row cell draws one full-width box
-            // (CodeBackgroundView) so there are no gaps between lines.
+            // The row draws one full-width code background so it continues across line breaks.
             out.append(NSAttributedString(string: code, attributes: [
                 .font: NSFont.monospacedSystemFont(ofSize: baseFontSize - 1, weight: .regular),
                 .foregroundColor: NSColor.textColor,
@@ -728,11 +606,8 @@ enum BlockRenderer {
             }
             return out
         case .quote(let text):
-            // Every line gets the quote bar; continuation lines may carry
-            // their own `> ` marker (stripped) or none (Shift+Enter).
-            // The bar is a narrow space with a background fill — backgrounds
-            // cover the full line-fragment height, so adjacent lines connect
-            // without the gaps a box-drawing glyph leaves.
+            // Continuation lines can start with `> ` or come from Shift+Enter without a marker.
+            // A space with a background fill draws a bar the full height of each line fragment.
             let bar = NSMutableAttributedString(string: "\u{2005}", attributes: [
                 .backgroundColor: NSColor.tertiaryLabelColor,
                 .font: baseFont(),
@@ -756,7 +631,7 @@ enum BlockRenderer {
                 ))
             }
             if !context.inlineQuoteBar {
-                // The row view draws the bar; indent the text past it.
+                // Indent the text past the bar drawn by the row view.
                 let style = NSMutableParagraphStyle()
                 style.firstLineHeadIndent = quoteTextIndent
                 style.headIndent = quoteTextIndent
@@ -787,32 +662,22 @@ enum BlockRenderer {
 
     // MARK: - Tables (SPEC §5.2)
 
-    /// Lays a GFM pipe table out as tab-stopped rows: cells render through the
-    /// ordinary inline pipeline (refs, tags, emphasis all work), each column is
-    /// as wide as its widest cell up to `tableMaxColumnWidth`, and every cell
-    /// sits at its own left tab stop — computed per row from the cell's measured
-    /// width, so left/center/right alignment is exact instead of relying on
-    /// TextKit's center/right tab semantics. The grid itself is drawn by
-    /// `RenderedTextView` from the `tableKey` geometry.
-    ///
-    /// v1 doesn't wrap inside a cell: a cell past the column cap tail-truncates
-    /// with an ellipsis, and a table wider than the row is clipped, not reflowed.
+    /// Render GFM cells with inline formatting. Each row uses left tab stops positioned
+    /// from the measured cell widths and alignments. `RenderedTextView` draws the grid
+    /// from `tableKey`. Cells that exceed their fitted width end in an ellipsis.
     private static func renderTable(
         header: [String], alignments: [TableAlignment], rows: [[String]],
         context: Context, imageIndex: inout Int
     ) -> NSAttributedString {
         let columns = header.count
         guard columns > 0 else { return NSAttributedString() }
-        // A cell is one line, so an `{{embed}}` / `{{query}}` in it renders as the
-        // same muted chip every other constrained context shows. Expanding one
-        // here would run the query and render every result row — a whole
-        // multi-line region — only to truncate it to an ellipsis in a single-line
-        // cell, on every render of the block.
+        // Cells occupy one line. Show a placeholder for embeds and queries to avoid
+        // rendering results that the cell would truncate.
         var cellContext = context
         cellContext.resolveEmbed = { _ in nil }
         cellContext.resolveQuery = { _ in nil }
-        // Header first, then rows in source order — image indices must line up
-        // with the source's image tokens for the row view's resize rewrite.
+        // Process the header and rows in source order. Image indices must match their
+        // source tokens when the row view resizes an image.
         var lines: [[NSAttributedString]] = [header.map {
             inline($0, baseFont: bolder(baseFont()), baseColor: bodyColor,
                    context: cellContext, imageIndex: &imageIndex)
@@ -823,8 +688,6 @@ enum BlockRenderer {
                        context: cellContext, imageIndex: &imageIndex)
             })
         }
-        // Natural column width: the widest cell, capped so one long-text column
-        // can't dominate the proportions.
         var natural = [CGFloat](repeating: 0, count: columns)
         for line in lines {
             for (column, cell) in line.enumerated() where column < columns {
@@ -858,8 +721,7 @@ enum BlockRenderer {
                 case .right: x = edges[column] + pad + free
                 }
                 stops.append(NSTextTab(textAlignment: .left, location: x))
-                // A tab before *every* cell (including the first) so one stop
-                // per column positions it, whatever its alignment.
+                // The first cell also needs a tab to reach its stop.
                 out.append(NSAttributedString(string: "\t", attributes: structure))
                 out.append(cell)
             }
@@ -868,15 +730,11 @@ enum BlockRenderer {
             }
             let style = NSMutableParagraphStyle()
             style.tabStops = stops
-            // A row is one line by construction; clipping keeps an over-wide
-            // table from reflowing into a second line and breaking the grid.
+            // Keep each grid row on one line.
             style.lineBreakMode = .byClipping
-            // Breathing room inside the cell, split above and below the text so
-            // it sits centred between the row's rules.
             style.paragraphSpacingBefore = tableRowPad
             style.paragraphSpacing = tableRowPad
-            // The range covers the row's own newline too, so each paragraph —
-            // terminator included — carries exactly one row's stops.
+            // Include the newline so it uses this row's tab stops.
             out.addAttribute(.paragraphStyle, value: style,
                              range: NSRange(location: rowStart, length: out.length - rowStart))
         }
@@ -886,10 +744,7 @@ enum BlockRenderer {
         return out
     }
 
-    /// The per-cell padding a table with this many columns can afford. Padding
-    /// and slack are a fixed cost per column that scaling can't recover, so a
-    /// table with many columns in a narrow row trims its padding rather than
-    /// overflowing — the one way "never clip" can hold for any column count.
+    /// Reduce horizontal padding in narrow tables to leave room for cell text and column slack.
     static func tableCellPad(columns: Int, available: CGFloat?) -> CGFloat {
         let standard = tableCellPad
         guard let available, available > 0, columns > 0 else { return standard }
@@ -898,20 +753,13 @@ enum BlockRenderer {
         return max(1, min(standard, affordable.rounded(.down)))
     }
 
-    /// Turns natural content widths into the laid-out column widths (content plus
-    /// padding), so a table always fits `available` — no clipping at the row edge.
-    ///
-    /// `.max` fills the width exactly, `.min` only shrinks when the natural
-    /// widths would overflow. Growing scales every column alike, keeping the
-    /// content's proportions. Shrinking instead caps the widest columns and leaves
-    /// the rest alone, so the overflow comes out of the columns that have room to
-    /// give — a `Qty` column keeps its heading rather than being squeezed to `Q…`
-    /// to buy a few points for a paragraph-wide neighbour.
+    /// Column widths include padding. In `.max` mode, extra space is distributed in
+    /// proportion to each column's width. In either mode, shrink the widest columns
+    /// first so short columns can keep their natural width.
     static func fittedColumnWidths(
         natural: [CGFloat], available: CGFloat?, mode: TableWidth, pad: CGFloat
     ) -> [CGFloat] {
         let widths = natural.map { $0 + pad * 2 + tableColumnSlack }
-        // No width to fit against: natural widths, as if the row were unbounded.
         guard let available, available > 0, !widths.isEmpty else { return widths }
         let total = widths.reduce(0, +)
         if total > available {
@@ -925,10 +773,7 @@ enum BlockRenderer {
         return widths
     }
 
-    /// The largest per-column cap whose clamped widths total `available` — the
-    /// point at which the wide columns have absorbed the whole overflow and the
-    /// narrow ones are still untouched. (Every column ends up at the cap only when
-    /// even that isn't enough, i.e. an equal split.)
+    /// Find the width cap that fits the table after narrower columns take their natural widths.
     private static func widestColumnFitting(
         _ widths: [CGFloat], available: CGFloat
     ) -> CGFloat {
@@ -936,7 +781,7 @@ enum BlockRenderer {
         let ascending = widths.sorted()
         for (index, width) in ascending.enumerated() {
             let unresolved = CGFloat(ascending.count - index)
-            // Can this column — and every wider one — keep its full width?
+            // Reserve this column's natural width if the remaining columns can each get at least that much.
             if width * unresolved <= remaining {
                 remaining -= width
             } else {
@@ -946,14 +791,8 @@ enum BlockRenderer {
         return ascending.last ?? 0
     }
 
-    /// Tail-truncates a rendered cell that would overrun its column, keeping the
-    /// cell's own styling and marking the cut with an ellipsis. Composed
-    /// character sequences are dropped whole, so an emoji or accented letter
-    /// never breaks apart mid-truncation.
-    ///
-    /// The cut point is binary-searched: measuring is by far the expensive part,
-    /// and walking back one character at a time cost a full re-measure per
-    /// character — seconds of hang on a cell holding a paragraph of text.
+    /// Truncate at a composed-character boundary and preserve the cell's styling.
+    /// Binary search limits how often long cells need to be measured.
     static func truncatedCell(
         _ cell: NSAttributedString, toWidth width: CGFloat,
         measureWidth: (NSAttributedString) -> CGFloat = { $0.size().width }
@@ -975,8 +814,7 @@ enum BlockRenderer {
             out.append(ellipsis)
             return out
         }
-        // `cuts.last` is the whole cell, which the guard above proved too wide;
-        // if even the bare ellipsis overflows there's nothing narrower to show.
+        // The full cell is already too wide. Return the ellipsis alone if it also exceeds the column.
         guard ceil(measureWidth(truncated(at: 0))) <= width else { return ellipsis }
         var fitting = 0, tooWide = cuts.count - 1
         while tooWide - fitting > 1 {
@@ -992,10 +830,8 @@ enum BlockRenderer {
 
     // MARK: - Inline rendering
 
-    /// `sourceBase` is where `text` starts inside the block's content, so the
-    /// runs can record real source offsets (§5.4). Nil where that mapping isn't
-    /// tracked — a table cell or a quote line is lifted out of the content and
-    /// a wrong offset would be worse than none.
+    /// `sourceBase` is the UTF-16 offset of `text` in the block source (§5.4).
+    /// Leave it nil for runs with no known offset, such as table cells and quote lines.
     static func inline(
         _ text: String,
         baseFont: NSFont,
@@ -1015,17 +851,15 @@ enum BlockRenderer {
         return out
     }
 
-    /// The offset a block's inline `text` starts at within `content` — the length
-    /// of whatever block marker was stripped (`## `, `TODO `, …).
+    /// Find the inline text's UTF-16 offset after any block marker, such as `## ` or `TODO `.
     static func sourceBase(of text: String, in content: String) -> Int? {
         guard !text.isEmpty else { return nil }
         let range = (content as NSString).range(of: text)
         return range.location == NSNotFound ? nil : range.location
     }
 
-    /// Nested nodes (inside emphasis) share their parent's source offset: the
-    /// parser reports ranges for top-level nodes only. A lone `.text` child gets
-    /// the offset past the marker, which makes the common `**bold**` exact.
+    /// The parser gives ranges only for top-level nodes. Children share the offset
+    /// after the opening marker, which maps a single text child in `**bold**` exactly.
     private static func appendNodes(
         _ nodes: [InlineNode],
         to out: NSMutableAttributedString,
@@ -1049,14 +883,12 @@ enum BlockRenderer {
         offset.map { $0 + marker }
     }
 
-    /// Source offset of the closing delimiter after `text`, given the offset of
-    /// the text itself — where a click on the pill's trailing padding belongs.
+    /// A click on the pill's trailing padding maps to the closing delimiter after `text`.
     private static func closingMarker(_ inner: Int?, after text: String) -> Int? {
         inner.map { $0 + (text as NSString).length }
     }
 
-    /// Adds a source offset to `attributes` when there is one to add — an absent
-    /// offset must leave the keys off entirely rather than storing an empty value.
+    /// Leave the source offset attribute unset when the offset is unknown.
     private static func marked(
         at offset: Int?, _ attributes: [NSAttributedString.Key: Any]
     ) -> [NSAttributedString.Key: Any] {
@@ -1124,15 +956,8 @@ enum BlockRenderer {
                             sourceOffset: insideMarker(sourceOffset, 2),
                             context: context, imageIndex: &imageIndex)
             case .code(let s):
-                // Thin spaces give the pill *real* horizontal padding that takes
-                // part in layout — painting the pill wider than the glyphs would
-                // overlap tight neighbors and swallow source spaces. (They also
-                // stand in for the dropped backticks in caret-index mapping.)
-                // They keep the proportional font: in the mono font even a
-                // "thin" space is a full fixed-width advance, far too wide.
-                // The code text is its source text one delimiter in, so clicking
-                // inside the pill maps character for character; the padding on
-                // either side stands for the backticks and maps to them.
+                // Thin spaces reserve padding in the layout and map clicks to the source backticks.
+                // Use the surrounding font for the spaces. A monospaced font gives them a full character width.
                 let inner = insideMarker(sourceOffset, 1)
                 out.append(NSAttributedString(string: "\u{2009}", attributes: attrs([
                     inlineCodeKey: true,
@@ -1142,13 +967,11 @@ enum BlockRenderer {
                     [.font: NSFont.monospacedSystemFont(
                         ofSize: font.pointSize - 1, weight: .regular),
                      .foregroundColor: codeTextColor,
-                     // No `.backgroundColor`: `RenderedTextView` draws a single
-                     // rounded pill over the run (keyed on `inlineCodeKey`).
                      inlineCodeKey: true]))))
                 out.append(NSAttributedString(string: "\u{2009}", attributes: attrs(
                     marked(at: closingMarker(inner, after: s), [inlineCodeKey: true]))))
             case .math(let s):
-                // SwiftMath may slip from v1 (SPEC §15); render source styled.
+                // Display the math source in monospace (SPEC §15).
                 out.append(NSAttributedString(string: s, attributes: attrs(verbatim(
                     at: insideMarker(sourceOffset, 1),
                     [.font: NSFont.monospacedSystemFont(
@@ -1160,8 +983,7 @@ enum BlockRenderer {
                     break
                 }
                 let dest = URL(string: url) ?? KnopoURL.page(url)
-                // External link: underlined + a trailing ↗ marking that it
-                // leaves the app — distinct from internal page refs.
+                // Add an arrow to distinguish Markdown links from page references.
                 out.append(NSAttributedString(string: label, attributes: attrs([
                     .link: dest,
                     .foregroundColor: NSColor.linkColor,
@@ -1177,9 +999,7 @@ enum BlockRenderer {
                     out.append(NSAttributedString(string: url, attributes: attrs()))
                     break
                 }
-                // A bare URL: shown as itself, clickable, always external — no
-                // `↗` (the URL is self-evidently a link) and never the internal
-                // page fallback. `%`-encode so an unusual char can't nil the URL.
+                // Bare URLs use their own text as the label. Retry with percent encoding if needed.
                 let dest = URL(string: url)
                     ?? url.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed)
                         .flatMap(URL.init(string:))
@@ -1201,9 +1021,7 @@ enum BlockRenderer {
                 appendImage(alt: alt, src: src, size: size, imageIndex: index,
                             attrs: attrs(), to: out, context: context)
             case .pageRef(let name):
-                // Display the page's title while the link target keeps the
-                // literal (stable) name: a date reference like `2026-06-10`
-                // shows as "Jun 10th, 2026" but stays ISO in the file.
+                // The label can show a title or a formatted date. The link keeps the page's literal name.
                 let display = pageRefDisplay(name, context: context)
                 if context.inlineReference {
                     let label = context.pageRefBrackets ? "[[\(display)]]" : display
@@ -1213,7 +1031,6 @@ enum BlockRenderer {
                 let link = KnopoURL.page(name)
                 let nameAttrs = attrs([.link: link, .foregroundColor: NSColor.linkColor])
                 if context.pageRefBrackets {
-                    // Optional Logseq-style faint brackets (aesthetic, §settings).
                     let bracketAttrs = attrs([.link: link,
                                               .foregroundColor: NSColor.tertiaryLabelColor])
                     out.append(NSAttributedString(string: "[[", attributes: bracketAttrs))
@@ -1246,7 +1063,7 @@ enum BlockRenderer {
                                 font: font, color: color, strike: strike, highlight: highlight,
                                 sourceOffset: nil, context: inner, imageIndex: &imageIndex)
                     let range = NSRange(location: 0, length: preview.length)
-                    // The entire preview maps to the host's ((id)), not the target's source.
+                    // Map the whole preview to the `((id))` token in the host block.
                     preview.removeAttribute(sourceVerbatimKey, range: range)
                     preview.addAttributes(marked(at: sourceOffset, [
                         .link: KnopoURL.block(id),
@@ -1256,7 +1073,7 @@ enum BlockRenderer {
                     ]), range: range)
                     out.append(preview)
                 } else {
-                    // Broken reference: render literally, never rewrite (§7.3).
+                    // Show the broken reference literally. Never rewrite its source (§7.3).
                     out.append(NSAttributedString(
                         string: "((\(id.uuidString.lowercased())))",
                         attributes: attrs([
@@ -1270,26 +1087,21 @@ enum BlockRenderer {
                     out.append(NSAttributedString(string: "#\(name)", attributes: attrs()))
                     break
                 }
-                // No `.backgroundColor`: `RenderedTextView` draws the tag pill
-                // (keyed on `tagKey`), clamped to the run's line height so a tall
-                // inline image on the same line can't balloon it.
+                // `RenderedTextView` limits the tag background to the text height even beside a tall image.
                 out.append(NSAttributedString(string: "#\(name)", attributes: attrs([
                     .link: KnopoURL.tag(name),
                     .foregroundColor: BlockRenderer.tagColor,
                     BlockRenderer.tagKey: true,
                 ])))
             case .embed(let target):
-                // Read-only transclusion of a subtree/page (§7.6). The host
-                // block stays editable; this is the rendered (unfocused) form.
+                // Show the read-only embed while the host block is unfocused (§7.6).
                 if let rendered = context.resolveEmbed(target) {
                     if out.length > 0 || context.generatedRegionOnNewLine {
                         out.append(NSAttributedString(string: "\n", attributes: attrs()))
                     }
                     out.append(rendered)
                 } else {
-                    // No resolver in this context (e.g. a backlink list) or a
-                    // missing target: show a compact, muted, clickable chip —
-                    // not the raw `{{embed …}}` syntax.
+                    // Keep the target clickable when the embed cannot be expanded.
                     let (label, link): (String, URL)
                     switch target {
                     case .block(let id): label = "⧉ embedded block"; link = KnopoURL.block(id)
@@ -1302,16 +1114,13 @@ enum BlockRenderer {
                 }
 
             case .query(let expr):
-                // Read-only query whose results render in place (§17). The host
-                // block stays editable; this is the rendered (unfocused) form.
+                // Show query results while the host block is unfocused (§17).
                 if let rendered = context.resolveQuery(expr) {
                     if out.length > 0 || context.generatedRegionOnNewLine {
                         out.append(NSAttributedString(string: "\n", attributes: attrs()))
                     }
                     out.append(rendered)
                 } else {
-                    // No resolver here (e.g. a backlink list) — a muted chip, not
-                    // the raw `{{query …}}` syntax.
                     let chip = String(localized: "⧉ query",
                                       comment: "Placeholder chip for a query that cannot run here")
                     out.append(NSAttributedString(string: chip, attributes: attrs([
@@ -1321,7 +1130,7 @@ enum BlockRenderer {
         }
     }
 
-    /// The literal `{{embed …}}` source, for a broken/unresolved embed.
+    /// Reconstruct the Markdown source for an embed target.
     private static func embedLiteral(_ target: EmbedTarget) -> String {
         switch target {
         case .block(let id): return "{{embed ((\(id.uuidString.lowercased())))}}"
@@ -1335,11 +1144,9 @@ enum BlockRenderer {
         to out: NSMutableAttributedString,
         context: Context
     ) {
-        // Relative paths resolve against <graph-root>/assets/ (SPEC §5.1).
-        // `.standardized` collapses any `..` (Logseq writes `../assets/x.png`
-        // from a page in pages/) so the file URL actually opens. The src is a
-        // raw filesystem path, not percent-encoded, so build the URL from the
-        // path rather than `URL(string:)` (which would choke on spaces/parens).
+        // Resolve local image paths against the graph's assets directory (SPEC §5.1).
+        // Treat spaces and parentheses as filename characters. Standardize paths such
+        // as Logseq's `../assets/x.png` to resolve `..`.
         let url: URL? = src.hasPrefix("http")
             ? URL(string: src)
             : context.assetsDir?.appendingPathComponent(src).standardized
@@ -1390,9 +1197,8 @@ enum BlockRenderer {
         var descriptor = font.fontDescriptor.withSymbolicTraits(
             font.fontDescriptor.symbolicTraits.union(trait)
         )
-        // `withSymbolicTraits` drops an explicit `wght`/optical-size variation,
-        // so italic (or any trait) on light/heavy body text would snap back to
-        // regular weight — re-apply the source font's variation to keep it.
+        // `withSymbolicTraits` drops explicit weight and optical-size settings. Restore
+        // the original variation so adding italic preserves the body weight.
         if let variation = font.fontDescriptor.fontAttributes[variationKey] {
             descriptor = descriptor.addingAttributes([variationKey: variation])
         }

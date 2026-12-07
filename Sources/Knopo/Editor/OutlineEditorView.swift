@@ -6,19 +6,14 @@ import UniformTypeIdentifiers
 
 
 
-/// The outline editor (SPEC §5.4, §15): an AppKit NSTableView whose rows are
-/// the visible blocks. The focused block edits raw Markdown in one shared
-/// NSTextView; unfocused blocks render via BlockRenderer.
-///
-/// Public interface is stable: `OutlineEditorView(pageName:)` and
-/// `OutlineEditorView(pageName:zoom:)`.
+/// Each visible block occupies a table row (SPEC §5.4, §15). The focused row uses
+/// one shared NSTextView for raw Markdown. BlockRenderer draws the other rows.
 struct OutlineEditorView: View {
     @EnvironmentObject var app: AppState
     @EnvironmentObject var nav: Navigator
     let pageName: String
     var zoom: UUID? = nil
-    /// Whether this outline is a right-sidebar pane (SPEC §5.4): panes are for
-    /// reference, so they never put the caret in a block on their own.
+    /// Right-sidebar panes never request the caret on their own (SPEC §5.4).
     var inPane = false
     /// Shared scroll views know their width before AppKit measures the rows.
     var initialWidth: CGFloat? = nil
@@ -30,12 +25,10 @@ struct OutlineEditorView: View {
         OutlineEditorRepresentable(
             app: app, nav: nav, pageName: pageName, zoom: zoom,
             inPane: inPane, inJournalFeed: inJournalFeed, pagePropertySession: pagePropertySession, initialWidth: initialWidth, dataVersion: app.dataVersion,
-            // Reading these here makes the view (and updateNSView) react to find.
+            // Pass these values into the representable so SwiftUI calls `updateNSView` on changes.
             findActive: nav.findActive, findQuery: nav.findQuery,
             findStepToken: nav.findStepToken, findForward: nav.findStepForward,
-            // Reacts to a result-click's scroll-to/flash request.
             highlightToken: nav.highlightToken,
-            // …and to a `⌘J` writing-focus request.
             focusWritingToken: nav.focusWritingToken
         )
     }
@@ -58,9 +51,7 @@ private struct OutlineEditorRepresentable: NSViewRepresentable {
     let findStepToken: Int
     let findForward: Bool
     let highlightToken: Int
-    /// `Navigator.focusWritingToken`. Held only so that a `⌘J` request makes this
-    /// view differ from its last value and SwiftUI runs `updateNSView` — the
-    /// request itself is read off `nav` in `present`, which never runs otherwise.
+    /// A new token delivers each ⌘J request even when the page stays the same.
     let focusWritingToken: Int
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -108,17 +99,15 @@ private struct OutlineEditorRepresentable: NSViewRepresentable {
         context.coordinator.dataVersion = dataVersion
         controller.initialLayoutWidth = initialWidth
         controller.present(pageName: pageName, zoom: zoom, refreshContent: refreshContent)
-        // Any registered outline driving this is fine; the coordinator dedupes.
+        // The find coordinator ignores duplicate updates from other outlines.
         nav.find.sync(active: findActive, query: findQuery,
                       stepToken: findStepToken, forward: findForward)
     }
 
     static func dismantleNSView(_ nsView: OutlineContainerView, coordinator: Coordinator) {
         if let controller = coordinator.controller {
-            // Navigating away (this representable is replaced) must close any
-            // open autocomplete: its panel is a child window retained by the
-            // main window, so without this it lingers until the window closes.
-            // `endEditing` also flushes the in-progress edit session.
+            // End the edit session and close autocomplete on navigation. Its panel is a
+            // child window that the main window would otherwise retain.
             controller.endEditing()
             coordinator.find?.unregister(controller)
         }
@@ -234,20 +223,16 @@ final class OutlineTableView: NSTableView, NSMenuItemValidation {
         didSet { oldValue.cancel() }
     }
     var onWidthChange: (() -> Void)?
-    /// Every layout pass, so a pending reveal can notice that the rows moved under
-    /// it — including AppKit's own re-measures, which no delegate call announces.
+    /// AppKit can remeasure rows without calling the delegate. Check pending scroll requests on each layout pass.
     var onDidLayout: (() -> Void)?
     var onLiveResizeEnd: (() -> Void)?
     var usesSharedScrollView = false
-    /// Clipboard actions for node selection (SPEC §13), so the Edit menu's Cut,
-    /// Copy and Paste act on the selected blocks — and grey out with no selection —
-    /// rather than only their shortcuts working.
+    /// Route the Edit menu's clipboard commands to the block selection so AppKit can enable them.
     var onCut: (() -> Void)?
     var onCopy: (() -> Void)?
     var onPaste: (() -> Void)?
     var hasBlockSelection: (() -> Bool)?
-    /// Select All, which AppKit would otherwise answer with its own row selection —
-    /// invisible here, since the outline draws the node selection it keeps itself.
+    /// Select All uses the outline's block selection. AppKit's built-in row selection is invisible here.
     var onSelectAllBlocks: (() -> Bool)?
     /// Returns true if the controller consumed the key (node-selection mode).
     var onKeyDown: ((NSEvent) -> Bool)?
@@ -275,11 +260,7 @@ final class OutlineTableView: NSTableView, NSMenuItemValidation {
         (superview as? OutlineContainerView)?.invalidateIntrinsicContentSize()
     }
 
-    /// Tracer for AppKit's "reentrant operation in its NSTableView delegate"
-    /// warning (slated to become an assert): counts nesting into the table's
-    /// own layout/update passes — where AppKit runs the delegate callbacks —
-    /// and prints the offending stack when a mutating call arrives from inside
-    /// one. Silent unless the bug fires.
+    /// Track nested table updates to report the call stack for reentrant delegate mutations.
     private var updateDepth = 0
 
     private func tracedMutation(_ name: String, _ body: () -> Void) {
@@ -487,12 +468,9 @@ final class OutlineTableView: NSTableView, NSMenuItemValidation {
 
 // MARK: - Controller
 
-/// Drives the outline table: row models, focus and the shared editor, all
-/// structural operations (SPEC §5.4, §13), and commits back into AppState.
-///
-/// Reentrancy rule: after every commit the controller rebuilds rows from
-/// `app.document(for:)` instead of holding stale copies; debounced-save
-/// `dataVersion` bumps are diffed and skipped when nothing changed.
+/// Manages the outline rows, shared editor, and structural edits (SPEC §5.4, §13).
+/// After each commit, rebuild from the current AppState document. A debounced save
+/// can change `dataVersion` even when the displayed rows are current.
 @MainActor
 final class OutlineEditorController: NSObject {
 
@@ -528,18 +506,9 @@ final class OutlineEditorController: NSObject {
     /// Last `nav.highlightToken` this outline acted on, so a scroll-to/flash
     /// request fires exactly once per click.
     private var lastHighlightToken = 0
-    /// A block to scroll to and flash. It outlives its first attempt on purpose.
-    ///
-    /// Row heights are measured against the table's width, and the table is asked
-    /// for every height before SwiftUI puts it in the hierarchy — bounds 100 pt
-    /// wide, no clip view, no window, nothing to read a real width from. Measured
-    /// that narrow every row wraps many times over, so the rows stand several times
-    /// too tall and the first offset can be far from the block: this is what sent a
-    /// result click somewhere random. The heights are then re-measured, more than
-    /// once, as the layout settles — and AppKit's own passes announce none of it
-    /// through the delegate. So the reveal is re-applied from the table's layout
-    /// pass until the row stops moving under it, and abandoned after a short window,
-    /// past which the layout is the user's again.
+    /// AppKit can measure rows before SwiftUI gives the table its final width.
+    /// Wrapping then changes row heights and moves the scroll target. Keep the
+    /// request through subsequent layout passes until its deadline.
     private struct Reveal {
         let blockID: UUID
         let rightPaneNavigationToken: Int
@@ -553,11 +522,7 @@ final class OutlineEditorController: NSObject {
         var until: TimeInterval?
     }
 
-    /// The part of a scrolling outline the reader can actually see: the visible rect
-    /// less the band the window toolbar covers. The scroll view runs under the
-    /// toolbar (`contentInsets.top` is 52 pt here), and that band counts as visible
-    /// to AppKit — which is why `scrollRowToVisible` was content to leave a clicked
-    /// row as a sliver tucked beneath it.
+    /// AppKit's visible rect includes the area behind the toolbar. Exclude that area when checking a row.
     static func shownRect(visibleRect: NSRect, topOverlap: CGFloat) -> NSRect {
         var shown = visibleRect
         shown.origin.y += topOverlap
@@ -565,11 +530,8 @@ final class OutlineEditorController: NSObject {
         return shown
     }
 
-    /// Whether a reveal has nothing left to do: the row it aimed at is in sight and
-    /// the re-measures have stopped moving it. Aiming again while either is untrue is
-    /// the point of keeping the request — the row being *seen* is the goal, not the
-    /// scroll having been issued. A row taller than the viewport counts as shown once
-    /// it covers it.
+    /// The row's top must stay within one point of the last scroll target.
+    /// Short rows must be fully visible. Taller rows need only intersect the visible area.
     static func revealHasSettled(
         rowRect: NSRect, visibleRect: NSRect, topOverlap: CGFloat, scrolledTo: CGFloat?
     ) -> Bool {
@@ -588,9 +550,7 @@ final class OutlineEditorController: NSObject {
         revealIfPossible()
         return Set(rows.map(\.block.id))
     }
-    /// The cell showing the current flash and the block it was lit for, so the
-    /// flash can be taken off when that cell is reused for another row, or when a
-    /// later reveal lights a different one.
+    /// Track the highlighted block and cell so reuse or a later request can cancel the flash.
     private weak var flashedCell: OutlineRowCell?
     private(set) var flashedBlockID: UUID?
     /// Whether this outline is a right-sidebar pane. Panes are for reference: they
@@ -675,9 +635,7 @@ final class OutlineEditorController: NSObject {
     var presentAssetImportAlert: (NSAlert) -> Void = { alert in
         DispatchQueue.main.async { alert.runModal() }
     }
-    /// Spring-loading (Finder-style): a drag hovering over a collapsed row for
-    /// a moment expands it, so the drop can land *inside*. The pending target
-    /// is tracked by block id (row indices shift when rows expand).
+    /// Expand a collapsed row after a drag hovers over it. Track the block ID because expansion shifts row indexes.
     private var springBlockID: UUID?
     private var springWork: DispatchWorkItem?
 
@@ -923,9 +881,8 @@ final class OutlineEditorController: NSObject {
                 }
             }
         }
-        // `⌘J`: the caret goes to today, wherever it happens to be now — taking it
-        // from another day in the feed if that's where it was. Panes sit this out,
-        // so the request lands in the document area and not in a reference card.
+        // Each ⌘J request focuses today's writing block, even from another day in the feed.
+        // Sidebar panes leave the request for the main outline.
         if !inPane, nav.focusWritingIn == pageName {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.pageName == pageName,
@@ -939,11 +896,7 @@ final class OutlineEditorController: NSObject {
         focusForWritingIfNeeded()
     }
 
-    /// An outline whose only block is empty would otherwise render as nothing at
-    /// all — no text, and no bullet (an unfocused empty leaf hides it, §5.2). So
-    /// put the caret there instead: the bullet returns, and the editor draws its
-    /// hint. This is where a new journal day and a not-yet-created page land.
-    /// What presenting an outline should do about focus, given its rows.
+    /// Focus changes an outline can request when it opens (§5.4).
     enum WritingFocus: Equatable {
         /// Put the caret in this block — it is already an empty tail.
         case focus(UUID)
@@ -953,12 +906,8 @@ final class OutlineEditorController: NSObject {
         case none
     }
 
-    /// A journal day is somewhere you go to *write*, so today's opens ready to
-    /// type — the caret in an empty block at the end, appending one when the day
-    /// already has content. Past days stay quiet (they're opened to read, and a
-    /// caret appended there would dirty an old file). Other pages open ready only
-    /// when there is nothing to read at all: a single empty block, which is what a
-    /// page you've merely linked to looks like.
+    /// Today opens with the caret in an empty trailing block, adding one if needed.
+    /// Other days and pages request focus only when their sole block is empty.
     static func writingFocus(
         forPage pageName: String,
         isEmptyTail: Bool,
@@ -968,27 +917,18 @@ final class OutlineEditorController: NSObject {
     ) -> WritingFocus {
         let isToday = JournalDate(pageName: pageName)?.pageName == today.pageName
         if isEmptyTail, let tailBlockID {
-            // Blank page, or a trailing block left by an earlier visit — reuse it
-            // rather than stacking another empty block on every visit.
             return isToday || rowCount == 1 ? .focus(tailBlockID) : .none
         }
         return isToday ? .appendTrailing : .none
     }
 
-    /// - Parameter explicit: the user asked for this (`⌘J`), rather than it being
-    ///   the automatic "this page opens ready to write". An explicit request fires
-    ///   however many times it is asked for, and may take the caret from another
-    ///   day in the feed — which the automatic path must never do.
+    /// An explicit ⌘J request may move the caret from another day on every press.
+    /// Automatic focus must never interrupt editing in another day.
     private func focusForWritingIfNeeded(explicit: Bool = false) {
-        // Already writing here: nothing for the automatic path to ask for, but
-        // `⌘J` still moves the caret to the writing block, every press (§10).
         guard explicit || focusedBlockID == nil else { return }
-        // Otherwise once per presentation: `present` runs on every data change,
-        // and re-focusing would yank the caret back after a click elsewhere.
+        // `present` also runs on data changes. Apply automatic focus only once per presentation.
         guard explicit || autoFocusedPresentation != presentationKey else { return }
-        // Nothing at all to show — an emptied file or a preamble-only file. (A
-        // zoom always shows its root.) Give the page the block it needs, so every
-        // empty outline looks the same: one blank block with the hint in it.
+        // An empty file or one containing only a preamble needs a first block for the editor.
         if rows.isEmpty {
             autoFocusedPresentation = presentationKey
             DispatchQueue.main.async { [weak self] in
@@ -1012,8 +952,7 @@ final class OutlineEditorController: NSObject {
             rowCount: rows.count)
         guard intent != .none else { return }
         autoFocusedPresentation = presentationKey
-        // Deferred for the same reason as the hook above — the table has to be
-        // laid out and in a window before the editor can take first responder.
+        // Wait for the table to enter the window before making the editor first responder.
         DispatchQueue.main.async { [weak self] in
             guard let self,
                   explicit || (self.focusedBlockID == nil && self.mayTakeFocus) else { return }
@@ -1030,12 +969,8 @@ final class OutlineEditorController: NSObject {
         }
     }
 
-    /// Whether this outline may put the caret in a block right now. Panes never
-    /// do — they are reference cards. Nor may an outline take focus from another
-    /// *main* one: the journal feed stacks one per day, and the midnight rollover
-    /// adds an empty one while you may be typing in yesterday's. Taking focus from
-    /// a pane *is* allowed; the pane ends its own editing when its editor resigns
-    /// (`editorFocusLost`).
+    /// Only the main outline can request automatic focus. In the journal feed, only today
+    /// can request it. Preserve focus in page metadata or another main block editor.
     private var mayTakeFocus: Bool {
         guard !inPane else { return false }
         guard !inJournalFeed || JournalDate(pageName: pageName)?.pageName == JournalDate.today().pageName else { return false }
@@ -1047,12 +982,7 @@ final class OutlineEditorController: NSObject {
         return true
     }
 
-    /// Whether a row hides its bullet (SPEC §5.2). An empty leaf does — an outline
-    /// shouldn't be littered with dots for blocks holding nothing — with two
-    /// exceptions. The focused one keeps it, so a block you are about to type in
-    /// doesn't lose its dot. And a page's *only* block keeps it, because that is
-    /// the whole page: hidden, an empty page renders as nothing at all, and the
-    /// bullet is the affordance every outliner uses to say "a block lives here".
+    /// Hide an empty leaf's bullet unless the row has focus or is the only row on the page (SPEC §5.2).
     static func hidesBullet(
         content: String, hasChildren: Bool, isFocused: Bool, isOnlyRow: Bool
     ) -> Bool {
@@ -1069,18 +999,13 @@ final class OutlineEditorController: NSObject {
         return block.id
     }
 
-    /// Scrolls a programmatically focused block into view, at the foot of it with
-    /// the day above. A standing request, not one scroll: the row grows to fit the
-    /// editor and the feed re-measures after, each pass putting the offset back.
-    /// Its window is short, so it stops fighting the reader's own scrolling.
+    /// Keep the writing block visible while the editor and journal feed recalculate row heights.
     private func revealFocusedRow(_ id: UUID) {
         requestReveal(of: id, for: .writing, within: 0.5)
     }
 
-    /// Adds the trailing block today's journal opens into. Deliberately *not* a
-    /// `commit`: no save is scheduled, so merely visiting the journal can never
-    /// dirty the file — the block reaches disk only once you type in it (or the
-    /// page is saved for some other reason).
+    /// Add today's trailing block in memory. Visiting the journal must never schedule a save.
+    /// The block reaches disk on a subsequent page save.
     private func appendBlockToWriteIn() {
         var doc = app.document(for: pageName)
         let block = Block(content: "")
@@ -1102,17 +1027,9 @@ final class OutlineEditorController: NSObject {
         let content: String
     }
 
-    /// Which row a result click should scroll to and flash, or nil for none.
-    ///
-    /// The clicked id comes from the *index*, which parsed the page separately from
-    /// the copy on screen, and only `id::`-pinned blocks keep an id across parses —
-    /// so most clicks fall through to the preorder position recorded with the
-    /// request. That position is trusted only while the block sitting there still
-    /// carries the clicked content: read against an index that has moved on since,
-    /// it names an unrelated block, which is how a click landed somewhere random.
-    /// A content search is the last resort, nearest the recorded position because a
-    /// page can repeat itself. Nothing matching flashes nothing — the page stays
-    /// where it opened rather than jumping somewhere that wasn't clicked.
+    /// Only IDs pinned with `id::` survive separate parses of the index and open page.
+    /// Try the ID first, then the recorded preorder position if its content still matches.
+    /// For repeated text, prefer the match nearest that position.
     static func highlightRow(
         _ target: BlockHighlight, in candidates: [BlockAnchor],
         pathAtPosition: (Int) -> [Int]?
@@ -1138,10 +1055,7 @@ final class OutlineEditorController: NSObject {
         guard let hl = nav.highlightTarget, hl.pageKey == PageName.key(pageName),
               hl.inSidebar == inPane else { return }
         lastHighlightToken = nav.highlightToken
-        // Spent here: the click that made the request is the only navigation it
-        // applies to. Left standing it would fire again in the next outline created
-        // for this page — which has handled no token at all — so a later page-title
-        // click, sidebar pick, or ⌘K would jump to this block all over again.
+        // Consume the request here so reopening this page cannot replay an earlier result click.
         nav.consumeHighlight()
         guard let index = Self.highlightRow(
             hl,
@@ -1165,9 +1079,7 @@ final class OutlineEditorController: NSObject {
         requestReveal(of: rows[index].block.id)
     }
 
-    /// Asks for a block to be scrolled to and flashed: as soon as the geometry means
-    /// something, and again after each re-measure that moves the row, until the
-    /// layout settles.
+    /// Keep the scroll request pending while row heights settle. Result clicks also flash the block.
     private func requestReveal(of blockID: UUID, for purpose: Reveal.Purpose = .result,
                                within window: TimeInterval = 2) {
         revealRequest = Reveal(blockID: blockID, rightPaneNavigationToken: nav.rightPaneNavigationToken,
@@ -1176,10 +1088,8 @@ final class OutlineEditorController: NSObject {
         revealIfPossible()
     }
 
-    /// Deferred: the callers are the table's own reload/layout/height passes, and
-    /// scrolling or fetching a cell from inside one of those is the reentrancy this
-    /// controller avoids everywhere else — the cell handed back mid-pass is
-    /// reconfigured immediately afterwards, taking the flash with it.
+    /// Defer scrolling until AppKit finishes the current reload or layout pass.
+    /// A cell fetched mid-pass can be reconfigured before its highlight appears.
     private func revealIfPossible() {
         guard revealRequest != nil, !revealScheduled else { return }
         revealScheduled = true
@@ -1207,8 +1117,6 @@ final class OutlineEditorController: NSObject {
         if request.until == nil {
             revealRequest?.until = CACurrentMediaTime() + request.settlingTime
         }
-        // Settled for now — but the request is kept until its window runs out: more
-        // re-measures follow, and each can move the row out of view again.
         let topOverlap = tableView.enclosingScrollView?.contentInsets.top ?? 0
         if request.purpose == .history, let document = scroll.documentView {
             let rowTop = tableView.convert(tableView.rect(ofRow: row), to: document).minY
@@ -1229,10 +1137,7 @@ final class OutlineEditorController: NSObject {
                                  scrolledTo: request.lastTargetY) {
             return
         }
-        // Scroll so the row clears the toolbar band and has a row's worth of margin
-        // around it. `scrollRowToVisible` stops as soon as a row is *minimally* inside
-        // the clip, and the clip's top is under the toolbar, so it was content to
-        // leave the clicked row as a sliver beneath it.
+        // Leave a row of space around the target and account for the toolbar overlap.
         let margin = OutlineRowCell.minRowHeight
         var target = tableView.rect(ofRow: row)
         target.origin.y -= topOverlap + margin
@@ -1267,8 +1172,7 @@ final class OutlineEditorController: NSObject {
         guard request.purpose == .result else { return }
         guard let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: true)
             as? OutlineRowCell else { return }
-        // Cells are reused, so a flash still running on another row goes out first —
-        // including one this reveal itself left on a cell that has since moved on.
+        // Cancel the previous cell's flash before highlighting this one.
         if flashedCell !== cell { flashedCell?.cancelFlash() }
         cell.flash(animationsEnabled: { [preferences = app.preferences] in preferences.animationsEnabled })
         flashedCell = cell
@@ -1367,11 +1271,8 @@ final class OutlineEditorController: NSObject {
 
     // MARK: - Render/height cache
 
-    /// Structural edits rebuild every row (`rebuildRows`) and `reloadData`
-    /// re-asks every row's height, though a split/move touches only a couple of
-    /// blocks. Caching the rendered string and its measured height per block —
-    /// validated by a signature of everything the render reads — collapses both
-    /// O(all blocks) passes to O(changed blocks).
+    /// Cache each block's rendered text and measured height. Structural edits can visit
+    /// every row even when only a few blocks need new text layout.
     private struct RenderCacheEntry {
         var signature: Int
         var rendered: NSAttributedString
@@ -1391,14 +1292,8 @@ final class OutlineEditorController: NSObject {
         return max(initialLayoutWidth ?? tableView.bounds.width, 100)
     }
 
-    /// Hash of every input `renderBlock` depends on. Returns nil for blocks
-    /// whose output also depends on *other* blocks/pages and so can't be
-    /// validated from their own inputs: `{{query}}` / `{{embed}}` blocks render
-    /// from the index and must re-run each rebuild (live cross-page refresh
-    /// counts on it). `((block ref))` blocks show the target's text, so any
-    /// commit anywhere (`dataVersion`) re-renders them. When in doubt a
-    /// signature must over-invalidate — a wasted render is invisible, a stale
-    /// one is on screen.
+    /// Queries and embeds must render on each rebuild because their results depend on the index.
+    /// Block references include `dataVersion` so edits to their targets invalidate the cache.
     private func renderSignature(for block: Block, contentWidth: CGFloat) -> Int? {
         if block.content.contains("{{query") || block.content.contains("{{embed") {
             return nil
@@ -1411,8 +1306,7 @@ final class OutlineEditorController: NSObject {
         hasher.combine(BlockRenderer.density)
         hasher.combine(BlockRenderer.contentWeight)
         hasher.combine(BlockRenderer.journalDateFormat)
-        // A table lays its columns out against the row width (§5.2), so its
-        // render — alone among blocks — goes stale when the width changes.
+        // Include width for tables because it determines their column widths (§5.2).
         if BlockKind.classify(block.content).isTable { hasher.combine(contentWidth) }
         if block.content.contains("((") { hasher.combine(app.dataVersion) }
         return hasher.finalize()
@@ -1474,11 +1368,8 @@ final class OutlineEditorController: NSObject {
         renderEmbed(target, embedDepth: 0, visited: [], contentWidth: contentWidth)
     }
 
-    /// A filled circle inline bullet, as a text attachment so it sits vertically
-    /// centered on the line. Same diameter and color as `BulletView`'s dot, so
-    /// embedded/query rows read as structure like the outline's own bullets.
-    /// The drawing handler runs at draw time, so the dynamic color follows the
-    /// appearance; the cache is keyed by diameter, which changes with zoom.
+    /// Embedded and query rows use the outline bullet's diameter and color.
+    /// Zoom changes the cached diameter. The drawing handler resolves the color for the current appearance.
     private static var embedBulletCache: (diameter: CGFloat, image: NSImage)?
 
     private static func embedBulletImage(diameter: CGFloat) -> NSImage {
@@ -1504,10 +1395,8 @@ final class OutlineEditorController: NSObject {
         return bullet
     }
 
-    /// Read-only render of a `{{embed …}}` target's subtree (§7.6): an indented,
-    /// bulleted, navigable transclusion with a left bar to mark it as embedded.
-    /// Nested embeds resolve up to `maxEmbedDepth`; cycles (a target already in
-    /// `visited`) and over-deep nesting return nil → rendered literally.
+    /// Render a read-only, navigable embed (§7.6). Return nil for a cycle or at the
+    /// nesting limit so the caller can show a link to the target.
     private func renderEmbed(
         _ target: EmbedTarget, embedDepth: Int, visited: Set<EmbedTarget>,
         contentWidth: CGFloat?
@@ -1540,9 +1429,7 @@ final class OutlineEditorController: NSObject {
                     body.append(NSAttributedString(string: "\n",
                                                    attributes: [.font: BlockRenderer.baseFont()]))
                 }
-                // Indent + a real 6px bullet (a drawn circle, not a glyph) so it
-                // matches the outline's bullets exactly; the cell background
-                // marks the region as embedded.
+                // Keep the source block's bullet or number and its hanging indent.
                 let start = body.length
                 let prefix = sourceMarkerPrefix(source.markers[block.id], slot: source.widths[block.id] ?? 0,
                                                 origin: origin)
@@ -1581,8 +1468,6 @@ final class OutlineEditorController: NSObject {
         }
         walk(rootBlocks, origin: 0)
         guard body.length > 0 else { return nil }
-        // Breathing room between embedded blocks and within multi-line ones, so
-        // a transclusion isn't cramped (matches the query-result treatment).
         finishRegion(body, linkAll: link, interlineSpacing: 6, lineSpacing: 4) // click → source
         return body
     }
@@ -1615,13 +1500,9 @@ final class OutlineEditorController: NSObject {
         }
     }
 
-    /// Common finishing for a generated, read-only region (an embed's subtree or
-    /// a query's results): marks the `.embedRegion` so the cell draws the grey
-    /// box, pins line height, adds vertical breathing room, and insets the whole
-    /// thing horizontally (baked into the paragraph styles so row-height
-    /// measurement stays consistent). `linkAll` makes the whole region one click
-    /// target (embeds → their source); query results set per-line links and pass
-    /// nil.
+    /// Mark the generated region for the cell background. Set spacing and indents in the
+    /// paragraph styles so measurement includes them. Embeds link to their source.
+    /// Query results supply a separate destination for each row.
     private func finishRegion(
         _ body: NSMutableAttributedString, linkAll: URL?,
         interlineSpacing: CGFloat = 0, lineSpacing: CGFloat = 0
@@ -1653,12 +1534,10 @@ final class OutlineEditorController: NSObject {
                 .flatMap { $0.mutableCopy() as? NSMutableParagraphStyle } ?? NSMutableParagraphStyle()
             let isTable = containsTable(body, in: range)
             if style.tailIndent == 0 { style.tailIndent = -rightPad }
-            // Breathing room between rows (paragraphs) so a result list isn't
-            // cramped; keeps the larger boundary spacing on the first/last line.
+            // Preserve any larger spacing already set at the region boundaries.
             if interlineSpacing > 0, !isTable {
                 style.paragraphSpacing = max(style.paragraphSpacing, interlineSpacing)
             }
-            // …and between the wrapped/hard-broken lines *within* one block.
             if lineSpacing > 0, !isTable {
                 style.lineSpacing = max(style.lineSpacing, lineSpacing)
             }
@@ -1676,10 +1555,7 @@ final class OutlineEditorController: NSObject {
         return found
     }
 
-    /// Paints `url` as the click target across `range`, but leaves any TODO
-    /// checkbox's `knopo://toggle-todo` link intact — so a checkbox inside a
-    /// query result or embed still toggles instead of navigating to the source.
-    /// Renders one generated row the way a query result does, for tests.
+    /// Renders a generated row with query-result links for tests.
     func renderGeneratedRow(content: String, navigatingTo url: URL) -> NSAttributedString {
         let row = NSMutableAttributedString(attributedString: BlockRenderer.render(
             content: content,
@@ -1690,8 +1566,7 @@ final class OutlineEditorController: NSObject {
         return row
     }
 
-    /// Makes a generated row navigate somewhere. Anything inside it that
-    /// already links - a ref, a block ref, a TODO checkbox - keeps its target.
+    /// Fill unlinked ranges with the row destination. References and TODO checkboxes keep their own targets.
     private func addNavigationLink(_ body: NSMutableAttributedString, _ url: URL, over range: NSRange) {
         body.enumerateAttribute(.link, in: range) { value, sub, _ in
             guard value == nil else { return }
@@ -1777,8 +1652,7 @@ final class OutlineEditorController: NSObject {
             let marker = source.markers[hit.blockID]
             if hit.pageDisplayName != lastPage {
                 lastPage = hit.pageDisplayName
-                // Journal pages show their pretty date ("Apr 21st, 2026"), not
-                // the raw ISO / Logseq underscore filename form.
+                // Use the journal's display date for the page heading.
                 let title = app.displayTitle(for: hit.pageDisplayName)
                 line(NSAttributedString(string: title, attributes: [
                     .font: NSFont.systemFont(ofSize: BlockRenderer.baseFontSize, weight: .semibold),
@@ -1898,8 +1772,7 @@ final class OutlineEditorController: NSObject {
         return (rows[index].block.id, rows[index].geometry.contentOrigin)
     }
 
-    /// Full reload from the store, then re-attaches the shared editor to the
-    /// given block (if still visible).
+    /// Refresh rows from the store and restore the editor if its block is still visible.
     private func reloadAndFocus(
         _ id: UUID?, selection: NSRange?, reuseStaticRenders: Bool = true,
         folding: Bool = false, indenting: Bool = false
@@ -1910,13 +1783,8 @@ final class OutlineEditorController: NSObject {
         let previousFocus = focusedBlockID
         rebuildRows(reusingStaticRendersFrom: reuseStaticRenders ? old : nil)
         remapSelection(from: old)
-        // Move the focus marker BEFORE applying row updates: unlike the old
-        // full `reloadData()` (lazy — cells materialized after `attachEditor`
-        // updated the marker), row-level reloads reconfigure synchronously, and
-        // `viewFor` embeds the editor into whichever row matches
-        // `focusedBlockID`. With the stale marker, the previously-focused row
-        // would reconfigure into editing state (rendered text hidden) and then
-        // lose the editor to the new row — leaving it blank.
+        // Row updates configure cells synchronously. Set the focus ID first so the old
+        // row shows its rendered text when the editor moves to the new row.
         let newFocus = id.flatMap { target in
             rows.contains { $0.block.id == target } ? target : nil
         }
@@ -1930,10 +1798,8 @@ final class OutlineEditorController: NSObject {
             // A full reload discards that geometry and creates only visible cells.
             reloadedIDs = reloadAllRows()
         }
-        // The row that hosted the editor isn't necessarily in the changed set —
-        // Enter at the end of a block leaves its content (and so its cached
-        // render) untouched — but its cell is in editing state. Reload it so it
-        // shows its rendered content again once the editor moves elsewhere.
+        // A split at the end of a block can move the editor without changing the old row's
+        // text. Reload that cell so its rendered content becomes visible again.
         if let previousFocus, previousFocus != newFocus,
            !reloadedIDs.contains(previousFocus),
            let prevIndex = rows.firstIndex(where: { $0.block.id == previousFocus }) {
@@ -1958,11 +1824,7 @@ final class OutlineEditorController: NSObject {
         }
     }
 
-    /// Applies the old→new `rows` difference with row-level table updates. A
-    /// full `reloadData()` drops every materialized cell and re-creates (and
-    /// re-lays-out) each visible one — the dominant cost of a structural edit
-    /// on a large page, where a split/indent/move touches only a couple of
-    /// rows. Unchanged rows keep their live cells untouched.
+    /// Apply row-level changes so a split, indent, or move can reuse the other visible cells.
     private func applyRowChanges(from old: [Row], folding: Bool = false,
                                  indenting: Bool = false) -> Set<UUID> {
         guard tableView.numberOfRows == old.count else {
@@ -2001,11 +1863,8 @@ final class OutlineEditorController: NSObject {
                 tableView.endUpdates()
             }
         }
-        // Surviving rows whose visuals changed re-configure. The rendered
-        // comparison is by identity: the render cache returns the same instance
-        // for an unchanged block, and deliberately fresh instances for
-        // re-rendered ones — including `{{query}}`/`{{embed}}` blocks, which are
-        // never cached so their results stay live.
+        // Compare rendered strings by identity. The cache reuses the same instance for unchanged
+        // blocks. Queries and embeds get fresh instances because their results can change elsewhere.
         var oldByID: [UUID: Row] = [:]
         for row in old { oldByID[row.block.id] = row }
         var changed: [Int] = []
@@ -2195,12 +2054,9 @@ final class OutlineEditorController: NSObject {
 
     func focusBlock(_ id: UUID, selection: NSRange?) {
         tableView.blockEditAnimation.cancel()
-        // Editing exits node selection everywhere. Clear another editor's
-        // selection (journal home / panes) if it owns one…
+        // Editing clears block selection in this outline and any other outline that owns it.
         if let owner = Self.selectionOwner, owner !== self { owner.clearSelection() }
         Self.selectionOwner = nil
-        // …and clear our own, redrawing the stale rows so their dark-blue
-        // highlight doesn't linger next to the focused block.
         if hasSelection {
             let stale = selectedRows
             selectedRows = []
@@ -2308,11 +2164,8 @@ final class OutlineEditorController: NSObject {
         }
     }
 
-    /// One row per window is being edited at a time. Each outline normally ends
-    /// its own session when its editor resigns, but that runs through the editor's
-    /// *weak* `actions`, so an outline that has gone away can leave its editor
-    /// embedded and lit up with no one to clean it up. The incoming editor is the
-    /// one party guaranteed to still be here, so it does the clearing.
+    /// Each window has one active block editor. If its outline was released, the editor's
+    /// weak actions delegate can no longer end the session. Clear it when the next editor attaches.
     private func endOtherEditing() {
         guard let root = tableView.window?.contentView else { return }
         for stray in Self.embeddedEditors(in: root) where stray !== editor {
@@ -2503,10 +2356,7 @@ final class OutlineEditorController: NSObject {
         tableView.window?.makeFirstResponder(tableView)
     }
 
-    /// Selected rows whose ancestor isn't *also* selected. `copyMarkdown` emits a
-    /// block with its whole subtree, so a selected descendant is already covered
-    /// by its selected ancestor — treating only the top-most ones avoids
-    /// duplicating nested blocks on copy and gives paste a sane anchor.
+    /// Return the selected roots. Subtree operations visit their selected descendants through the parent.
     private func topMostSelectedRows() -> [Int] {
         let selectedPaths = Set(selectedRows.compactMap {
             rows.indices.contains($0) ? rows[$0].path : nil
@@ -2524,10 +2374,8 @@ final class OutlineEditorController: NSObject {
         NSPasteboard.general.setString(markdown, forType: .string)
     }
 
-    /// `⌘X`: the same Markdown `⌘C` would write, and the same removal `⌦` would
-    /// make — as one undo step, so one undo brings the blocks back. The pasteboard
-    /// is written only once the removal has gone ahead: declining the "referenced
-    /// elsewhere" prompt leaves both the page and the clipboard as they were.
+    /// Cut uses one undo step. Write to the pasteboard only after deletion succeeds
+    /// so cancelling the reference prompt preserves the clipboard.
     func cutSelection(to pasteboard: NSPasteboard = .general) {
         // A zoom root survives the removal, so it stays off the clipboard too.
         guard let markdown = selectionMarkdown(includingZoomRoot: false) else { return }
@@ -2538,11 +2386,8 @@ final class OutlineEditorController: NSObject {
 
     /// The selected blocks as Markdown, or nil when there is nothing to write.
     func selectionMarkdown(includingZoomRoot: Bool = true) -> String? {
-        // Take exactly the selected rows (re-based to the shallowest one's
-        // depth), not each block's whole subtree — selecting a parent plus one
-        // child must not drag in the parent's *unselected* children. Exception:
-        // a collapsed block's children are hidden and can't be selected, so its
-        // full subtree is included.
+        // Rebase selected rows to the shallowest selected depth. Include hidden children
+        // of collapsed blocks because the user cannot select those children individually.
         let doc = app.document(for: pageName)
         let liveByID = Dictionary(uniqueKeysWithValues: doc.blocks.flattened.map { ($0.id, $0) })
         let selected = selectedRows.sorted().filter {
@@ -2660,11 +2505,8 @@ final class OutlineEditorController: NSObject {
         for i in blocks.indices { removeBlocks(ids, from: &blocks[i].children) }
     }
 
-    /// Tab / Shift+Tab on a node selection: indent the selected run under the
-    /// block above it, or outdent it one level. Acts on the top-most selected
-    /// blocks (a selected child rides with its selected ancestor); they must be
-    /// contiguous siblings, else it's a no-op. A single block keeps the classic
-    /// outdent (which adopts trailing siblings); a run uses a plain group-lift.
+    /// Indent or outdent a contiguous run of selected siblings. Selected descendants move
+    /// with their ancestors. Outdenting a single block adopts trailing siblings.
     private func indentOutdentSelection(outdent: Bool) {
         let ids = topMostSelectedRows().compactMap {
             rows.indices.contains($0) ? rows[$0].block.id : nil
@@ -2712,9 +2554,8 @@ final class OutlineEditorController: NSObject {
 
     // MARK: - Bullet drag-and-drop (SPEC §5.4)
 
-    /// Starts a bullet drag. When the pressed block is part of the node
-    /// selection the whole selection travels (top-most blocks; descendants ride
-    /// with their ancestors); otherwise just this block and its subtree.
+    /// Dragging a selected block moves all selected roots and their subtrees.
+    /// Dragging an unselected block moves only its subtree.
     private func beginDragSession(for id: UUID, event: NSEvent, from view: NSView) {
         guard let row = rows.firstIndex(where: { $0.block.id == id }) else { return }
         if focusedBlockID != nil { endEditing() }
@@ -2774,11 +2615,8 @@ final class OutlineEditorController: NSObject {
         return dest
     }
 
-    /// Called from every `validateDrop` proposal. Hovering `.on` a collapsed
-    /// row for a moment expands it mid-drag (Finder folder spring-loading), so
-    /// the drop can land inside; moving the proposal elsewhere cancels the
-    /// pending expansion. Expand-on-drop remains the fallback for a drop that
-    /// lands before the spring fires.
+    /// Schedule expansion while the drag hovers over a collapsed row. Moving away cancels it.
+    /// Dropping before the delay expires still expands the target.
     private func updateSpringLoad(row: Int, operation: NSTableView.DropOperation) {
         let target: UUID? = (operation == .on && rows.indices.contains(row)
             && rows[row].block.collapsed) ? rows[row].block.id : nil
@@ -2811,12 +2649,8 @@ final class OutlineEditorController: NSObject {
 
     // MARK: - Commits
 
-    /// Records a structural op as its own undo step. Any keystrokes typed since
-    /// the block was focused are first flushed into a *separate* undo step, so
-    /// undoing the op reverts only the op — not the typing that preceded it
-    /// (each Cmd+Z undoes one action, SPEC §13).
-    /// Returns false, and commits nothing, for an edit that would leave a
-    /// zoomed view's subtree (see `OutlineOps.keepsZoomScope`).
+    /// Flush pending typing into its own undo step before committing the structural edit (SPEC §13).
+    /// Reject edits that would leave the zoomed subtree.
     @discardableResult
     private func commitStructural(_ doc: PageDocument, label: String,
                                   focusAfter: UUID? = nil, selectionAfter: NSRange? = nil) -> Bool {
@@ -2940,11 +2774,7 @@ final class OutlineEditorController: NSObject {
         focusBlock(id, selection: NSRange(location: min(offset, length), length: 0))
     }
 
-    /// Where a click in rendered text lands in the block's source. The rendered
-    /// form hides markers and rewrites titles, so the two index spaces differ;
-    /// `BlockRenderer` records each run's source offset and whether the run is
-    /// verbatim, which is what makes an offset *within* a run meaningful.
-    /// Returns nil when the run carries no offset.
+    /// Map a click to a source offset recorded by `BlockRenderer`. A run with no mapping returns nil.
     static func sourceOffset(inRendered rendered: NSAttributedString, at index: Int) -> Int? {
         guard rendered.length > 0 else { return nil }
         let probe = min(max(0, index), rendered.length - 1)
@@ -2959,10 +2789,8 @@ final class OutlineEditorController: NSObject {
         return verbatim ? offset + max(0, min(index, rendered.length) - effective.location) : offset
     }
 
-    /// First ~10 blocks of a page for the hover preview popover (SPEC §6.1).
-    /// No page title: the pointer is on the link that names it. A page with
-    /// nothing to show gets the chip its title carries, so the popover is never
-    /// blank.
+    /// Preview the first ten visible rows (SPEC §6.1). If they have no content to show,
+    /// use the page's empty or stub label.
     func previewAttributedString(forPage name: String) -> NSAttributedString? {
         let doc = app.document(for: name)
         let out = NSMutableAttributedString()
@@ -3051,9 +2879,7 @@ final class OutlineEditorController: NSObject {
         return NSAttributedString(attachment: attachment)
     }
 
-    /// Like `render(_:)` but for a hover preview: embeds and queries are *not*
-    /// expanded (they'd recursively transclude / run a query inside a tiny
-    /// popover) — they show as a muted chip instead.
+    /// Show embeds and queries as placeholders inside a hover preview.
     private func renderForPreview(_ content: String) -> NSAttributedString {
         BlockRenderer.render(content: content, context: BlockRenderer.Context(
             resolveBlockRef: { [weak app] id in app?.store.resolveBlock(id)?.block.content },
@@ -3333,9 +3159,7 @@ final class OutlineEditorController: NSObject {
     }
 
     @objc private func copySubtreeMarkdown(_ sender: NSMenuItem) {
-        // Read the live document, not the row cache: after typing in a child, a
-        // parent row's cached `.children` still holds the child's stale (often
-        // empty) content, so copying from it drops or blanks that child.
+        // Read from the live document. A cached parent can still hold an older copy of an edited child.
         guard let id = sender.representedObject as? UUID,
               let block = app.document(for: pageName).blocks.block(id: id) else { return }
         let pasteboard = NSPasteboard.general
@@ -3423,8 +3247,7 @@ extension OutlineEditorController: FindParticipant {
         }
         findRows = Set(findMatches.map(\.row))
         findCurrentRow = nil
-        // Only rows whose highlight changed need re-rendering — a full reload on
-        // every keystroke re-renders the whole page and makes typing crawl.
+        // Reload only rows whose find highlights changed.
         reloadFindRows(previouslyHighlighted.union(findRows))
         return findMatches.count
     }
@@ -3488,9 +3311,7 @@ extension OutlineEditorController: NSTableViewDataSource, NSTableViewDelegate {
             withIdentifier: OutlineRowCell.reuseIdentifier, owner: nil
         ) as? OutlineRowCell ?? OutlineRowCell(frame: .zero)
         cell.identifier = OutlineRowCell.reuseIdentifier
-        // Cells are reused: this one may be the one carrying the flash, now handed
-        // a different block. Left alone, the flash would go on lighting up a row
-        // nobody clicked (two lit rows, once the real one is flashed as well).
+        // Clear the flash if this cell now represents a different block.
         if cell === flashedCell, model.block.id != flashedBlockID {
             cell.cancelFlash()
             flashedCell = nil
@@ -3508,10 +3329,8 @@ extension OutlineEditorController: NSTableViewDataSource, NSTableViewDelegate {
         case .fence: isCode = true
         default: break
         }
-        // A block containing an embed or a query gets the grey region
-        // background (§7.6, §17). A block that is *nothing but* one of those also
-        // hides its own bullet, since the generated rows draw theirs; a block
-        // mixing text + an embed/query keeps its bullet for the text.
+        // Give embeds and queries a region background (§7.6, §17). Hide the host bullet
+        // when the generated rows supply all the content.
         let nodes = InlineParser.parse(model.block.content)
         let isEmbed = nodes.contains {
             switch $0 { case .embed, .query: return true; default: return false }
@@ -3728,9 +3547,7 @@ extension OutlineEditorController: BlockEditorActions {
         if wasNumbered != rows[index].block.isNumbered {
             reloadAndFocus(id, selection: editor.selectedRange(), indenting: true)
         }
-        // No bullet toggle here: the focused block always shows its bullet, so
-        // emptying it mid-edit must not hide the dot. Unfocused empty leaves
-        // hide it at configure time (when focus moves away and the row reloads).
+        // A focused block keeps its bullet when emptied. Check whether to hide it when the row loses focus.
         let current = tableView.rect(ofRow: index).height
         let updated = self.tableView(tableView, heightOfRow: index)
         if abs(current - updated) > 0.5 {
@@ -3759,10 +3576,8 @@ extension OutlineEditorController: BlockEditorActions {
             reloadAndFocus(id, selection: NSRange(location: 0, length: 0))
             return
         }
-        // The editor shows the full source (content + property lines). Splitting
-        // only ever divides the *content*; clamp the caret into the content
-        // region so properties always stay with the original block — Enter in
-        // the property area just makes a new empty block below.
+        // Split only the block content. Properties stay with the original block, so Enter
+        // in the property area creates an empty block below.
         let contentUTF16 = (block.content as NSString).length
         let caret = min(max(offset, 0), contentUTF16)
         let characterOffset = Self.characterOffset(forUTF16Offset: caret, in: block.content)
@@ -3900,11 +3715,8 @@ extension OutlineEditorController: BlockEditorActions {
         }
     }
 
-    /// `↑`/`↓` off the first/last visual line moves to the adjacent block, landing
-    /// in the same column the caret already occupied — the way a vertical move
-    /// behaves within one text view. The column is carried across consecutive
-    /// hops (a short block in between doesn't pull the caret to its end) and
-    /// dropped as soon as the caret moves for any other reason.
+    /// Carry the caret's horizontal position across consecutive ↑/↓ moves between blocks.
+    /// A shorter intervening line must not reset the column. Other caret moves clear it.
     func editorFocusAdjacent(by delta: Int) {
         guard let id = focusedBlockID,
               let index = rows.firstIndex(where: { $0.block.id == id }) else { return }
@@ -3924,10 +3736,8 @@ extension OutlineEditorController: BlockEditorActions {
 
     func editorCaretMoved() {
         verticalGoalX = nil
-        // Only for a caret move in a *focused* editor. `attachEditor` sets the
-        // selection before handing over first responder, and scrolling there
-        // re-lays out the table under the cell we are attaching to — which
-        // detaches the editor again and the block never takes focus at all.
+        // `attachEditor` sets the selection before making the editor first responder.
+        // Scrolling during attachment can trigger layout and detach the editor again.
         guard editor.window?.firstResponder === editor else { return }
         editor.revealCaret()
     }

@@ -268,11 +268,7 @@ final class BlockEditorTextView: NSTextView {
             + view.textContainerInset.height * 2
     }
 
-    /// Replaces the content without notifying the controller (used when the
-    /// editor moves into a newly focused block). No-op when the text already
-    /// matches, preserving caret and selection across reloads.
-    /// Deletes the auto-inserted trailing space if the caret is still right
-    /// after it (guards against the caret having moved, e.g. a click elsewhere).
+    /// Remove the automatically inserted space only if the caret is still immediately after it.
     private func removePendingTrailingSpace(at expected: Int?) {
         guard let expected, expected > 0, selectedRange().location == expected else { return }
         let ns = string as NSString
@@ -280,6 +276,8 @@ final class BlockEditorTextView: NSTextView {
         insertText("", replacementRange: NSRange(location: expected - 1, length: 1))
     }
 
+    /// Load the block text without notifying the controller. When the text matches,
+    /// preserve the selection and refresh highlighting and the empty-block hint.
     func setContent(_ text: String) {
         pendingTrailingSpaceCaret = nil // editor reused for another block
         numberedTypingPrefix = false
