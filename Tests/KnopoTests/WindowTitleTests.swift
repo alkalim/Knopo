@@ -20,6 +20,17 @@ import Testing
         #expect(window.title == "Summit 2026")
     }
 
+    @Test func separatePageFitsInACompactWindow() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = GraphManager()
+        let app = try manager.acquire(root)
+        defer { app.shutdown() }
+        let request = WindowRequest(root: root, target: .page(name: "Welcome to Knopo"))
+        let host = NSHostingController(rootView: WindowRoot(manager: manager, request: request))
+        #expect(host.sizeThatFits(in: CGSize(width: 320, height: 600)).width == 320)
+    }
+
     @Test func separateWindowRestoresItsOwnSizeAndPosition() async throws {
         let screen = try #require(NSScreen.main).visibleFrame
         let defaults = UserDefaults.standard
@@ -44,7 +55,8 @@ import Testing
         let first = openWindow()
         defer { first.orderOut(nil) }
         try await waitUntil { first.contentRect(forFrameRect: first.frame).size == NSSize(width: 900, height: 600) }
-        let resized = NSRect(x: screen.minX + 20, y: screen.minY + 40, width: 960, height: 580)
+        #expect(first.minSize.width == 320)
+        let resized = NSRect(x: screen.minX + 20, y: screen.minY + 40, width: 320, height: 580)
         first.setFrame(resized, display: true)
         try await waitUntil { WindowGeometry.savedFrame(forKey: separateKey) == resized }
 
@@ -56,9 +68,10 @@ import Testing
 
         let tab = openWindow(separately: false)
         defer { tab.orderOut(nil) }
+        #expect(tab.minSize.width == 900)
         second.addTabbedWindow(tab, ordered: .above)
         tab.makeKeyAndOrderFront(nil)
-        let moved = resized.offsetBy(dx: 12, dy: 10)
+        let moved = tab.frame.offsetBy(dx: 12, dy: 10)
         tab.setFrame(moved, display: true)
         try await waitUntil { WindowGeometry.savedFrame(forKey: separateKey) == moved }
         #expect(WindowGeometry.savedFrame() == screen)

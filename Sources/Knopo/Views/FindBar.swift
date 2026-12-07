@@ -17,7 +17,7 @@ struct FindBar: View {
                 onPrevious: { nav.findPrevious() },
                 onCancel: { nav.closeFind() }
             )
-            .frame(width: 240, height: 24)
+            .frame(minWidth: 80, maxWidth: 240, minHeight: 24, maxHeight: 24)
 
             Text(matchLabel)
                 .font(.callout)
@@ -34,9 +34,8 @@ struct FindBar: View {
 
             Button("Done") { nav.closeFind() }
                 .keyboardShortcut(.cancelAction) // Esc closes
-
-            Spacer(minLength: 0)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .background(.bar)

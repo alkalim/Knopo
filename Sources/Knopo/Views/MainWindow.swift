@@ -18,8 +18,9 @@ struct MainWindow: View {
         _sidebarTransition = StateObject(wrappedValue: SidebarTransition.State(hideSidebar: hideSidebar))
     }
 
-    private let mainMinWidth: CGFloat = 320
+    static let mainMinWidth: CGFloat = 320
     private let rightMinWidth: CGFloat = 280
+    private let compactPaneWidth: CGFloat = 180
 
     var body: some View {
         // Read the history into body-level values so the toolbar's menus rebuild
@@ -27,6 +28,7 @@ struct MainWindow: View {
         // closure isn't enough; SwiftUI doesn't re-run it on every nav change.
         let backTitles = nav.backTitles
         let forwardTitles = nav.forwardTitles
+        let detailMinimum = Self.mainMinWidth + (nav.rightPanes.isEmpty ? 0 : compactPaneWidth + 1)
         // Keep the native source-list material and resizable divider.
         return NavigationSplitView(columnVisibility: sidebarTransition.visibility) {
             Sidebar()
@@ -63,7 +65,10 @@ struct MainWindow: View {
                     }
                 }
             }
+            .frame(minWidth: detailMinimum)
         }
+        // A collapsed sidebar still contributes to the split view's measured minimum.
+        .frame(minWidth: sidebarTransition.visibility.wrappedValue == .detailOnly ? detailMinimum : nil)
         .background(SidebarTransition.WindowAttachment(state: sidebarTransition,
                                                        preferences: app.preferences))
         // The system background frosts the toolbar and draws its bottom line.
@@ -100,7 +105,7 @@ struct MainWindow: View {
     private func rightWidth(available: CGFloat) -> CGFloat {
         let desired = rightFraction.map { $0 * available }
             ?? min(max(available * 0.4, rightMinWidth), 520)
-        let maxRight = max(120, available - mainMinWidth)
+        let maxRight = max(compactPaneWidth, available - Self.mainMinWidth - 1)
         return min(max(desired, rightMinWidth), maxRight)
     }
 
@@ -127,12 +132,13 @@ struct MainWindow: View {
                         DragGesture(coordinateSpace: .global)
                             .updating($isDraggingDivider) { _, dragging, _ in dragging = true }
                             .onChanged { value in
+                                let maxRight = available - Self.mainMinWidth - 1
+                                guard maxRight > rightMinWidth else { return }
                                 let base = dragStartWidth ?? rightWidth(available: available)
                                 if dragStartWidth == nil {
                                     OutlineScrollAnchor.beginDividerResize(in: sidebarTransition.window)
                                     dragStartWidth = base
                                 }
-                                let maxRight = max(rightMinWidth, available - mainMinWidth)
                                 // Dragging left (negative translation) grows the panel.
                                 let width = min(max(base - value.translation.width,
                                                     rightMinWidth), maxRight)

@@ -245,7 +245,6 @@ struct KnopoApp: App {
         // `as String`: the app's name is a proper noun, not a translatable key.
         WindowGroup("Knopo" as String, for: WindowRequest.self) { request in
             WindowRoot(manager: manager, request: request.wrappedValue)
-                .frame(minWidth: 900, minHeight: 560)
                 // The request sets the starting page. Discard it before scene restoration.
                 .onAppear { request.wrappedValue = nil }
         }
@@ -329,7 +328,7 @@ private struct GraphCommands: Commands {
 
 /// One window. Owns the window's `GraphHandle` (its current graph); rebuilds the
 /// inner view when the window switches graphs, so the Navigator re-binds.
-private struct WindowRoot: View {
+struct WindowRoot: View {
     @StateObject private var handle: GraphHandle
 
     init(manager: GraphManager, request: WindowRequest?) {
@@ -337,9 +336,11 @@ private struct WindowRoot: View {
     }
 
     var body: some View {
+        let minimum = WindowGeometry.minimumSize(openedSeparately: handle.openedSeparately)
         GraphView(app: handle.app, initialTarget: handle.initialTarget, openGraph: handle.openGraph)
             .id(ObjectIdentifier(handle.app))
             .background(WindowGeometry(openedSeparately: handle.openedSeparately))
+            .frame(minWidth: handle.openedSeparately ? nil : minimum.width, minHeight: minimum.height)
     }
 }
 
@@ -440,6 +441,10 @@ struct WindowGeometry: NSViewRepresentable {
     static let mainFrameKey = "KnopoMainWindowFrame"
     static let separateFrameKey = "KnopoSeparateWindowFrame"
 
+    static func minimumSize(openedSeparately: Bool) -> NSSize {
+        NSSize(width: openedSeparately ? MainWindow.mainMinWidth : 900, height: 560)
+    }
+
     /// The last saved window frame, if present, valid, and on an attached
     /// screen. Used both to restore the frame and to seed the WindowGroup's
     /// default size so the window opens at the remembered size (no resize flash).
@@ -471,7 +476,7 @@ struct WindowGeometry: NSViewRepresentable {
             center.removeObserver(self)
             guard let window else { return }
 
-            window.minSize = NSSize(width: 900, height: 560)
+            window.minSize = WindowGeometry.minimumSize(openedSeparately: openedSeparately)
             window.tabbingIdentifier = "knopo"
             if openedSeparately {
                 Self.separateWindows.add(window)
