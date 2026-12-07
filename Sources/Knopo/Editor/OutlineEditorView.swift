@@ -581,6 +581,7 @@ final class OutlineEditorController: NSObject {
         var before: PageDocument
         var initial: OutlineEditorSnapshot
         var current: OutlineEditorSnapshot
+        var previousEdit: BlockTextEdit?
     }
     private var editSession: EditSession?
     weak var pagePropertySession: PagePropertyEditSession?
@@ -603,8 +604,7 @@ final class OutlineEditorController: NSObject {
 
     func rebaseEditSession() {
         guard let state = currentOutlineEditorSnapshot() else { return }
-        editSession?.before = app.document(for: pageName)
-        editSession?.initial = state
+        editSession = EditSession(before: app.document(for: pageName), initial: state, current: state)
     }
 
     private func undoEditing(before: OutlineEditorSnapshot?, after: OutlineEditorSnapshot?) -> OutlineEditorUndo {
@@ -758,7 +758,9 @@ final class OutlineEditorController: NSObject {
             let markdown = "[\(label)](\(url))"
             let loc = min(caret, (self.editor.string as NSString).length)
             self.editor.setSelectedRange(NSRange(location: loc, length: 0))
-            self.editor.insertText(markdown, replacementRange: NSRange(location: loc, length: 0))
+            self.editor.finishTypingGroup {
+                self.editor.insertText(markdown, replacementRange: NSRange(location: loc, length: 0))
+            }
             self.editor.setSelectedRange(
                 NSRange(location: loc + (markdown as NSString).length, length: 0))
         }
@@ -783,8 +785,9 @@ final class OutlineEditorController: NSObject {
                   let markdown = self.editorImportAssets(panel.urls) else { return }
             let loc = min(caret, (self.editor.string as NSString).length)
             self.editor.setSelectedRange(NSRange(location: loc, length: 0))
-            self.editor.insertText(markdown,
-                                   replacementRange: NSRange(location: loc, length: 0))
+            self.editor.finishTypingGroup {
+                self.editor.insertText(markdown, replacementRange: NSRange(location: loc, length: 0))
+            }
         }
     }
 
@@ -802,7 +805,9 @@ final class OutlineEditorController: NSObject {
             let ref = "[[\(JournalDate(date: date).pageName)]]"
             let loc = min(caret, (self.editor.string as NSString).length)
             self.editor.setSelectedRange(NSRange(location: loc, length: 0))
-            self.editor.insertText(ref, replacementRange: NSRange(location: loc, length: 0))
+            self.editor.finishTypingGroup {
+                self.editor.insertText(ref, replacementRange: NSRange(location: loc, length: 0))
+            }
             self.editor.setSelectedRange(
                 NSRange(location: loc + (ref as NSString).length, length: 0))
         }
@@ -2064,7 +2069,7 @@ final class OutlineEditorController: NSObject {
             selectionAnchor = nil
             stale.forEach(reloadRow)
         }
-        flushEditSessionUndo() // close the previous block's typing into one undo step
+        flushEditSessionUndo()
         let previous = focusedBlockID
         attachEditor(to: id, selection: selection, startSession: true)
         if let previous, previous != id,
@@ -2083,20 +2088,25 @@ final class OutlineEditorController: NSObject {
         reloadAndFocus(id, selection: NSRange(location: 0, length: 0))
     }
 
-    private var canBeginPageProperties: Bool {
-        guard zoom == nil, pagePropertySession != nil,
-              let session = editSession, let id = focusedBlockID,
-              let original = session.before.blocks.first, original.id == id,
-              original.content.isEmpty, original.properties.isEmpty, original.children.isEmpty,
-              session.initial.text.isEmpty,
-              app.document(for: pageName).blocks.first?.id == id else { return false }
-        return true
+    private var firstBlockForPageProperty: Block? {
+        guard zoom == nil, pagePropertySession != nil, let session = editSession,
+              let id = focusedBlockID, app.document(for: pageName).blocks.first?.id == id else { return nil }
+        let first = app.firstTypingEntry(for: session.current.typingSession)
+        let document = first?.before.first ?? session.before
+        let editor = first?.editor?.before ?? session.initial
+        guard let block = document.blocks.first, block.id == id, editor.text.isEmpty,
+              block.content.isEmpty, block.properties.isEmpty, block.children.isEmpty else { return nil }
+        return block
+    }
+
+    private func isEditingPageTags(_ text: String) -> Bool {
+        text.prefix(6).lowercased() == "tags::" && firstBlockForPageProperty != nil
     }
 
     /// Completing a property in an initially empty first block starts page metadata.
     private func promoteFirstPropertyLine() -> Bool {
-        guard canBeginPageProperties, let metadata = pagePropertySession,
-              let session = editSession, let original = session.before.blocks.first,
+        guard let original = firstBlockForPageProperty, let metadata = pagePropertySession,
+              let session = editSession,
               !editor.string.contains(where: { $0.isNewline }),
               let property = PageParser.matchProperty(editor.string),
               PageDocument.isValidPreambleProperty(property),
@@ -2109,7 +2119,8 @@ final class OutlineEditorController: NSObject {
         guard document.insertPreambleProperty(property, at: index) else { return false }
         let state = OutlineEditorSnapshot(block: original, selection: NSRange(location: 0, length: 0))
         app.commit(document, undoLabel: L("Edit Page Properties"), before: before,
-                   editor: undoEditing(before: session.initial, after: state), numberingChanged: false)
+                   editor: undoEditing(before: state, after: state), numberingChanged: false,
+                   replacingTyping: session.current.typingSession)
         // The property and its typing are one undo step, not a transient block-property edit.
         editSession = nil
         endEditing()
@@ -2140,7 +2151,7 @@ final class OutlineEditorController: NSObject {
         editor.emptyHint = rows.count == 1 ? BlockRenderer.emptyBlockHint : nil
         // Edit the full source — content plus user `key:: value` lines (§3.2).
         editor.setContent(editSession?.current.text ?? block.editableSource)
-        autocomplete.pagePropertyEditing = canBeginPageProperties && editor.string.lowercased().hasPrefix("tags::")
+        autocomplete.pagePropertyEditing = isEditingPageTags(editor.string)
         guard let cell = tableView.view(atColumn: 0, row: index, makeIfNecessary: true)
             as? OutlineRowCell else { return }
         cell.embedEditor(editor)
@@ -2683,21 +2694,22 @@ final class OutlineEditorController: NSObject {
         flushEditSessionUndo()
     }
 
-    private func flushEditSessionUndo() {
-        guard let session = editSession, let state = currentOutlineEditorSnapshot() else { return }
+    private func pendingTypingEntry(endingAt state: OutlineEditorSnapshot) -> AppState.UndoEntry? {
+        guard let session = editSession else { return nil }
         let before = session.before
-        let id = state.id
+        let initial = session.initial
         let current = app.document(for: pageName)
-        guard let b = before.blocks.block(id: id), let c = current.blocks.block(id: id) else {
-            return
-        }
-        if b.content != c.content || b.properties != c.properties
-            || state.text != session.initial.text {
-            app.commit(current, undoLabel: "Edit Block", before: before,
-                       editor: undoEditing(before: session.initial, after: state), numberingChanged: false)
-        }
-        editSession?.before = current
-        editSession?.initial = state
+        guard let b = before.blocks.block(id: state.id), let c = current.blocks.block(id: state.id),
+              b.content != c.content || b.properties != c.properties || state.text != initial.text
+        else { return nil }
+        return AppState.UndoEntry(label: "Edit Block", before: [before], after: [current],
+                                  editor: undoEditing(before: initial, after: state), typingSession: state.typingSession)
+    }
+
+    private func flushEditSessionUndo() {
+        guard let state = currentOutlineEditorSnapshot() else { return }
+        if let entry = pendingTypingEntry(endingAt: state) { app.pushUndo(entry) }
+        rebaseEditSession()
     }
 
     // MARK: - Row actions
@@ -3546,12 +3558,34 @@ extension OutlineEditorController: NSDraggingSource {
 
 extension OutlineEditorController: BlockEditorActions {
 
+    func editorFinishedTypingGroup() {
+        editSession?.current.selection = editor.selectedRange()
+        editSession?.previousEdit = nil
+    }
+
+    func editorWillChangeText(_ edit: BlockTextEdit) {
+        guard let previousState = editSession?.current else { return }
+        let selection = editor.selectedRange()
+        if let previous = editSession?.previousEdit,
+           selection == previousState.selection, edit.continues(previous) {
+            editSession?.previousEdit = edit
+            return
+        }
+        if let entry = pendingTypingEntry(endingAt: previousState) {
+            app.pushUndo(entry)
+        }
+        editSession?.before = app.document(for: pageName)
+        editSession?.initial = previousState
+        editSession?.initial.selection = selection
+        editSession?.previousEdit = edit
+    }
+
     func editorTextDidChange(_ text: String) {
         guard let id = focusedBlockID,
               let index = rows.firstIndex(where: { $0.block.id == id }) else { return }
         var doc = app.document(for: pageName)
         guard let path = doc.blocks.path(to: id) else { return }
-        autocomplete.pagePropertyEditing = canBeginPageProperties && text.lowercased().hasPrefix("tags::")
+        autocomplete.pagePropertyEditing = isEditingPageTags(text)
         // The editor text is the block's full source — re-split into content
         // and user properties (§3.2), preserving id/collapsed.
         let wasNumbered = rows[index].block.isNumbered

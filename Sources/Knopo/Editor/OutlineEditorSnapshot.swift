@@ -3,6 +3,7 @@ import KnopoCore
 
 /// Editor-only data that cannot be recovered from the stored block properties.
 struct OutlineEditorSnapshot {
+    let typingSession = UUID()
     var id: UUID
     var text: String
     var numberingSnapshot: [BlockProperty]

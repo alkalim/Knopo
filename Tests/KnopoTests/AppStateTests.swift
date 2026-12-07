@@ -156,10 +156,7 @@ import KnopoCore
         #expect(app.pageNames(matching: "CAFE") == [cafe])
     }
 
-    /// Keystrokes coalesce into one undo entry per edit session (SPEC §13), and
-    /// that entry doesn't exist until the session closes — so undo has to close
-    /// the open session *before* it pops, or it steps past the edit you just made.
-    /// (Pressing ⌘Z right after deleting a word used to do nothing at all.)
+    /// Undo must close pending typing before popping the most recent entry.
     @MainActor
     @Test func undoClosesThePendingEditSessionBeforePopping() throws {
         let root = FileManager.default.temporaryDirectory

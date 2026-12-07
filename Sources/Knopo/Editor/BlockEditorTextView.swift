@@ -1,10 +1,25 @@
 import AppKit
 import KnopoCore
 
+/// Adjacent inserts share a word. A run of spaces belongs to the following word.
+enum BlockTextEdit {
+    case insertion, whitespace, backwardDeletion, forwardDeletion, separate
+
+    func continues(_ previous: Self) -> Bool {
+        switch self {
+        case .insertion: previous == .insertion || previous == .whitespace
+        case .separate: false
+        default: self == previous
+        }
+    }
+}
+
 /// Actions the focused-block editor forwards to the outline controller
 /// (SPEC §5.4, §13). The editor itself never mutates documents.
 @MainActor
 protocol BlockEditorActions: AnyObject {
+    func editorFinishedTypingGroup()
+    func editorWillChangeText(_ edit: BlockTextEdit)
     func editorTextDidChange(_ text: String)
     func editorSplit(atUTF16Offset offset: Int)
     func editorIndent()
@@ -64,6 +79,8 @@ final class BlockEditorTextView: NSTextView {
     var pendingTrailingSpaceCaret: Int?
 
     private var isSettingContent = false
+    private var isFinishingTypingGroup = false
+    private var isPasting = false
     private var isDirectTyping = false
     private var numberedTypingPrefix = false
 
@@ -268,12 +285,20 @@ final class BlockEditorTextView: NSTextView {
             + view.textContainerInset.height * 2
     }
 
+    /// Generated edits belong to the trigger that produced them.
+    func finishTypingGroup(_ change: () -> Void) {
+        isFinishingTypingGroup = true
+        change()
+        isFinishingTypingGroup = false
+        actions?.editorFinishedTypingGroup()
+    }
+
     /// Remove the automatically inserted space only if the caret is still immediately after it.
     private func removePendingTrailingSpace(at expected: Int?) {
         guard let expected, expected > 0, selectedRange().location == expected else { return }
         let ns = string as NSString
         guard expected <= ns.length, ns.character(at: expected - 1) == 0x20 /* space */ else { return }
-        insertText("", replacementRange: NSRange(location: expected - 1, length: 1))
+        finishTypingGroup { insertText("", replacementRange: NSRange(location: expected - 1, length: 1)) }
     }
 
     /// Load the block text without notifying the controller. When the text matches,
@@ -325,6 +350,7 @@ final class BlockEditorTextView: NSTextView {
             // Re-select the inner text (not the markers) for repeat presses.
             setSelectedRange(NSRange(
                 location: sel.location + (typed as NSString).length, length: sel.length))
+            actions?.editorFinishedTypingGroup()
             return
         }
         super.insertText(insertString, replacementRange: replacementRange)
@@ -420,7 +446,7 @@ final class BlockEditorTextView: NSTextView {
               caret.location > 0, string.hasSuffix("\n"),
               BlockKind.classify(String(string.dropLast())).isTable
         else { return }
-        insertText("", replacementRange: NSRange(location: caret.location - 1, length: 1))
+        finishTypingGroup { insertText("", replacementRange: NSRange(location: caret.location - 1, length: 1)) }
     }
 
     /// Wraps the selection in a Markdown emphasis marker (`**` bold, `*` italic),
@@ -624,15 +650,18 @@ final class BlockEditorTextView: NSTextView {
     }
 
     override func paste(_ sender: Any?) {
-        if pasteKnopoContent() { return }
-        super.paste(sender)
+        performPaste { super.paste(sender) }
     }
 
-    /// Plain-text text views can receive Cmd+V through this selector instead of
-    /// `paste(_:)`. Keep both responder paths behaviorally identical.
+    /// Plain-text text views can receive Cmd+V through either selector.
     override func pasteAsPlainText(_ sender: Any?) {
-        if pasteKnopoContent() { return }
-        super.pasteAsPlainText(sender)
+        performPaste { super.pasteAsPlainText(sender) }
+    }
+
+    func performPaste(from pasteboard: NSPasteboard = .general, fallback: () -> Void) {
+        isPasting = true
+        defer { isPasting = false }
+        if !pasteKnopoContent(from: pasteboard) { fallback() }
     }
 
     /// Handles Knopo's structured and asset clipboard forms. Returns false for an
@@ -663,6 +692,7 @@ final class BlockEditorTextView: NSTextView {
             autocomplete?.suppressNextTextChange()
             insertText(completion.insertion, replacementRange: completion.replacementRange)
             setSelectedRange(NSRange(location: completion.caretLocation, length: 0))
+            actions?.editorFinishedTypingGroup()
             if let id = completion.blockID {
                 actions?.editorPersistPastedBlockReference(id)
             }
@@ -701,6 +731,27 @@ final class BlockEditorTextView: NSTextView {
     }
 
     // MARK: - Change notifications
+
+    override func shouldChangeText(in affectedCharRange: NSRange, replacementString: String?) -> Bool {
+        guard super.shouldChangeText(in: affectedCharRange, replacementString: replacementString) else { return false }
+        guard !isSettingContent, !hasMarkedText(), !isFinishingTypingGroup,
+              let replacementString else { return true }
+        let selection = selectedRange()
+        let edit: BlockTextEdit
+        if isPasting || selection.length > 0 {
+            edit = .separate
+        } else if replacementString.isEmpty && affectedCharRange.length > 0 {
+            edit = affectedCharRange.location == selection.location ? .forwardDeletion : .backwardDeletion
+        } else if affectedCharRange != selection {
+            edit = .separate
+        } else if replacementString.first?.isWhitespace == true {
+            edit = .whitespace
+        } else {
+            edit = .insertion
+        }
+        actions?.editorWillChangeText(edit)
+        return true
+    }
 
     override func didChangeText() {
         super.didChangeText()

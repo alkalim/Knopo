@@ -589,10 +589,166 @@ import KnopoCore
         }
     }
 
+    @Test func undoGroupsWordsWithTheirLeadingSpaces() throws {
+        try withEmptyPageEditor { app, _, _, window in
+            let editor = try #require(window.firstResponder as? BlockEditorTextView)
+            for character in "bring the blue 📓" {
+                editor.insertText(String(character), replacementRange: editor.selectedRange())
+            }
+            for expected in ["bring the blue", "bring the", "bring", ""] {
+                app.undo()
+                #expect(editor.string == expected)
+                #expect(editor.selectedRange() == NSRange(location: expected.utf16.count, length: 0))
+            }
+            for expected in ["bring", "bring the", "bring the blue", "bring the blue 📓"] {
+                app.redo()
+                #expect(editor.string == expected)
+                #expect(editor.selectedRange() == NSRange(location: expected.utf16.count, length: 0))
+            }
+        }
+    }
+
+    @Test func undoKeepsMarkedTextCompositionTogether() throws {
+        try withEmptyPageEditor { app, _, _, window in
+            let editor = try #require(window.firstResponder as? BlockEditorTextView)
+            let insertion = NSRange(location: NSNotFound, length: 0)
+            for marked in ["k", "か"] {
+                editor.setMarkedText(marked, selectedRange: NSRange(location: 1, length: 0),
+                                     replacementRange: insertion)
+            }
+            editor.insertText("か", replacementRange: insertion)
+            app.undo()
+            #expect(editor.string.isEmpty)
+            app.redo()
+            #expect(editor.string == "か")
+        }
+    }
+
+    @Test func inlinePasteHasItsOwnUndoStep() throws {
+        try withEmptyPageEditor { app, _, _, window in
+            let editor = try #require(window.firstResponder as? BlockEditorTextView)
+            let pasteboard = NSPasteboard.withUniqueName()
+            defer { pasteboard.releaseGlobally() }
+            pasteboard.setString("x", forType: .string)
+            editor.insertText("a", replacementRange: editor.selectedRange())
+            editor.performPaste(from: pasteboard) {
+                #expect(editor.readSelection(from: pasteboard, type: .string))
+            }
+            editor.insertText("b", replacementRange: editor.selectedRange())
+            app.undo()
+            #expect(editor.string == "ax")
+            app.undo()
+            #expect(editor.string == "a")
+            app.redo()
+            #expect(editor.string == "ax")
+        }
+    }
+
+    @Test func undoSeparatesDeletionsCaretMovesAndSelectionReplacements() throws {
+        try withEmptyPageEditor { app, _, _, window in
+            let editor = try #require(window.firstResponder as? BlockEditorTextView)
+            editor.insertText("blue", replacementRange: editor.selectedRange())
+            editor.deleteBackward(nil)
+            editor.deleteBackward(nil)
+            app.undo()
+            #expect(editor.string == "blue")
+            #expect(editor.selectedRange() == NSRange(location: 4, length: 0))
+
+            editor.insertText("s", replacementRange: editor.selectedRange())
+            editor.setSelectedRange(NSRange(location: 0, length: 0))
+            editor.insertText("a", replacementRange: editor.selectedRange())
+            let selection = NSRange(location: 1, length: 4)
+            editor.setSelectedRange(selection)
+            editor.insertText("b", replacementRange: selection)
+            editor.insertText("c", replacementRange: editor.selectedRange())
+            app.undo()
+            #expect(editor.string == "abs")
+            app.undo()
+            #expect(editor.string == "ablues")
+            #expect(editor.selectedRange() == selection)
+            app.undo()
+            #expect(editor.string == "blues")
+            #expect(editor.selectedRange() == NSRange(location: 0, length: 0))
+            app.undo()
+            #expect(editor.string == "blue")
+        }
+    }
+
+    @Test func aCompletedReferenceAndTheFollowingWordUndoSeparately() throws {
+        try withEmptyPageEditor { app, _, _, window in
+            let editor = try #require(window.firstResponder as? BlockEditorTextView)
+            for character in "[[Logseq" {
+                editor.insertText(String(character), replacementRange: editor.selectedRange())
+            }
+            let enter = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+            editor.keyDown(with: enter)
+            #expect(editor.string == "[[Logseq]] ")
+            editor.insertText("next", replacementRange: editor.selectedRange())
+            app.undo()
+            #expect(editor.string == "[[Logseq]] ")
+            app.undo()
+            #expect(editor.string.isEmpty)
+        }
+    }
+
+    @Test func forwardDeletesAndExplicitReplacementUndoSeparately() throws {
+        try withEmptyPageEditor { app, _, _, window in
+            let editor = try #require(window.firstResponder as? BlockEditorTextView)
+            editor.insertText("abcd", replacementRange: editor.selectedRange())
+            editor.setSelectedRange(NSRange(location: 0, length: 0))
+            editor.deleteForward(nil)
+            editor.deleteForward(nil)
+            editor.insertText("x", replacementRange: NSRange(location: 1, length: 1))
+            app.undo()
+            #expect(editor.string == "cd")
+            app.undo()
+            #expect(editor.string == "abcd")
+            #expect(editor.selectedRange() == NSRange(location: 0, length: 0))
+        }
+    }
+
+    @Test func longTypingRunRetainsThePrecedingBlockAction() throws {
+        try withEmptyPageEditor { app, controller, _, window in
+            let editor = try #require(window.firstResponder as? BlockEditorTextView)
+            controller.editorSplit(atUTF16Offset: 0)
+            for _ in 0..<205 {
+                editor.insertText(" ", replacementRange: editor.selectedRange())
+                editor.insertText("x", replacementRange: editor.selectedRange())
+            }
+            app.undo()
+            #expect(editor.string.utf16.count == 408)
+            for _ in 0..<199 { app.undo() }
+            #expect(app.document(for: "Logseq").blocks.count == 1)
+            #expect(app.document(for: "Logseq").blocks[0].content.isEmpty)
+        }
+    }
+
+    @Test func correctingAPropertyWithUndoStillPromotesTheWholeLine() throws {
+        try withEmptyPageEditor { app, controller, _, window in
+            let editor = try #require(window.firstResponder as? BlockEditorTextView)
+            for character in "type:: typo" {
+                editor.insertText(String(character), replacementRange: editor.selectedRange())
+            }
+            app.undo()
+            editor.insertText(" project", replacementRange: editor.selectedRange())
+            controller.editorSplit(atUTF16Offset: editor.string.utf16.count)
+            #expect(app.document(for: "Logseq").preamble == "type:: project\n")
+            app.undo()
+            #expect(app.document(for: "Logseq").blocks[0].editableSource.isEmpty)
+            app.undo()
+            app.redo()
+            #expect(app.document(for: "Logseq").preamble == "type:: project\n")
+        }
+    }
+
     @Test func firstPropertyConversionIsOneUndoStep() throws {
         try withEmptyPageEditor { app, controller, metadata, window in
             let editor = try #require(window.firstResponder as? BlockEditorTextView)
-            editor.insertText("type:: project", replacementRange: editor.selectedRange())
+            for character in "type:: project" {
+                editor.insertText(String(character), replacementRange: editor.selectedRange())
+            }
             controller.editorSplit(atUTF16Offset: editor.string.utf16.count)
             #expect(metadata.inserting)
             app.undo()

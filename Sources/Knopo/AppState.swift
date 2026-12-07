@@ -46,20 +46,20 @@ final class AppState: ObservableObject {
 
     // Global undo (SPEC §13): snapshots of whole-page states; a multi-page
     // operation (rename) is one entry.
-    private struct UndoEntry {
+    private static let undoLimit = 200
+
+    struct UndoEntry {
         var label: String
         var before: [PageDocument]
         var after: [PageDocument]
         var editor: OutlineEditorUndo? = nil
+        var typingSession: UUID? = nil
     }
     private var undoStack: [UndoEntry] = []
     private var redoStack: [UndoEntry] = []
 
-    /// Closes the focused block's in-progress typing into an undo entry.
-    /// Keystrokes coalesce into one entry per edit session (SPEC §13) and that
-    /// entry doesn't exist until the session closes — which normally happens when
-    /// focus leaves the block. Undo has to close it first, or it steps past the
-    /// edit you just made (and does nothing at all when it's the first edit).
+    /// Records pending edits from the focused block.
+    /// Undo closes pending typing before popping the newest entry.
     /// Registered by whichever outline holds focus; a stale registration is
     /// harmless, since closing a session with no open session does nothing.
     var closePendingEdit: (() -> Void)?
@@ -240,10 +240,13 @@ final class AppState: ObservableObject {
         scheduleSave(doc.name)
     }
 
-    /// Commit with explicit before-state (callers that batch many keystrokes
-    /// into one undo step capture `before` when the edit session starts).
+    /// Commits an action with its original document and editor state.
     func commit(_ doc: PageDocument, undoLabel: String, before: PageDocument,
-                editor: OutlineEditorUndo? = nil, numberingChanged: Bool = true) {
+                editor: OutlineEditorUndo? = nil, numberingChanged: Bool = true,
+                replacingTyping session: UUID? = nil) {
+        if let session, let start = typingStartIndex(for: session) {
+            undoStack.removeSubrange(start...)
+        }
         pushUndo(UndoEntry(label: undoLabel, before: [before], after: [doc], editor: editor))
         store.updatePage(doc, numberingChanged: numberingChanged)
         scheduleSave(doc.name)
@@ -431,10 +434,31 @@ final class AppState: ObservableObject {
 
     // MARK: - Undo / redo
 
-    private func pushUndo(_ entry: UndoEntry) {
+    /// The unbroken run of typing that can be promoted to one page property.
+    private func typingStartIndex(for session: UUID) -> Int? {
+        guard undoStack.last?.typingSession == session else { return nil }
+        return undoStack.lastIndex { $0.typingSession != session }.map { $0 + 1 } ?? 0
+    }
+
+    func firstTypingEntry(for session: UUID) -> UndoEntry? {
+        typingStartIndex(for: session).map { undoStack[$0] }
+    }
+
+    func pushUndo(_ entry: UndoEntry) {
         undoStack.append(entry)
-        if undoStack.count > 200 { undoStack.removeFirst() }
         redoStack.removeAll()
+        guard undoStack.count > Self.undoLimit else { return }
+        // Keep recent words separate. Combine older words from one typing session
+        // before evicting an action such as a block move.
+        if let i = undoStack.indices.prefix(Self.undoLimit / 2).first(where: {
+            undoStack[$0].typingSession != nil && undoStack[$0].typingSession == undoStack[$0 + 1].typingSession
+        }) {
+            let oldest = undoStack.remove(at: i)
+            undoStack[i].before = oldest.before
+            undoStack[i].editor?.before = oldest.editor?.before
+        } else {
+            undoStack.removeFirst()
+        }
     }
 
     func undo() {

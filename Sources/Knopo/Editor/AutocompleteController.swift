@@ -348,6 +348,14 @@ final class AutocompleteController: NSObject {
             return
         }
         let item = items[selectedIndex]
+        if let editor = textView as? BlockEditorTextView {
+            editor.finishTypingGroup { commit(item, in: editor) }
+        } else {
+            commit(item, in: textView)
+        }
+    }
+
+    private func commit(_ item: Item, in textView: NSTextView) {
         let insertion: String
         switch item {
         case .page(let name), .createPage(let name):

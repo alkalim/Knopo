@@ -234,7 +234,7 @@ Typing either numbering property explicitly applies its current value immediatel
 
 Typing `/` at a word start in the focused block opens the command popup — the same hand-rolled panel as the `[[` / `((` / `#` autocompletes: continued typing filters by command-name prefix, `↑`/`↓` navigate, `Enter`/`Tab` commit, `Esc` dismisses. Committing always **removes the typed trigger** (the `/` and any filter text) before applying the command's edit. While the popup is open, `Enter` commits the popup and never splits the block.
 
-Commands share the current edit session’s undo step (§13), except `/numbered-list`, whose separate formatting step restores the typed command on undo.
+Commands share an undo step with their typed trigger (§13), except `/numbered-list`, whose separate formatting step restores the typed command on undo.
 
 | Command | Effect |
 |---|---|
@@ -300,7 +300,7 @@ Acceptance criteria for §5.5.1–5.5.5:
 4. `/block-embed` + selecting a block via the inner search yields exactly `{{embed ((<uuid>))}}` (no doubled `))`), which renders as a read-only transclusion of that block's subtree (§7.6); `/page-embed` + selecting "Foo" yields `{{embed [[Foo]]}}`.
 5. `/date` opens the calendar; picking June 10 2026 inserts `[[2026-06-10]]` (rendering as "Jun 10th, 2026"); `Esc` inserts nothing.
 6. `/image` opens an image-only multi-select sheet; confirming inserts each selected image at the trigger position, while cancelling inserts nothing and restores editor focus.
-7. All commands replace the typed trigger text exactly (no stray `/`) and round-trip byte-stably like any block content (§4.2). They share the edit session’s undo step, except `/numbered-list`, whose formatting step restores the typed command on undo.
+7. All commands replace the typed trigger text exactly (no stray `/`) and round-trip byte-stably like any block content (§4.2). They share an undo step with their typed trigger, except `/numbered-list`, whose formatting step restores the typed command on undo.
 
 ### 5.6 Block background colors
 
@@ -506,7 +506,7 @@ The reference index updates with the page (same cadence) and on external file ch
 
 ## 13. Editing semantics worth pinning down
 
-- **Undo/redo** is per-session, global, and crosses block boundaries (a page rename or a multi-block paste is one undo step).
+- **Undo/redo** is per-session, global, and crosses block boundaries (a page rename or a multi-block paste is one undo step). During block editing, each typed word includes its leading whitespace. Editing at a new caret position starts another step. Consecutive deletions in the same direction share a step. Each paste or selection replacement is one step. Undo and redo restore the text and selection.
 - **Copy** of a selected block subtree puts Markdown (with indentation) on the clipboard; **cut** writes the same Markdown and removes the blocks as one undo step (and writes nothing if the reference prompt in §7.4 is declined); **paste** of multi-line Markdown splits into blocks by list structure, or by lines if no list markers present. Text before, between, and after lists also becomes editable blocks, keeping fenced code together. Indented continuation lines stay with their list item, and property lines attach to the preceding block. Exception: pasting into a quote, fenced-code, or table block — or pasting table-shaped text — keeps the lines inside that block (each is a single multi-line block by design).
 - **Numbered clipboard lists** use ordinary decimal Markdown at every nesting level. Copies rebase each copied sibling run to 1, and continuation/child indentation follows the emitted marker's actual width. Subtree and node-selection copy/cut share this writer; selection still includes only selected visible rows and the hidden descendants of selected folded blocks, without duplicating a zoom root's descendants. Continuation lines that look like numeric list markers are escaped outside code fences so they stay in the item’s body; block paste removes that escape layer. The clipboard omits numbering properties, other properties, and IDs under the existing copy policy. Numeric clipboard markers accept one to nine ASCII digits, `.` or `)`, and whitespace; an empty item also accepts the end of the line immediately after its marker. Letter and Roman-looking text is literal. Parsed numeric items receive Knopo properties and normalize starts to 1. Property-based pasted lists preserve their supplied keys. Recognition is limited to block paste; single-line editor insertion stays literal, and disk parsing keeps the bullet format.
 - **Empty-placeholder paste** fills an empty leaf's existing ID and metadata with the first pasted root, provided its focused source is empty. Plain unmarked roots continue its numbering; new roots use Knopo properties. Explicit bullets clear the placeholder's numbering, while explicit numeric items keep an existing recognized property. Pasted user properties win on matching keys. Visible user properties prevent filling, so pasted roots go after that block. An empty zoom root follows the same checks while keeping existing children; remaining roots become children inside it. Paste is one undo step.
