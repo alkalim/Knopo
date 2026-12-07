@@ -459,7 +459,7 @@ enum BlockRenderer {
     /// line), so multi-line blocks breathe like Logseq. Single-line blocks are
     /// unaffected, so inter-block spacing stays compact. Scales with zoom and the
     /// text-density control.
-    static var lineSpacing: CGFloat { 6 * zoom * density }
+    static var lineSpacing: CGFloat { 7 * zoom * density }
     /// Emoji render this much smaller than surrounding text.
     static let emojiScale: CGFloat = 0.9
     // Reusing the attachment lets unchanged task references compare equal on refresh.
