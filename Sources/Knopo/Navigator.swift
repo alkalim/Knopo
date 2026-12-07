@@ -289,10 +289,8 @@ final class Navigator: ObservableObject {
     /// external URLs open in the system browser (SPEC §5.1).
     func openURL(_ url: URL, inSidebar: Bool = false, sourceBlockID: UUID? = nil) {
         if url.scheme == "knopo", url.host == "toggle-todo" {
-            let block = URLComponents(url: url, resolvingAgainstBaseURL: false)?
-                .queryItems?.first { $0.name == "block" }
-            if let id = block?.value.flatMap(UUID.init(uuidString:)) ?? sourceBlockID {
-                app.toggleTodo(blockID: id)
+            if let id = KnopoURL.checkboxBlockID(from: url) ?? sourceBlockID {
+                app.applyTaskAction(.toggle, to: id)
             }
             return
         }

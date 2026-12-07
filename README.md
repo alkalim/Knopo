@@ -33,7 +33,7 @@ no account and no lock-in. The app is just a fast index and editor over a folder
 - **Windows & tabs** - open several graphs at once, each in its own native window
   or tab (`⌘T` for a tab, **Open Graph…** to repoint one). The same graph open in
   two places stays in sync.
-- **TODO / DONE** blocks and **slash commands** (`/link`, `/date`, `/embed`, …).
+- **TODO / DONE / CANCELLED** blocks and **slash commands** (`/link`, `/date`, `/embed`, …).
 
 Some smaller things: favourites & recents, content zoom, adjustable text display, block background colors, and more.
 

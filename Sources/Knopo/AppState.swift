@@ -260,24 +260,23 @@ final class AppState: ObservableObject {
             of: document, stamp: GraphStore.stamp(of: store.fileURL(forPageNamed: name)))
     }
 
-    /// Toggles a block's TODO/DONE state wherever the block lives — the block
-    /// clicked in a query result or embed may belong to another page. Saves
-    /// immediately (not on the debounce) so `cache.runQuery` reflects the change
-    /// before the caller re-renders. Returns false if the block can't be
-    /// resolved or carries no task marker.
-    @discardableResult
-    func toggleTodo(blockID: UUID) -> Bool {
-        // `resolveBlock` relocates volatile query-result ids to the live block,
-        // so use *its* id (matches the loaded doc), not the passed-in one.
+    /// Save the source task immediately so queries reflect its new state.
+    func applyTaskAction(_ action: TaskAction, to blockID: UUID) {
         guard let resolved = store.resolveBlock(blockID),
-              let state = resolved.block.todoState else { return false }
+              let current = resolved.block.todoState,
+              let next = action.nextState(from: current) else { return }
         var doc = document(for: resolved.pageName)
-        guard let path = doc.blocks.path(to: resolved.block.id) else { return false }
-        let rest = String(resolved.block.content.dropFirst(state.rawValue.count))
-        doc.blocks.update(at: path) { $0.content = state.toggled.rawValue + rest }
-        commit(doc, undoLabel: state == .todo ? "Mark Done" : "Mark Todo")
+        guard let path = doc.blocks.path(to: resolved.block.id) else { return }
+        closePendingEdit?()
+        doc.blocks.update(at: path) { $0.setTodoState(next) }
+        let label = switch next {
+        case .todo: "Mark Todo"
+        case .done: "Mark Done"
+        case .cancelled: L("Cancel Task")
+        }
+        commit(doc, undoLabel: label)
+        focusedOutline?.rebaseEditSession()
         flushPendingSave(forPage: doc.name)
-        return true
     }
 
 
@@ -474,7 +473,7 @@ final class AppState: ObservableObject {
             if let restore = state.restore { restore(snapshot) }
             else { state.owner?.restoreEditing(snapshot, onPage: state.page) }
         }
-        focusedOutline?.rebaseEditingAfterUndo()
+        focusedOutline?.rebaseEditSession()
     }
 
     // MARK: - Page operations

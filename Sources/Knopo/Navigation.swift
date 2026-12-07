@@ -180,6 +180,12 @@ enum KnopoURL {
         return URL(string: "knopo://page/\(encoded)?block=\(id.uuidString.lowercased())")!
     }
 
+    static func checkboxBlockID(from url: URL) -> UUID? {
+        guard url.scheme == "knopo", url.host == "toggle-todo" else { return nil }
+        return URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?.first { $0.name == "block" }?.value.flatMap(UUID.init(uuidString:))
+    }
+
     static func tag(_ name: String) -> URL {
         URL(string: "knopo://tag/\(name.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? name)")!
     }

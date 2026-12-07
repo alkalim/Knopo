@@ -651,6 +651,7 @@ extension NSAttributedString.Key {
     /// box behind just those line fragments — not the host block's own text or
     /// the whole cell (SPEC §7.6).
     static let embedRegion = NSAttributedString.Key("knopoEmbedRegion")
+    static let queryResultBlockID = NSAttributedString.Key("knopoQueryResultBlockID")
 }
 
 final class RenderedTextView: NSTextView {
@@ -1224,13 +1225,21 @@ final class RenderedTextView: NSTextView {
         return index >= 0 ? index : nil
     }
 
+    func queryResultBlockID(at point: NSPoint) -> UUID? {
+        guard let storage = textStorage, let index = characterIndex(hitting: point),
+              let rowID = storage.attribute(.queryResultBlockID, at: index, effectiveRange: nil) as? UUID
+        else { return nil }
+        if let link = linkURL(storage.attribute(.link, at: index, effectiveRange: nil)),
+           let taskID = KnopoURL.checkboxBlockID(from: link) {
+            return taskID
+        }
+        return rowID
+    }
+
     private func linkValue(at point: NSPoint) -> URL? {
         guard let storage = textStorage, let index = characterIndex(hitting: point)
         else { return nil }
-        let value = storage.attribute(.link, at: index, effectiveRange: nil)
-        if let url = value as? URL { return url }
-        if let string = value as? String { return URL(string: string) }
-        return nil
+        return linkURL(storage.attribute(.link, at: index, effectiveRange: nil))
     }
 
     private func linkURL(_ value: Any?) -> URL? {

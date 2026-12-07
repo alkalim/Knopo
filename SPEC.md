@@ -179,7 +179,7 @@ A block whose content starts with a recognized prefix renders accordingly:
 | ```` ``` ```` fenced code | code block (the whole fence is one block). Inside a focused fence, `Enter` inserts a newline and `Tab` inserts an indent, instead of acting on the outline. No per-language syntax highlighting in v1 — the language tag is stored and shown, code renders monospace |
 | `\|` first line + delimiter row | GFM pipe table (the whole table is one block) — see below |
 | `---` alone | horizontal rule |
-| `TODO ` / `DONE ` | checkbox-style rendering with click-to-toggle; stored as the literal keyword (no task engine behind it). `Cmd+Enter` in the focused block cycles plain → `TODO` → `DONE` |
+| `TODO` / `DONE` / `CANCELLED` | A leading task keyword, alone or followed by a space, displays as an empty box, a checkmark, or an ×. Completed and cancelled tasks use subdued text. Choose **Cancel Task** from a TODO block’s context menu to cancel it in one undo step. Clicking the checkbox completes an open task or reopens a closed one. |
 
 **Tables** (GitHub-style pipe tables) are one block, like a fence. A first line starting with `|` followed by a delimiter row (`| --- | :---: | ---: |`) of the same cell count makes the block a table — without that delimiter, pipe-shaped lines stay plain text, so a `|` in prose is safe. Cells hold ordinary inline Markdown (page refs, tags, emphasis, code all render, and refs in cells are indexed like any others); `\|` is a literal pipe and a `|` inside a code span doesn't split a cell. The delimiter row sets each column's alignment (left / center / right), and rows are padded or truncated to the header's width so the grid stays rectangular.
 
@@ -210,7 +210,7 @@ Labels come from the full source tree, so folding, zoom, embeds, queries, Linked
 - Unfocused blocks show the **rendered** form.
 - `Enter` creates a sibling block below; `Shift+Enter` inserts a newline inside the block; `Tab` / `Shift+Tab` indent/outdent; `Backspace` at start of an empty block deletes it and focuses the previous block. With a multi-block selection, `Tab` indents the whole run under the block above it and `Shift+Tab` lifts it one level (contiguous siblings only; a run outdents as a plain group-lift, without the single block's trailing-sibling adoption).
 - `Alt+↑/↓` moves a block (with subtree) among its siblings. With a multi-block selection, the selected blocks move as one unit: a selected descendant travels with its selected ancestor, and the top-most selected blocks must be contiguous siblings (otherwise nothing moves).
-- `Cmd+Enter` toggles the focused block's `TODO`/`DONE` state (§5.2).
+- `Cmd+Enter` makes a plain block a `TODO`, completes a `TODO`, or reopens a `DONE` or `CANCELLED` task (§5.2).
 - **The caret stays on screen.** Any move that could take it past the edge — arrowing between blocks, `Enter`, typing that wraps a new line — scrolls the outline just far enough to bring it back, with a line of margin below it. (Each block is its own one-block-tall editor, so the text system's own caret scrolling has nothing to scroll.)
 - Typing a formatting marker over a **selection** wraps it instead of replacing it: `[`, `` ` ``, `*`, `~`, `=`, `$` surround the selected text, which stays selected — pressing the key again doubles the marker (`[` `[` → `[[Page]]`, `*` `*` → `**bold**`).
 - Clicking a bullet **zooms** into that block: it becomes the temporary page root, shown as the first row with its children below (even when collapsed), and a breadcrumb of its ancestors leads back. Edits stay inside the zoomed block: the root cannot be moved or deleted (deleting a selection that includes it removes only the other blocks), blocks cannot be moved out of it, and `Enter` or a paste in the root adds its first children. A paste into an empty root fills the root itself first, with the first block's text and properties. A cut that includes the root leaves the root off the clipboard. Clicking the fold triangle toggles `collapsed`. An ordinary empty leaf block hides its bullet while unfocused (the gutter is kept, so nothing shifts) — except when it is the page's only block, where hiding it would leave the page showing nothing at all.
@@ -362,7 +362,7 @@ whitespace in between. An entry with other trailing text is ignored.
 
 - A `((uuid))` renders as the **live content of the referenced block** (transcluded), visually distinguished (dotted underline). Children of the referenced block are not transcluded.
 - Inline references show the first line without heading markers, retaining inline formatting at the surrounding text size. Search, autocomplete, and breadcrumb previews also omit heading markers. Markdown source keeps its heading markers. Full blocks and embeds retain heading styling.
-- A referenced TODO or DONE block shows its checkbox inline. Clicking the checkbox toggles the source task in one undo step.
+- A referenced task block shows its checkbox inline. Clicking the checkbox toggles the source task in one undo step.
 - The reference text acts as one link. Inner page refs, tags, and URLs use the surrounding text colour, without tag pills or external-link arrows. Images show their alt text, or just the filename when alt text is empty.
 - Clicking the text navigates to the source block (its page, zoomed to the block). The transcluded text is not editable in place in v1.
 - Visible references refresh when the source edit is saved, including while another block is being edited. The refresh preserves the active editor and caret.
@@ -561,8 +561,8 @@ A `{{query …}}` block renders a **read-only, live result list** of the blocks 
 ### 17.1 Phase 1 (implemented)
 
 - **Syntax — two equivalent surfaces.** Shorthand, with bare filters implicitly AND-ed (`{{query #urgent TODO [[Project X]]}}`); and structured s-expressions for composition (`{{query (and #urgent (not DONE) (or #a #b))}}`).
-- **Filters:** `#tag`, `[[Page]]` (links-to), task state (`TODO` / `DONE`, or `(task TODO DONE)`), and properties (`key:: value`, `key::` for exists, or `(property "key" "value")`), combined with `and` / `or` / `not`.
-- **Rendering.** Results render **in place inside the host block**, in document order among the page's other blocks — the same generated, read-only, grouped-by-page machinery as embeds (§7.6) and the tag view (§8.2): each result a bulleted, click-to-navigate row. Capped (50) with a "showing N of M" footer; the query never lists its own host block. A result's `TODO`/`DONE` checkbox toggles the **source** block in place (one undo step; likewise for checkboxes inside embeds) — clicking anywhere else on the row still navigates. A block that stops matching drops from the results on the next re-evaluation.
+- **Filters:** `#tag`, `[[Page]]` (links-to), task state (`TODO`, `DONE`, or `CANCELLED`, with `(task DONE CANCELLED)` matching either closed state), and properties (`key:: value`, `key::` for exists, or `(property "key" "value")`), combined with `and` / `or` / `not`.
+- **Rendering.** Results render **in place inside the host block**, in document order among the page's other blocks — the same generated, read-only, grouped-by-page machinery as embeds (§7.6) and the tag view (§8.2): each result a bulleted, click-to-navigate row. Capped (50) with a "showing N of M" footer; the query never lists its own host block. A result's task checkbox toggles the **source** block in place (one undo step; likewise for checkboxes inside embeds) — clicking anywhere else on the row still navigates. Right-clicking a TODO result offers **Cancel Task** for its source block. A block that stops matching drops from the results on the next re-evaluation.
 - **Editing & round-trip.** The host block stays editable: focused shows the raw `{{query …}}`, unfocused shows results. A malformed query renders literally and round-trips byte-stably (§4.2). Query criteria do **not** count as the host block's own references (no backlink pollution).
 - **Evaluation.** Queries are pure functions of the `cache.db` index, compiled to parameterized SQL over its facet tables; re-evaluated when the index changes.
 
@@ -572,7 +572,7 @@ Scope filters (`in-page` / `descendant-of`), journal-date ranges, output control
 
 ### Binding commitments (unchanged)
 
-- **Index completeness.** The `cache.db` block index stores, per block, everything a query filters on: page references, block references, tags, block properties (`key:: value`), the `TODO`/`DONE` keyword state, and the containing page's name and journal date.
+- **Index completeness.** The `cache.db` block index stores, per block, everything a query filters on: page references, block references, tags, block properties (`key:: value`), the task keyword, and the containing page's name and journal date.
 - **Tag model unaffected.** Tags remain labels (§8). Queries are the mechanism for tag intersections, tag + page-ref combinations, and (later) date-range filters — which is why none of those warrant page-like tag semantics.
 
 ---

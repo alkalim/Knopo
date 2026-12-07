@@ -37,8 +37,8 @@ for explicit and nested logic.
 | Tag | `#urgent` | `(tag urgent)` |
 | Multi-word tag | `#[[in progress]]` | `(tag "in progress")` |
 | Link to a page | `[[Project Knopo]]` | `(page "Project Knopo")` |
-| One task state | `TODO` or `DONE` | `(task TODO)` |
-| Either task state | n/a | `(task TODO DONE)` |
+| One task state | `TODO`, `DONE`, or `CANCELLED` | `(task TODO)` |
+| Either closed state | n/a | `(task DONE CANCELLED)` |
 | Property with an exact value | `status:: open` or `status::open` | `(property "status" "open")` |
 | Property exists, any value | `status::` | `(property "status")` |
 
@@ -77,17 +77,18 @@ particular block reference.
 
 ### Task state
 
-`TODO` and `DONE` match a task marker at the beginning of a block. The structured
-`task` form accepts one or both states:
+`TODO`, `DONE`, and `CANCELLED` match a task marker at the beginning of a block.
+The structured `task` form matches any of the listed states.
 
 ```markdown
 {{query TODO}}
-{{query (task TODO DONE)}}
+{{query CANCELLED}}
+{{query (task DONE CANCELLED)}}
 {{query (and #work (not DONE))}}
 ```
 
-`(not DONE)` includes both `TODO` blocks and blocks with no task marker. To ask
-for unfinished tasks specifically, use `TODO` rather than `(not DONE)`.
+`(not DONE)` includes open tasks, cancelled tasks, and blocks with no task marker.
+Use `TODO` to find open tasks.
 
 ### Properties
 
@@ -194,13 +195,14 @@ An informal grammar for the supported language is:
 
 ```text
 query       = expression { expression }       # adjacent expressions imply AND
-expression  = tag | page-ref | task | property | compound
+expression  = tag | page-ref | task-state | property | compound
 compound    = "(" (and | or) expression { expression } ")"
             | "(" not expression ")"
             | "(" tag string ")"
             | "(" page string ")"
-            | "(" task (TODO | DONE) { TODO | DONE } ")"
+            | "(" task task-state { task-state } ")"
             | "(" property string [string] ")"
+task-state  = TODO | DONE | CANCELLED
 ```
 
 Keywords such as `and`, `or`, `not`, `tag`, `page`, `task`, and `property` are
@@ -247,12 +249,12 @@ ordinary pages sort alphabetically, with blocks in document order. Results are
 capped at 50, with a footer when more matches exist.
 
 - Click a row to navigate to its source block.
-- Click a result's `TODO`/`DONE` checkbox to update the source block.
+- Click a result's checkbox to complete or reopen its source task.
+- Right-click a TODO result and choose **Cancel Task** to mark its source as `CANCELLED`.
 - The query's own host block is always excluded.
 - Results update when the graph index changes. A source block that no longer
   matches disappears on re-evaluation.
-- Results are read-only apart from task checkboxes; edit other content at the
-  source.
+- Edit the text of a result on its source page.
 
 A malformed or empty query is shown literally instead of executing. Knopo does
 not rewrite or discard it, so you can focus the block and repair the expression.

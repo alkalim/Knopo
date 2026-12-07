@@ -31,6 +31,7 @@ Background Color
 Blue	Block background color
 Body font weight
 Cancel
+Cancel Task
 Choose a graph folder (or create a new one). It will hold your pages as Markdown files.	Open-graph file picker explanation
 Close All Right Panes
 Close Other Panes

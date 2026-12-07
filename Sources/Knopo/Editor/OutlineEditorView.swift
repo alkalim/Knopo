@@ -601,7 +601,7 @@ final class OutlineEditorController: NSObject {
         reloadAndFocus(state.id, selection: state.selection)
     }
 
-    func rebaseEditingAfterUndo() {
+    func rebaseEditSession() {
         guard let state = currentOutlineEditorSnapshot() else { return }
         editSession?.before = app.document(for: pageName)
         editSession?.initial = state
@@ -1616,7 +1616,7 @@ final class OutlineEditorController: NSObject {
     /// Read-only render of a `{{query …}}` expression's results (§17): matching
     /// blocks grouped by page, capped, click-to-navigate. The host block (set in
     /// `renderBlock`) is excluded so a query never lists itself.
-    private func renderQuery(_ expr: QueryExpr) -> NSAttributedString? {
+    func renderQuery(_ expr: QueryExpr) -> NSAttributedString? {
         let cap = 50
         guard let result = try? app.store.cache.runQuery(
             expr, excluding: renderingBlockID, limit: cap) else { return nil }
@@ -1671,9 +1671,10 @@ final class OutlineEditorController: NSObject {
             // The row navigates to that block where nothing else links. Carry
             // the page name, not a bare block id: the index id may not survive
             // a re-parse, and then the page cannot be resolved.
-            addNavigationLink(row, KnopoURL.block(hit.blockID, onPage: hit.pageDisplayName),
-                              over: NSRange(location: 0, length: row.length))
-            applySourceMarkerLayout(row, range: NSRange(location: 0, length: row.length), prefix: prefix)
+            let range = NSRange(location: 0, length: row.length)
+            row.addAttribute(.queryResultBlockID, value: hit.blockID, range: range)
+            addNavigationLink(row, KnopoURL.block(hit.blockID, onPage: hit.pageDisplayName), over: range)
+            applySourceMarkerLayout(row, range: range, prefix: prefix)
             line(row)
         }
         if result.total > result.hits.count {
@@ -2892,6 +2893,11 @@ final class OutlineEditorController: NSObject {
     // MARK: - Context menu (SPEC §7.1, §13)
 
     private func showContextMenu(for id: UUID, event: NSEvent, in view: NSView) {
+        let menu = contextMenu(for: id, at: view.convert(event.locationInWindow, from: nil), in: view)
+        NSMenu.popUpContextMenu(menu, with: event, for: view)
+    }
+
+    func contextMenu(for id: UUID, at point: NSPoint, in view: NSView) -> NSMenu {
         // Right-clicking a block that's part of a multi-block selection acts on
         // the whole selection (like Finder), not just that one block.
         if selectedRows.count > 1,
@@ -2914,12 +2920,11 @@ final class OutlineEditorController: NSObject {
                                     action: #selector(deleteSelectionAction), keyEquivalent: "")
             delete.target = self
             menu.addItem(delete)
-            NSMenu.popUpContextMenu(menu, with: event, for: view)
-            return
+            return menu
         }
         let menu = NSMenu()
-        if let rendered = view as? RenderedTextView,
-           let file = rendered.imageFile(at: rendered.convert(event.locationInWindow, from: nil)) {
+        let rendered = view as? RenderedTextView
+        if let file = rendered?.imageFile(at: point) {
             addImageFileItems(file, to: menu)
             menu.addItem(.separator())
         }
@@ -2938,6 +2943,21 @@ final class OutlineEditorController: NSObject {
         menu.addItem(copyMarkdown)
 
         menu.addItem(.separator())
+        let task: Block?
+        let cancelAction: Selector
+        if let resultID = rendered?.queryResultBlockID(at: point) {
+            task = app.store.resolveBlock(resultID)?.block
+            cancelAction = #selector(cancelQueryTask(_:))
+        } else {
+            task = app.document(for: pageName).blocks.block(id: id)
+            cancelAction = #selector(cancelTask(_:))
+        }
+        if let task, task.todoState == .todo {
+            let cancel = NSMenuItem(title: L("Cancel Task"), action: cancelAction, keyEquivalent: "")
+            cancel.target = self
+            cancel.representedObject = task.id
+            menu.addItem(cancel)
+        }
         contextMenuBlockID = id
         let numbered = NSMenuItem(title: L("Numbered List"),
                                   action: #selector(toggleNumberedList(_:)), keyEquivalent: "")
@@ -2956,7 +2976,7 @@ final class OutlineEditorController: NSObject {
         delete.target = self
         delete.representedObject = id
         menu.addItem(delete)
-        NSMenu.popUpContextMenu(menu, with: event, for: view)
+        return menu
     }
 
     private func numberingTargets(for id: UUID) -> [UUID] {
@@ -3611,25 +3631,37 @@ extension OutlineEditorController: BlockEditorActions {
         structuralOnFocused(label: "Move Block") { OutlineOps.move($0, by: delta, in: &$1) }
     }
 
-    /// Cmd+Enter: cycle the focused block's task state — plain → TODO → DONE →
-    /// TODO. Caret shifts with the text when the keyword is added.
     func editorToggleTodo() {
         guard let id = focusedBlockID else { return }
+        applyTaskAction(.toggle, to: id)
+    }
+
+    @objc private func cancelTask(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        applyTaskAction(.cancel, to: id)
+    }
+
+    @objc private func cancelQueryTask(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        app.applyTaskAction(.cancel, to: id)
+    }
+
+    private func applyTaskAction(_ action: TaskAction, to id: UUID) {
         var doc = app.document(for: pageName)
         guard let path = doc.blocks.path(to: id),
-              let block = doc.blocks.block(at: path) else { return }
-        let old = block.content
-        let new: String
-        if let state = block.todoState {
-            new = state.toggled.rawValue + String(old.dropFirst(state.rawValue.count))
-        } else {
-            new = "TODO " + old
+              var block = doc.blocks.block(at: path),
+              let next = action.nextState(from: block.todoState) else { return }
+        let oldLength = block.content.utf16.count
+        block.setTodoState(next)
+        var selection = focusedBlockID == nil ? nil : editor.selectedRange()
+        if focusedBlockID == id {
+            let caret = max(0, editor.selectedRange().location + block.content.utf16.count - oldLength)
+            selection = NSRange(location: caret, length: 0)
         }
-        let delta = (new as NSString).length - (old as NSString).length
-        let caret = max(0, editor.selectedRange().location + delta)
-        doc.blocks.update(at: path) { $0.content = new }
-        guard commitStructural(doc, label: "Toggle Todo", selectionAfter: NSRange(location: caret, length: 0)) else { return }
-        reloadAndFocus(id, selection: NSRange(location: caret, length: 0))
+        doc.blocks.update(at: path) { $0 = block }
+        let label = action == .cancel ? L("Cancel Task") : "Toggle Todo"
+        guard commitStructural(doc, label: label, selectionAfter: selection) else { return }
+        reloadAndFocus(focusedBlockID, selection: selection)
     }
 
     private func structuralOnFocused(label: String, indenting: Bool = false,

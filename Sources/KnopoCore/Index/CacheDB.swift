@@ -49,7 +49,7 @@ public struct PageListing: Equatable, Sendable {
 /// The rebuildable index in `.knopo/cache.db` (SPEC §4.1, §9.3, §17).
 ///
 /// Stores, per block: content, structure (parent/position/depth), page refs,
-/// block refs, tags, properties, TODO/DONE state, and the containing page's
+/// block refs, tags, properties, task state, and the containing page's
 /// name and journal date — the §17 index-completeness commitment. Deleting the
 /// file loses nothing but recents.
 public final class CacheDB: @unchecked Sendable {
@@ -379,6 +379,14 @@ public final class CacheDB: @unchecked Sendable {
                     INSERT OR IGNORE INTO page_aliases (page_key, alias_name_lc, alias_name)
                     VALUES (?, ?, ?)
                     """, arguments: [alias.pageKey, PageName.key(alias.name), alias.name])
+            }
+        }
+        migrator.registerMigration("v9-cancelled-tasks") { db in
+            // The cache already contains the block source. Keep its IDs and file stamps.
+            let candidates = try Row.fetchAll(db, sql: "SELECT id, content FROM blocks WHERE content GLOB 'CANCELLED*'")
+            for block in candidates where TodoState(content: block["content"]) == .cancelled {
+                try db.execute(sql: "UPDATE blocks SET todo = 'CANCELLED' WHERE id = ?",
+                               arguments: [block["id"] as String])
             }
         }
         try migrator.migrate(dbQueue)

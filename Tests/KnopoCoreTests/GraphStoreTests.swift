@@ -5,6 +5,25 @@ import GRDB
 
 @Suite struct GraphStoreTests {
 
+    @Test func existingCacheFindsCancelledTasksWithoutReindexingPages() throws {
+        let text = "- CANCELLED buy milk\n- CANCELLED\n- CANCELLEDLY plain\n- cancelled plain\n- DONE finished\n"
+        let store = try makeGraph(["Tasks": text])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        let db = try DatabaseQueue(path: store.dotDir.appendingPathComponent("cache.db").path)
+        try db.write {
+            try $0.execute(sql: "UPDATE blocks SET todo = NULL WHERE todo = 'CANCELLED'")
+            try $0.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'v9-cancelled-tasks'")
+        }
+        let reopened = try GraphStore(root: store.root)
+        let cancelled = try #require(QueryParser.parse("CANCELLED"))
+        let closed = try #require(QueryParser.parse("(task DONE CANCELLED)"))
+        expectEqual(try reopened.cache.runQuery(cancelled, limit: 10).hits.map(\.content),
+                    ["CANCELLED buy milk", "CANCELLED"])
+        expectEqual(try reopened.cache.runQuery(closed, limit: 10).total, 3)
+        expectEqual(reopened.cache.indexStats.full, 0)
+        expectEqual(reopened.cache.indexStats.incremental, 0)
+    }
+
     @Test func parserUpgradeSkipsNonUTF8Files() throws {
         let store = try makeGraph(["Other": "- unchanged\n"])
         defer { try? FileManager.default.removeItem(at: store.root) }

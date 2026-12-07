@@ -71,7 +71,7 @@ These commands apply while the text caret is inside a block.
 | `Tab` | Indent the block under the sibling above. Inside a fenced code block, insert a tab. |
 | `⇧Tab` | Outdent the block. Inside a fenced code block, remove one leading tab or up to two spaces from the line. |
 | `⌥↑` / `⌥↓` | Move the block and its subtree among its siblings. |
-| `⌘Enter` | Add `TODO` to a plain block, or toggle an existing `TODO`/`DONE` state. |
+| `⌘Enter` | Add `TODO` to a plain block, complete an open task, or reopen a `DONE` or `CANCELLED` task. |
 | `⌘B` | Wrap the selection in `**` for bold, or insert an empty bold pair. |
 | `⌘I` | Wrap the selection in `*` for italics, or insert an empty italic pair. |
 | `Esc` | Leave text editing and select the block. |
@@ -166,6 +166,7 @@ Rebuilding the index lives in Graph Settings.
 | Drag a bullet or number between rows | Move the block or current block selection before the row below the gap. |
 | Drag a bullet or number onto a row | Make the dragged block or selection that row's first child. |
 | Right-click a bullet or number | Toggle Numbered List, copy a block reference, copy subtree Markdown, choose a background color, or delete. |
+| Right-click a `TODO` block’s bullet or number | Choose **Cancel Task** to mark it `CANCELLED`. |
 | Click a page reference, block reference, embed row, query result, or tag result | Navigate to its source. |
 | Double-click a linked-reference block | Edit that backlink in place. Click its bullet or number to navigate to the source block. |
 | `⌘`-click or `⇧`-click navigable content | Open it in the right sidebar. |

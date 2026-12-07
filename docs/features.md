@@ -74,7 +74,7 @@ content. Knopo supports:
 - headings (`#` through `######`), quotes (`> `), and horizontal rules (`---`)
 - `[label](https://example.com)` links and bare `http://` or `https://` URLs
 - images, including optional display sizes
-- `TODO` and `DONE` task markers at the start of a block
+- `TODO`, `DONE`, and `CANCELLED` task markers at the start of a block
 - GitHub-style pipe tables (see [Tables](#tables) below)
 - inline `$math$`, currently displayed as styled source rather than typeset math
 
@@ -205,7 +205,7 @@ block the first time you reference it.
 
 An unfocused reference shows the source block's first line, with inline
 formatting. Click the text to open the source block for editing. If the source
-is a `TODO` or `DONE` task, click its checkbox in the reference to toggle the
+is a task, click its checkbox in the reference to toggle the
 source task and stay where you are. You can undo the toggle in one step.
 
 Knopo asks for confirmation before deleting blocks with incoming references.
@@ -228,8 +228,8 @@ block:
 | Plain block reference | The first line of the referenced block |
 
 Use `/page-embed` or `/block-embed` to insert an embed and choose its target.
-Click the embedded text to open the source for editing. You can toggle a
-`TODO`/`DONE` checkbox directly in the embed. Nested embeds are shown literally
+Click the embedded text to open the source for editing. You can complete or reopen
+a task directly in the embed. Nested embeds are shown literally
 to prevent cycles.
 
 References and embeds both appear in the source's backlinks.
@@ -274,18 +274,21 @@ A **query** is a live filter whose results appear inside its host block:
 {{query (and #urgent (not DONE))}}
 ```
 
-Queries can filter by tags, page references, `TODO`/`DONE` state, and block or
+Queries can filter by tags, page references, task state, and block or
 page properties. Combine filters with `and`, `or`, and `not`. Type `/query`
 to insert a query.
 
-Results are read-only and grouped by page. Click a result to navigate to its
-source. Task checkboxes update the source block. See [Query syntax](query-syntax.md).
+Results are grouped by page. Click a result to open its source block. Click a task
+checkbox to complete or reopen it, or right-click a TODO result and choose
+**Cancel Task**. See [Query syntax](query-syntax.md).
 
 ## Tasks and properties
 
-Start a block with `TODO ` or `DONE ` to give it a task state. Click its checkbox
-or press `⌘Enter` to switch between `TODO` and `DONE`. On a plain block,
-`⌘Enter` first adds `TODO`.
+Start a block with `TODO`, `DONE`, or `CANCELLED`, followed by a space and the task
+text. Press `⌘Enter` on a plain block to make it a `TODO`. To cancel an open task,
+right-click its bullet and choose **Cancel Task**. A cancelled task has an × in its
+checkbox. Clicking the checkbox or pressing `⌘Enter` completes an open task or
+reopens a completed or cancelled one.
 
 A property is a `key:: value` line. In a block, put property lines after the
 block's content:

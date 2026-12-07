@@ -86,8 +86,16 @@ public struct Block: Identifiable, Sendable {
         for child in children { child.forEachBlock(body) }
     }
 
-    /// The `TODO ` / `DONE ` keyword state, if the content starts with one. (SPEC §5.2)
+    /// Task keyword at the start of the block (SPEC §5.2).
     public var todoState: TodoState? { TodoState(content: content) }
+
+    public mutating func setTodoState(_ state: TodoState) {
+        if let previous = todoState {
+            content = state.rawValue + content.dropFirst(previous.rawValue.count)
+        } else {
+            content = state.rawValue + " " + content
+        }
+    }
 
     // MARK: - Editable source (properties as first-class, editable text)
 
@@ -191,14 +199,28 @@ public struct Block: Identifiable, Sendable {
 public enum TodoState: String, Sendable {
     case todo = "TODO"
     case done = "DONE"
+    case cancelled = "CANCELLED"
 
     public init?(content: String) {
         if content.hasPrefix("TODO ") || content == "TODO" { self = .todo }
         else if content.hasPrefix("DONE ") || content == "DONE" { self = .done }
+        else if content.hasPrefix("CANCELLED ") || content == "CANCELLED" { self = .cancelled }
         else { return nil }
     }
 
-    public var toggled: TodoState { self == .todo ? .done : .todo }
+    public var isClosed: Bool { self != .todo }
+    public var toggled: TodoState { isClosed ? .todo : .done }
+}
+
+public enum TaskAction: Sendable {
+    case toggle, cancel
+
+    public func nextState(from state: TodoState?) -> TodoState? {
+        switch self {
+        case .toggle: state?.toggled ?? .todo
+        case .cancel: state == .todo ? .cancelled : nil
+        }
+    }
 }
 
 // MARK: - Tree helpers

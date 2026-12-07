@@ -9,6 +9,44 @@ import KnopoCore
 @MainActor
 @Suite struct GeneratedRowLinkTests {
 
+    @Test func cancellingAQueryResultUpdatesItsSourceAndIndex() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try GraphStore(root: root)
+        var source = store.page(named: "Tasks")
+        source.blocks = [Block(content: "TODO call [[Supplier]]")]
+        store.updatePage(source)
+        try store.savePage(named: source.name)
+        let app = AppState(store: store)
+        defer { app.shutdown() }
+        var host = store.page(named: "Dashboard")
+        host.blocks = [Block(content: "{{query TODO}}")]
+        store.updatePage(host)
+        let controller = OutlineEditorController(app: app, nav: Navigator(app: app))
+        controller.present(pageName: host.name, zoom: nil)
+
+        let result = try #require(controller.renderQuery(.task([.todo])))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 150),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        let view = RenderedTextView.create()
+        window.contentView = view
+        view.textStorage?.setAttributedString(result)
+        window.layoutIfNeeded()
+        let range = (result.string as NSString).range(of: "Supplier")
+        let rect = window.convertFromScreen(view.firstRect(forCharacterRange: range, actualRange: nil))
+        let point = view.convert(NSPoint(x: rect.midX, y: rect.midY), from: nil)
+        let menu = controller.contextMenu(for: host.blocks[0].id, at: point, in: view)
+        let item = try #require(menu.item(withTitle: L("Cancel Task")))
+        #expect(item.representedObject as? UUID == source.blocks[0].id)
+        menu.performActionForItem(at: menu.index(of: item))
+        #expect(app.document(for: host.name).blocks[0].content == "{{query TODO}}")
+        #expect(app.document(for: source.name).blocks[0].content == "CANCELLED call [[Supplier]]")
+        #expect(try store.cache.runQuery(.task([.todo]), limit: 1).total == 0)
+        #expect(try store.cache.runQuery(.task([.cancelled]), limit: 1).total == 1)
+        app.undo()
+        #expect(try store.cache.runQuery(.task([.todo]), limit: 1).total == 1)
+    }
+
     @Test func refsInsideAResultKeepTheirOwnTarget() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("knopo-rowlink-\(UUID().uuidString)")

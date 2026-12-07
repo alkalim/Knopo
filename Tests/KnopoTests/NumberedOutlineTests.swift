@@ -533,6 +533,72 @@ import KnopoCore
             #expect(rows.compactMap { $0.marker?.label } == ["2.", "4."])
         }
     }
+    @Test func undoingTypingAfterQueryCancellationKeepsTheTaskCancelled() throws {
+        let task = numbered("TODO buy milk")
+        let note = Block(content: "groceries")
+        try withOutline([task, note]) { app, controller, window in
+            controller.focusBlock(note.id, selection: nil)
+            let editor = try editor(window)
+            editor.insertText("A", replacementRange: NSRange(location: 0, length: 0))
+            app.applyTaskAction(.cancel, to: task.id)
+            editor.insertText("B", replacementRange: editor.selectedRange())
+            app.undo()
+            #expect(app.document(for: "Lists").blocks[0].todoState == .cancelled)
+            #expect(editor.string == "A" + note.content)
+            app.undo()
+            #expect(app.document(for: "Lists").blocks[0].todoState == .todo)
+            #expect(editor.string == "A" + note.content)
+        }
+    }
+
+    @Test func cancellingNumberedTaskAndReopeningItPreservesTheBodyCaret() throws {
+        let block = numbered("TODO buy milk")
+        try withOutline([block]) { app, controller, window in
+            controller.focusBlock(block.id, selection: NSRange(location: 5, length: 0))
+            let text = try editor(window)
+            let menu = controller.contextMenu(for: block.id, at: .zero, in: controller.tableView)
+            let cancel = try #require(menu.item(withTitle: L("Cancel Task")))
+            menu.performActionForItem(at: menu.index(of: cancel))
+            #expect(text.string == "CANCELLED buy milk")
+            #expect(text.selectedRange().location == 10)
+            #expect(app.document(for: "Lists").blocks[0].isNumbered)
+            app.undo()
+            #expect(text.string == "TODO buy milk")
+            #expect(text.selectedRange().location == 5)
+            app.redo()
+            #expect(text.string == "CANCELLED buy milk")
+            controller.editorToggleTodo()
+            #expect(text.string == "TODO buy milk")
+            #expect(text.selectedRange().location == 5)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func cancellingAnUnfocusedTaskPreservesFocus(editingOtherBlock: Bool) throws {
+        let task = numbered("TODO buy milk")
+        let other = Block(content: "groceries")
+        try withOutline([other, task]) { app, controller, window in
+            let selection = NSRange(location: 1, length: 3)
+            if editingOtherBlock { controller.focusBlock(other.id, selection: selection) }
+            let menu = controller.contextMenu(for: task.id, at: .zero, in: controller.tableView)
+            let cancel = try #require(menu.item(withTitle: L("Cancel Task")))
+            menu.performActionForItem(at: menu.index(of: cancel))
+            #expect(app.document(for: "Lists").blocks[1].content == "CANCELLED buy milk")
+            let updated = controller.contextMenu(for: task.id, at: .zero, in: controller.tableView)
+            #expect(updated.item(withTitle: L("Cancel Task")) == nil)
+            menu.performActionForItem(at: menu.index(of: cancel))
+            app.undo()
+            #expect(app.document(for: "Lists").blocks[1].content == "TODO buy milk")
+            if editingOtherBlock {
+                let text = try editor(window)
+                #expect(text.string == other.content)
+                #expect(text.selectedRange() == selection)
+            } else {
+                #expect(!(window.firstResponder is BlockEditorTextView))
+            }
+        }
+    }
+
     @Test func todoRedoRestoresThePostCommandCaret() throws {
         let block = numbered("body")
         try withOutline([block]) { app, controller, window in

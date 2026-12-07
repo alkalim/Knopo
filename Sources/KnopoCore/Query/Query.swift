@@ -160,7 +160,7 @@ public enum QueryParser {
             tokens.removeFirst(); return .property(key: key, value: value)
         case .word(let w):
             tokens.removeFirst()
-            // A bare task-state word (TODO / DONE) is a task filter.
+            // A bare task keyword is a task filter.
             if let state = TodoState(rawValue: w.uppercased()) { return .task([state]) }
             return nil // unknown bare word → malformed
         case .close:

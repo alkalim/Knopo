@@ -353,7 +353,7 @@ final class BlockEditorTextView: NSTextView {
         switch event.keyCode {
         case 36, 76: // Return / keypad Enter
             if flags.contains(.command) {
-                // Cmd+Enter: toggle the block's TODO/DONE state (§5.2).
+                // Cmd+Enter toggles the task (§5.2).
                 actions?.editorToggleTodo()
             } else if flags.contains(.shift) {
                 // Shift+Enter: newline inside the block.
@@ -777,7 +777,7 @@ final class BlockEditorTextView: NSTextView {
                  options: [.anchorsMatchLines, .caseInsensitive]),
             rule("^TODO(?= |$)", [.foregroundColor: NSColor.controlAccentColor],
                  fontStyle: .bold),
-            rule("^DONE(?= |$)", [.foregroundColor: NSColor.secondaryLabelColor],
+            rule("^(?:DONE|CANCELLED)(?= |$)", [.foregroundColor: NSColor.secondaryLabelColor],
                  fontStyle: .bold),
             rule("^[A-Za-z][\\w-]*:: ", [.foregroundColor: NSColor.tertiaryLabelColor],
                  options: [.anchorsMatchLines]),

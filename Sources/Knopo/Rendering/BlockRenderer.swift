@@ -364,13 +364,18 @@ enum BlockRenderer {
     // Reusing the attachment lets unchanged task references compare equal on refresh.
     private static let checkedBoxes = NSCache<NSFont, NSTextAttachment>()
     private static let uncheckedBoxes = NSCache<NSFont, NSTextAttachment>()
+    private static let cancelledBoxes = NSCache<NSFont, NSTextAttachment>()
 
-    private static func todoAttachment(done: Bool, font: NSFont) -> NSTextAttachment {
-        let cache = done ? checkedBoxes : uncheckedBoxes
+    private static func todoAttachment(state: TodoState, font: NSFont) -> NSTextAttachment {
+        let cache = switch state {
+        case .todo: uncheckedBoxes
+        case .done: checkedBoxes
+        case .cancelled: cancelledBoxes
+        }
         if let attachment = cache.object(forKey: font) { return attachment }
         let side = (font.capHeight * 1.3).rounded()
         let image = NSImage(size: NSSize(width: side, height: side), flipped: false) { _ in
-            let color: NSColor = done ? .secondaryLabelColor : .controlAccentColor
+            let color: NSColor = state.isClosed ? .secondaryLabelColor : .controlAccentColor
             let box = NSBezierPath(
                 roundedRect: NSRect(x: 0.75, y: 0.75, width: side - 1.5, height: side - 1.5),
                 xRadius: 2.5, yRadius: 2.5
@@ -378,16 +383,24 @@ enum BlockRenderer {
             box.lineWidth = 1.4
             color.setStroke()
             box.stroke()
-            if done {
-                let check = NSBezierPath()
-                check.move(to: NSPoint(x: side * 0.26, y: side * 0.52))
-                check.line(to: NSPoint(x: side * 0.43, y: side * 0.32))
-                check.line(to: NSPoint(x: side * 0.75, y: side * 0.70))
-                check.lineWidth = 1.5
-                check.lineCapStyle = .round
-                check.lineJoinStyle = .round
-                check.stroke()
+            let mark = NSBezierPath()
+            switch state {
+            case .todo:
+                return true
+            case .done:
+                mark.move(to: NSPoint(x: side * 0.26, y: side * 0.52))
+                mark.line(to: NSPoint(x: side * 0.43, y: side * 0.32))
+                mark.line(to: NSPoint(x: side * 0.75, y: side * 0.70))
+            case .cancelled:
+                mark.move(to: NSPoint(x: side * 0.30, y: side * 0.30))
+                mark.line(to: NSPoint(x: side * 0.70, y: side * 0.70))
+                mark.move(to: NSPoint(x: side * 0.30, y: side * 0.70))
+                mark.line(to: NSPoint(x: side * 0.70, y: side * 0.30))
             }
+            mark.lineWidth = 1.5
+            mark.lineCapStyle = .round
+            mark.lineJoinStyle = .round
+            mark.stroke()
             return true
         }
         let attachment = NSTextAttachment()
@@ -400,8 +413,8 @@ enum BlockRenderer {
         return attachment
     }
 
-    static func todoCheckbox(done: Bool, blockID: UUID? = nil, font: NSFont = baseFont()) -> NSMutableAttributedString {
-        let out = NSMutableAttributedString(attachment: todoAttachment(done: done, font: font))
+    static func todoCheckbox(_ state: TodoState, blockID: UUID? = nil, font: NSFont = baseFont()) -> NSMutableAttributedString {
+        let out = NSMutableAttributedString(attachment: todoAttachment(state: state, font: font))
         out.append(NSAttributedString(string: " ", attributes: [.font: font]))
         let link = blockID.map { "knopo://toggle-todo?block=\($0.uuidString.lowercased())" }
             ?? "knopo://toggle-todo"
@@ -644,12 +657,12 @@ enum BlockRenderer {
         case .paragraph(let text, let todo):
             let out = NSMutableAttributedString()
             if let todo {
-                out.append(todoCheckbox(done: todo == .done, blockID: context.todoBlockID))
+                out.append(todoCheckbox(todo, blockID: context.todoBlockID))
             }
             let body = inline(
                 text,
                 baseFont: baseFont(),
-                baseColor: todo == .done ? .secondaryLabelColor : bodyColor,
+                baseColor: todo?.isClosed == true ? .secondaryLabelColor : bodyColor,
                 strikethrough: false,
                 sourceBase: sourceBase(of: text, in: content),
                 context: context,
@@ -1050,8 +1063,9 @@ enum BlockRenderer {
                     inner.resolveQuery = { _ in nil }
                     let preview = NSMutableAttributedString()
                     var text = previewSource(resolved)
-                    if let todo = TodoState(content: resolved) {
-                        let checkbox = todoCheckbox(done: todo == .done, blockID: id, font: font)
+                    let todo = TodoState(content: resolved)
+                    if let todo {
+                        let checkbox = todoCheckbox(todo, blockID: id, font: font)
                         if let sourceOffset {
                             checkbox.addAttribute(sourceOffsetKey, value: sourceOffset,
                                                   range: NSRange(location: 0, length: checkbox.length))
@@ -1060,7 +1074,8 @@ enum BlockRenderer {
                         text = String(text.dropFirst(todo.rawValue.count)).trimmingCharacters(in: .whitespaces)
                     }
                     appendNodes(InlineParser.parse(text), to: preview,
-                                font: font, color: color, strike: strike, highlight: highlight,
+                                font: font, color: todo?.isClosed == true ? .secondaryLabelColor : color,
+                                strike: strike, highlight: highlight,
                                 sourceOffset: nil, context: inner, imageIndex: &imageIndex)
                     let range = NSRange(location: 0, length: preview.length)
                     // Map the whole preview to the `((id))` token in the host block.

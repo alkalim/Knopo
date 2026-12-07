@@ -124,6 +124,7 @@ final class GraphManager: ObservableObject {
           - Click a bullet to zoom into a block, the triangle to fold, or drag a bullet to move the block and its children anywhere.
         - Keep tasks where you wrote them: `⌘Enter` cycles a block from plain to `TODO` to `DONE`, and clicking the checkbox ticks it off — in query results and embeds too, where it updates the source block. #tips
           - TODO Click the checkbox here, or press `⌘Enter`, to tick this off
+          - To cancel an open task, right-click its bullet and choose **Cancel Task**. Click its × checkbox to reopen it.
         - Queries collect matching blocks from the whole graph and stay live — `/query` writes one for you: #tips
           - {{query TODO}}
         - Tables are plain pipe Markdown, rendered as a grid: #tips

@@ -17,19 +17,21 @@ import KnopoCore
         #expect(checkbox.bounds.height > bodyCheckbox.bounds.height)
     }
 
-    @Test func clickingReferencedTaskCheckboxTogglesItsSource() throws {
+    @Test(arguments: ["TODO", "CANCELLED"])
+    func clickingReferencedTaskCheckboxTogglesItsSource(initial: String) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let store = try GraphStore(root: root)
         var page = try store.createPage(named: "Tasks")
-        page.blocks[0].content = "TODO buy milk"
+        page.blocks[0].content = "\(initial) buy milk"
         store.updatePage(page)
         let app = AppState(store: store)
         defer { app.shutdown() }
         let nav = Navigator(app: app)
         let originalLocation = nav.current
         let id = page.blocks[0].id
-        for expected in ["DONE buy milk", "TODO buy milk"] {
+        let states = initial == "CANCELLED" ? ["TODO", "DONE"] : ["DONE", "TODO"]
+        for expected in states {
             let reference = BlockRenderer.render(content: "((\(id)))",
                 context: BlockResultList.renderContext(app))
             try #require(reference.string == "\u{FFFC} buy milk")
@@ -37,11 +39,11 @@ import KnopoCore
             let toggle = try #require(reference.attribute(.link, at: 0, effectiveRange: nil) as? URL)
             #expect(reference.attribute(.link, at: 2, effectiveRange: nil) as? URL == KnopoURL.block(id))
             nav.openURL(toggle)
-            #expect(app.document(for: page.name).blocks[0].content == expected)
+            #expect(app.document(for: page.name).blocks[0].content == "\(expected) buy milk")
             #expect(nav.current == originalLocation)
         }
         app.undo()
-        #expect(app.document(for: page.name).blocks[0].content == "DONE buy milk")
+        #expect(app.document(for: page.name).blocks[0].content == "\(states[0]) buy milk")
     }
 
     @Test(arguments: 1...6)
