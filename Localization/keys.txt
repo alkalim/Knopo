@@ -28,10 +28,13 @@ Appearance
 Appearance preview
 Back
 Background Color
+Blocks from the first page will be appended to the second. Links will follow the merge, and the original file will move to the Trash.	Explains what happens when two pages are merged
 Blue	Block background color
 Body font weight
 Cancel
 Cancel Task
+Can’t redo this merge	Merge redo alert title
+Can’t undo this merge	Merge undo alert title
 Choose a graph folder (or create a new one). It will hold your pages as Markdown files.	Open-graph file picker explanation
 Close All Right Panes
 Close Other Panes
@@ -96,6 +99,8 @@ Link
 Linked References
 Long	Journal date format: full month name, June 10, 2026
 Look Up “%@”	Text menu; the placeholder is the selected text
+Merge Pages
+Merge “%@” into “%@”?	Merge confirmation with the source and destination page names
 New Page
 New Tab
 New name
@@ -159,6 +164,7 @@ That name belongs to a built-in format.	Custom journal date pattern: it spells a
 The file moves to the Trash. Links to this page become stubs. %lld block references into this page will break.	Delete-page confirmation body; the count clause disappears at zero
 The index is rebuilt from the Markdown files. Recent pages are preserved.
 The only supported placeholder is {ordinal}.	Custom journal date pattern. {ordinal} is literal syntax - do not translate it
+The page “%@” has changed.	Merge conflict. The placeholder is the page name.
 Theme
 This date format produces no text.	Custom journal date pattern: valid syntax, but renders nothing
 This property changed elsewhere. Reload it before editing.	Inline page property edit conflict
@@ -178,6 +184,7 @@ Use {ordinal} at most once.	Custom journal date pattern. {ordinal} is literal sy
 Use “/” for namespaces, e.g. Projects/Outliner
 Uses Unicode date patterns. Add {ordinal} immediately after d for an ordinal day, where the language has one.	Help under the custom journal date field. {ordinal} and d are literal syntax - do not translate them. The surrounding explanation should be translated
 Yellow	Block background color
+You can still undo earlier edits on pages the merge didn’t change.	Explains which edits can still be undone after a merge conflict
 Zoom In
 Zoom Out
 Zoom into block

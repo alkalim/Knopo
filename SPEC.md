@@ -327,6 +327,8 @@ A block can carry a background color, rendered as a soft rounded box behind its 
 
 Renaming a page rewrites every `[[Old Name]]` occurrence across the graph to `[[New Name]]` (case-insensitive match, preserving surrounding text), then renames the file. This is a single undoable operation and is the only cross-file write the app performs implicitly.
 
+When the new name belongs to an existing page, Rename Page offers to merge the two pages. Confirming keeps the destination name and appends the source outline below its existing blocks. Both pages’ preambles are kept, page links follow the destination, and moved blocks keep their IDs. The source file moves to the Trash. Undo restores both pages and their links in one step.
+
 ### 6.3 Aliases
 
 `alias:: AI, [[Machine Intelligence]]` gives a page alternative names. Put it in

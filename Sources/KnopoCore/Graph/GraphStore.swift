@@ -7,12 +7,14 @@ public enum GraphError: LocalizedError {
     case invalidPageName(String)
     case pageAlreadyExists(String)
     case pageNotFound(String)
+    case pageChanged(String)
 
     public var errorDescription: String? {
         switch self {
         case .invalidPageName(let n): return "Invalid page name: “\(n)”"
         case .pageAlreadyExists(let n): return "A page named “\(n)” already exists"
         case .pageNotFound(let n): return "No page named “\(n)”"
+        case .pageChanged(let n): return "The page “\(n)” has changed."
         }
     }
 }
@@ -432,13 +434,17 @@ public final class GraphStore {
         if FileManager.default.fileExists(atPath: url.path) {
             try FileManager.default.trashItem(at: url, resultingItemURL: nil)
         }
+        unloadPage(key)
+        try cache.removePage(key: key)
+        config.removeFavourite(name)
+        try saveConfig()
+    }
+
+    func unloadPage(_ key: String) {
         loaded.removeValue(forKey: key)
         loadedNumbering[key] = nil
         loadedRevisions.removeValue(forKey: key)
         pagePersistence.forget(pageKey: key)
-        try cache.removePage(key: key)
-        config.removeFavourite(name)
-        try saveConfig()
     }
 
     // MARK: - Block references
@@ -510,9 +516,7 @@ public final class GraphStore {
         }
 
         var touched: Set<String> = []
-        let pattern = "(?<!#)\\[\\[\\s*" + NSRegularExpression.escapedPattern(for: oldName)
-            + "\\s*\\]\\]"
-        let regex = try NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+        let regex = try pageReferencePattern(for: oldName)
         for sourceKey in try cache.pagesReferencing(pageKey: oldKey) where sourceKey != oldKey {
             guard let display = try cache.page(key: sourceKey)?.displayName else { continue }
             var doc = page(named: display)
@@ -594,7 +598,13 @@ public final class GraphStore {
         return touched
     }
 
-    private func rewriteBlocks(
+    func pageReferencePattern(for oldName: String) throws -> NSRegularExpression {
+        let pattern = "(?<!#)\\[\\[\\s*" + NSRegularExpression.escapedPattern(for: oldName)
+            + "\\s*\\]\\]"
+        return try NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+    }
+
+    func rewriteBlocks(
         _ blocks: inout [Block], regex: NSRegularExpression, replacement: String
     ) -> Bool {
         var changed = false

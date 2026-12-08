@@ -341,6 +341,78 @@ import GRDB
         expectEqual(try store.cache.backlinks(of: "new name").count, 1)
     }
 
+    @Test func mergeIgnoresUnsavedWritingRowInBacklink() throws {
+        let store = try makeGraph(["Red": "- red\n", "Blue": "- blue\n", "Notes": "- [[Red]]\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        var notes = store.page(named: "Notes")
+        notes.blocks.append(Block())
+        store.updatePage(notes)
+        let merge = try store.mergePage(from: "Red", into: "Blue")
+        let url = store.fileURL(forPageNamed: "Notes")
+        expectEqual(try String(contentsOf: url, encoding: .utf8), "- [[Blue]]\n")
+        notes = store.page(named: "Notes")
+        notes.blocks.append(Block())
+        store.updatePage(notes)
+        try store.savePage(named: "Notes")
+        try store.apply(merge, undo: true)
+        expectEqual(try String(contentsOf: url, encoding: .utf8), "- [[Red]]\n")
+    }
+
+    @Test func mergeUndoAndRedoKeepFoldAndCopiedBlockID() throws {
+        let store = try makeGraph(["Red": "- parent\n  - child\n", "Blue": "- blue\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        let merge = try store.mergePage(from: "Red", into: "Blue")
+        var blue = store.page(named: "Blue")
+        let parent = blue.blocks[1].id
+        blue.blocks[1].collapsed = true
+        store.updatePage(blue)
+        try store.persistBlockID(parent, inPageNamed: "Blue")
+        try store.apply(merge, undo: true)
+        expectTrue(store.page(named: "Red").blocks[0].collapsed)
+        expectEqual(try GraphStore(root: store.root).resolveBlock(parent)?.pageName, "Red")
+        try store.apply(merge, undo: false)
+        expectTrue(store.page(named: "Blue").blocks[1].collapsed)
+        expectEqual(try GraphStore(root: store.root).resolveBlock(parent)?.pageName, "Blue")
+    }
+
+    @Test func confirmedMergeAcceptsCaseVariantOfLoadedStub() throws {
+        let store = try makeGraph(["Blue": "- [[Red]]\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        _ = store.page(named: "red")
+        let merge = try store.mergePage(from: "Red", into: "Blue")
+        expectEqual(store.page(named: "Blue").blocks.map(\.content), ["[[Blue]]"])
+        try store.apply(merge, undo: true)
+        expectFalse(store.page(named: "Red").fileExists)
+        expectEqual(store.page(named: "Blue").blocks.map(\.content), ["[[Red]]"])
+    }
+
+    @Test func failedMergeRestoresPagesAndCanBeRetried() throws {
+        let id = UUID()
+        let store = try makeGraph(["Old": "- source\n  id:: \(id)\n", "New": "- [[Old]]\n",
+                                   "Notes": "- see [[Old]]\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        try store.updateConfig { $0.toggleFavourite("Old") }
+        let fm = FileManager.default
+        try fm.removeItem(at: store.configURL)
+        try fm.createDirectory(at: store.configURL, withIntermediateDirectories: false)
+        #expect(throws: (any Error).self) { try store.mergePage(from: "Old", into: "New") }
+        expectEqual(store.page(named: "New").blocks.map(\.content), ["[[Old]]"])
+        let notesURL = store.fileURL(forPageNamed: "Notes")
+        expectEqual(try String(contentsOf: notesURL, encoding: .utf8), "- see [[Old]]\n")
+        expectEqual(try store.cache.locateBlock(id)?.pageKey, "old")
+        expectEqual(store.config.favourites, ["Old"])
+        try fm.removeItem(at: store.configURL)
+        let merge = try store.mergePage(from: "Old", into: "New")
+        expectEqual(try String(contentsOf: notesURL, encoding: .utf8), "- see [[New]]\n")
+        expectEqual(try store.cache.locateBlock(id)?.pageKey, "new")
+        expectEqual(store.config.favourites, ["New"])
+
+        let url = store.fileURL(forPageNamed: "New")
+        try Data("- external edit\n".utf8).write(to: url)
+        #expect(throws: GraphError.self) { try store.apply(merge, undo: true) }
+        expectEqual(try String(contentsOf: url, encoding: .utf8), "- external edit\n")
+    }
+
     @Test func renameLoadedPageKeepsBlocks() throws {
         // Reproduces the live-editing case: the page is loaded in memory, so its
         // blocks keep the same ids the index holds. Re-indexing under the new

@@ -123,8 +123,9 @@ struct PageScreen: View {
             return
         }
         do {
-            try nav.renamePage(from: pageName, to: renameText)
-            renameSheetShown = false
+            if try nav.renamePage(from: pageName, to: renameText, confirmMerge: PageActions.confirmMerge) {
+                renameSheetShown = false
+            }
         } catch {
             NSAlert(for: error).runModal()
         }

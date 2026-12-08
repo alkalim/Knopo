@@ -451,6 +451,69 @@ import KnopoCore
     }
 
     @MainActor
+    @Test func confirmedMergeKeepsBothOutlinesAndMovesReferences() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try GraphStore(root: root)
+        let app = AppState(store: store)
+        defer { app.shutdown() }
+        let target = "Archive/Blue"
+        let moved = Block(content: "Source", children: [Block(content: "Nested")], idPersisted: true,
+                          properties: [BlockProperty(key: "alias", value: "Scarlet")])
+        for doc in [PageDocument(name: "Red", blocks: [moved]),
+                    PageDocument(name: target, blocks: [Block(content: "Destination")]),
+                    PageDocument(name: "Notes", blocks: [Block(content: "[[red]] #[[Red]]")])] {
+            app.commit(doc)
+        }
+        let nav = Navigator(app: app, initialTarget: .page(name: "Red"))
+        let proposed = "archive/blue"
+        let cancelled = try nav.renamePage(from: "Red", to: proposed) { _, _ in false }
+        #expect(!cancelled)
+        #expect(store.page(named: "Red").fileExists)
+        try nav.renamePage(from: "Red", to: proposed) { source, destination in
+            source == "Red" && destination == target
+        }
+        #expect(nav.current == .page(name: target))
+        let reopened = try GraphStore(root: root)
+        #expect(reopened.page(named: target).blocks.map(\.content) == ["Destination", "Source"])
+        #expect(reopened.page(named: "Scarlet").blocks.last?.children.first?.content == "Nested")
+        #expect(reopened.resolveBlock(moved.id)?.pageName == target)
+        #expect(reopened.page(named: "Notes").blocks.first?.content == "[[Archive/Blue]] #[[Red]]")
+        #expect(!reopened.page(named: "Red").fileExists)
+        app.undo()
+        #expect(store.resolveBlock(moved.id)?.pageName == "Red")
+        #expect(store.page(named: target).blocks.count == 1)
+        #expect(store.page(named: "Notes").blocks.first?.content == "[[red]] #[[Red]]")
+        app.redo()
+        #expect(store.resolveBlock(moved.id)?.pageName == target)
+        #expect(!store.page(named: "Red").fileExists)
+    }
+
+    @MainActor
+    @Test func staleMergeKeepsUnrelatedUndoAvailable() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try GraphStore(root: root)
+        let app = AppState(store: store)
+        defer { app.shutdown() }
+        for name in ["Red", "Blue", "Green"] {
+            app.commit(PageDocument(name: name, blocks: [Block(content: name)]))
+        }
+        app.flushPendingSaves()
+        var green = app.document(for: "Green")
+        green.blocks[0].content = "edited"
+        app.commit(green, undoLabel: "Edit")
+        let merge = try store.mergePage(from: "Red", into: "Blue")
+        app.pushUndo(.init(label: "Merge", before: merge.before + [merge.source], after: merge.after, merge: merge))
+        let url = store.fileURL(forPageNamed: "Blue")
+        try Data("- external edit\n".utf8).write(to: url)
+        #expect(throws: GraphError.self) { try app.restoreMerge(merge, undo: true) }
+        app.undo()
+        #expect(app.document(for: "Green").blocks[0].content == "Green")
+        #expect(try String(contentsOf: url, encoding: .utf8) == "- external edit\n")
+    }
+
+    @MainActor
     @Test func renamePageUpdatesRightSidebarTargets() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("knopo-navigator-\(UUID().uuidString)")

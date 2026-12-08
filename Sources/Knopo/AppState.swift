@@ -54,6 +54,7 @@ final class AppState: ObservableObject {
         var after: [PageDocument]
         var editor: OutlineEditorUndo? = nil
         var typingSession: UUID? = nil
+        var merge: PageMerge? = nil
     }
     private var undoStack: [UndoEntry] = []
     private var redoStack: [UndoEntry] = []
@@ -465,12 +466,8 @@ final class AppState: ObservableObject {
         _ = activeMetadataSession?.finish()
         closePendingEdit?()
         guard let entry = undoStack.last, activeMetadataSession?.canApplyUndo(entry.before) != false else { return }
+        guard restoreDocuments(entry, undo: true) else { return }
         undoStack.removeLast()
-        for doc in entry.before {
-            store.updatePage(doc)
-            scheduleSave(doc.name)
-        }
-        flushPendingSaves()
         redoStack.append(entry)
         restoreEditor(entry.editor, undo: true)
         dataVersion += 1
@@ -480,15 +477,56 @@ final class AppState: ObservableObject {
         _ = activeMetadataSession?.finish()
         closePendingEdit?()
         guard let entry = redoStack.last, activeMetadataSession?.canApplyUndo(entry.after) != false else { return }
+        guard restoreDocuments(entry, undo: false) else { return }
         redoStack.removeLast()
-        for doc in entry.after {
-            store.updatePage(doc)
-            scheduleSave(doc.name)
-        }
-        flushPendingSaves()
         undoStack.append(entry)
         restoreEditor(entry.editor, undo: false)
         dataVersion += 1
+    }
+
+    private func restoreDocuments(_ entry: UndoEntry, undo: Bool) -> Bool {
+        if let merge = entry.merge {
+            do {
+                try restoreMerge(merge, undo: undo)
+            } catch {
+                let alert = NSAlert(for: error)
+                if error is GraphError {
+                    let remainingUndo = String(localized: "You can still undo earlier edits on pages the merge didn’t change.",
+                                               comment: "Explains which edits can still be undone after a merge conflict")
+                    alert.informativeText = [alert.messageText, remainingUndo].joined(separator: "\n\n")
+                    alert.messageText = undo
+                        ? String(localized: "Can’t undo this merge", comment: "Merge undo alert title")
+                        : String(localized: "Can’t redo this merge", comment: "Merge redo alert title")
+                }
+                alert.runModal()
+                return false
+            }
+        } else {
+            for doc in undo ? entry.before : entry.after {
+                store.updatePage(doc)
+                scheduleSave(doc.name)
+            }
+            flushPendingSaves()
+        }
+        return true
+    }
+
+    func restoreMerge(_ merge: PageMerge, undo: Bool) throws {
+        try flushMergeInputs()
+        do {
+            try store.apply(merge, undo: undo)
+        } catch let error as GraphError {
+            // Older snapshots of either page could overwrite the merged outline.
+            // Keep undo available for edits to independent pages.
+            let pages = Set(merge.before.map(\.nameKey)).union([merge.source.nameKey])
+            func touchesMerge(_ entry: UndoEntry) -> Bool {
+                entry.before.contains { pages.contains($0.nameKey) }
+                    || entry.after.contains { pages.contains($0.nameKey) }
+            }
+            undoStack.removeAll(where: touchesMerge)
+            redoStack.removeAll(where: touchesMerge)
+            throw error
+        }
     }
 
     private func restoreEditor(_ state: OutlineEditorUndo?, undo: Bool) {
@@ -502,22 +540,30 @@ final class AppState: ObservableObject {
 
     // MARK: - Page operations
 
-    /// Renames a page across the graph. Returns true so callers (the focused
-    /// window) can update their own current target; navigation isn't this
-    /// object's concern.
-    @discardableResult
-    func renamePage(from old: String, to new: String) throws -> Bool {
-        // Flush debounced edits first: the rewrite picks its targets from the
-        // index (`cache.pagesReferencing`), so an unsaved page that just gained
-        // a `[[old]]` reference would otherwise be skipped.
-        flushPendingSaves()
-        _ = try store.renamePage(from: old, to: new)
+    func renamePage(from old: String, to new: String) throws {
+        try store.renamePage(from: old, to: new)
         dataVersion += 1
-        return true
     }
 
-    /// Renames a tag across the graph. Flushes pending edits first for the same
-    /// reason as `renamePage` (the rewrite is index-driven).
+    private func flushMergeInputs() throws {
+        closePendingEdit?()
+        flushPendingSaves()
+        // A failed debounced save can leave the backlink index behind the editor.
+        for name in Array(dirtySaveNames.values) {
+            try store.savePage(named: name)
+            dirtySaveNames[PageName.key(name)] = nil
+        }
+    }
+
+    func mergePage(from old: String, into destination: String) throws {
+        try flushMergeInputs()
+        let merge = try store.mergePage(from: old, into: destination)
+        pushUndo(UndoEntry(label: L("Merge Pages"), before: merge.before + [merge.source],
+                           after: merge.after, merge: merge))
+        dataVersion += 1
+    }
+
+    /// Flushes pending edits so the index includes newly typed tags.
     func renameTag(from old: String, to new: String) throws {
         flushPendingSaves()
         _ = try store.renameTag(from: old, to: new)

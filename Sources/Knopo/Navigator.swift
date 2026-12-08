@@ -373,21 +373,28 @@ final class Navigator: ObservableObject {
         readingPositions.removeAll { $0.target.pageName.map(PageName.key) == key }
     }
 
-    func renamePage(from old: String, to new: String) throws {
+    @discardableResult
+    func renamePage(from old: String, to proposed: String,
+                    confirmMerge: ((String, String) -> Bool)? = nil) throws -> Bool {
+        // Resolve names and find backlinks after pending edits reach the index.
         app.flushPendingSaves()
         refreshResolvedTargets()
         let old = app.store.canonicalPageName(for: old)
-        try app.renamePage(from: old, to: new)
+        let new: String
+        do {
+            try app.renamePage(from: old, to: proposed)
+            new = proposed
+        } catch GraphError.pageAlreadyExists where confirmMerge != nil {
+            new = app.store.canonicalPageName(for: proposed)
+            guard confirmMerge?(old, new) == true else { return false }
+            try app.mergePage(from: old, into: new)
+        }
         let oldKey = PageName.key(old)
         forgetReadingPositions(for: old)
         forgetReadingPositions(for: new)
         if case .page(let name, let zoom) = current, PageName.key(name) == oldKey {
             current = .page(name: new, zoom: zoom)
         }
-        // Renaming onto a *stub* target is allowed (the collision guard in
-        // `GraphStore.renamePage` only rejects names with a file behind them), so
-        // a pane already open on that stub would collide with the renamed one —
-        // dedup to keep the one-pane-per-target invariant.
         let renamedPanes = rightPanes.map { pane in
             guard case .page(let name, let zoom) = pane.target,
                   PageName.key(name) == oldKey else { return pane }
@@ -399,6 +406,7 @@ final class Navigator: ObservableObject {
         if renamedPanes != rightPanes {
             rightPanes = renamedPanes
         }
+        return true
     }
 
     func deletePage(named name: String) throws {

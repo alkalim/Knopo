@@ -273,6 +273,9 @@ extension NSAlert {
         case .pageAlreadyExists(let name):
             return String(localized: "A page named “\(name)” already exists",
                           comment: "Error alert; the placeholder is the page name")
+        case .pageChanged(let name):
+            return String(localized: "The page “\(name)” has changed.",
+                          comment: "Merge conflict. The placeholder is the page name.")
         case .pageNotFound(let name):
             return String(localized: "No page named “\(name)”",
                           comment: "Error alert; the placeholder is the page name")
@@ -323,6 +326,17 @@ enum PageActions {
         }
     }
 
+    static func confirmMerge(from source: String, into destination: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = String(localized: "Merge “\(source)” into “\(destination)”?",
+                                   comment: "Merge confirmation with the source and destination page names")
+        alert.informativeText = String(localized: "Blocks from the first page will be appended to the second. Links will follow the merge, and the original file will move to the Trash.",
+                                       comment: "Explains what happens when two pages are merged")
+        alert.addButton(withTitle: L("Cancel"))
+        alert.addButton(withTitle: L("Merge Pages"))
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
     /// Rename via a modal text field (matches the AppKit alert style; the main
     /// page view uses its own inline sheet).
     static func promptRename(_ name: String, nav: Navigator) {
@@ -339,7 +353,7 @@ enum PageActions {
         if alert.runModal() == .alertFirstButtonReturn {
             let new = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             guard PageName.isValid(new), new != name else { return }
-            do { try nav.renamePage(from: name, to: new) }
+            do { try nav.renamePage(from: name, to: new, confirmMerge: confirmMerge) }
             catch { NSAlert(for: error).runModal() }
         }
     }
