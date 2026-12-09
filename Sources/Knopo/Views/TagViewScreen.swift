@@ -52,9 +52,6 @@ struct TagViewScreen: View {
                         }
                     }
                 }
-                Text("Tag view — generated, read-only. Tags are labels, not pages.")
-                    .font(.system(size: BlockRenderer.baseFontSize * 0.85))
-                    .foregroundStyle(.secondary)
             }
 
             // Read-only results, laid out like Linked References.

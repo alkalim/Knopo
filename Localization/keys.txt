@@ -158,7 +158,6 @@ Some files could not be imported.	Alert title after failed image or PDF imports
 Start typing, or / for commands	Placeholder in the only, empty block of a page
 System	Appearance theme
 System follows the macOS Reduce Motion setting.
-Tag view — generated, read-only. Tags are labels, not pages.
 Tags
 That name belongs to a built-in format.	Custom journal date pattern: it spells a built-in style's name
 The file moves to the Trash. Links to this page become stubs. %lld block references into this page will break.	Delete-page confirmation body; the count clause disappears at zero
