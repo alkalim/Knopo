@@ -2,6 +2,22 @@
 
 Notable changes per release, newest first.
 
+## v0.10.1 (2026-12-09)
+
+Better undo and task cancellation.
+
+**Improved**
+
+- `⌘Z` now undoes typing one word at a time. Pasting or typing over a selection takes one undo step.
+- Right-click a `TODO` bullet and choose **Cancel Task**. Click × to reopen it. Find cancelled tasks with `{{query CANCELLED}}`.
+- Rename a page to match another, then confirm to append its blocks to that page. Undo restores both pages and their links.
+- Wrapped lines are spaced a little farther apart by default.
+- Removed the “Tag view” label beneath the tag heading.
+
+**Fixes**
+
+- Separate page and tag windows can now shrink below the main window’s minimum width.
+
 ## v0.10.0 (2026-11-23)
 
 Pages get aliases, editable properties, and tags.
