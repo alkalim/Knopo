@@ -167,8 +167,7 @@ struct JournalScrollView: NSViewRepresentable {
             host.heightChanged = { [weak self, weak host] height in
                 guard let self, let host else { return }
                 let row = self.table.row(for: host)
-                guard self.days.indices.contains(row - 1), self.days[row - 1] == day,
-                      abs((self.heights[day] ?? self.table.rowHeight) - height) > 0.5 else { return }
+                guard self.days.indices.contains(row - 1), self.days[row - 1] == day else { return }
                 host.measuredHeight?.constant = height
                 self.heights[day] = height
             }
@@ -202,7 +201,6 @@ struct JournalScrollView: NSViewRepresentable {
 /// Tell the table when SwiftUI or an embedded outline changes a day's height.
 final class JournalDayHost: NSHostingView<AnyView> {
     var heightChanged: ((CGFloat) -> Void)?
-    private var needsHeightUpdate = true
     // A concrete constraint lets AppKit track embedded outline height changes.
     var measuredHeight: NSLayoutConstraint?
     var restoreEditing: ((String, OutlineEditorSnapshot) -> Void)?
@@ -220,15 +218,14 @@ final class JournalDayHost: NSHostingView<AnyView> {
 
     override func invalidateIntrinsicContentSize() {
         super.invalidateIntrinsicContentSize()
-        needsHeightUpdate = true
         needsLayout = true
     }
 
     override func layout() {
         super.layout()
-        guard needsHeightUpdate else { return }
-        needsHeightUpdate = false
-        heightChanged?(ceil(max(1, intrinsicContentSize.height)))
+        // On macOS 15 the outline can grow without invalidating the day's intrinsic size.
+        let height = ceil(max(1, intrinsicContentSize.height))
+        if measuredHeight?.constant != height { heightChanged?(height) }
     }
 }
 

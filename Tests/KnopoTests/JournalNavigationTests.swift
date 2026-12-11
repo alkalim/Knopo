@@ -145,6 +145,8 @@ import KnopoCore
         let todayHost = try #require(coordinator.todayHost)
         func expectTodayHeadingNearTop() {
             guard todayBlocks < 10 else { return }
+            // A short row clips the heading when today's writing block is added.
+            #expect(todayHost.bounds.height >= todayHost.intrinsicContentSize.height)
             let headingY = todayHost.convert(todayHost.bounds, to: feed).minY
             let visibleTop = rig.scroll.contentView.bounds.minY + rig.scroll.contentInsets.top
             #expect(abs(headingY - visibleTop - 20) < 1)
