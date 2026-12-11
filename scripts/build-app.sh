@@ -98,7 +98,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSHumanReadableCopyright</key>
-    <string>Local-first outliner. Your files, your graph.</string>
+    <string>© 2026 Knopo contributors</string>
 </dict>
 </plist>
 PLIST
