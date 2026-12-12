@@ -400,16 +400,16 @@ public enum OutlineOps {
             var ordinal = 0
             for b in siblings {
                 ordinal = b.isNumbered ? ordinal + 1 : 0
-                let marker = b.isNumbered ? "\(ordinal). " : "- "
-                let continuation = indent + String(repeating: " ", count: marker.count)
                 let lines = b.content.isEmpty ? [""] : b.content.components(separatedBy: "\n")
+                // A dash bullet and dash-only text can form a thematic break on the clipboard.
+                let bullet = BlockKind.isHorizontalRule("- " + lines[0]) ? "+ " : "- "
+                let marker = b.isNumbered ? "\(ordinal). " : bullet
+                let continuation = indent + String(repeating: " ", count: marker.count)
                 out += indent + marker + lines[0] + "\n"
-                var inFence = fenceToggles(lines[0])
+                var fence = CodeFence(lines[0])
                 for line in lines.dropFirst() {
-                    let fence = fenceToggles(line)
-                    let text = inFence || fence ? line : PageParser.escapeClipboardOrderedMarker(line)
+                    let text = CodeFence.consume(line, active: &fence) ? line : PageParser.escapeClipboardMarker(line)
                     out += continuation + text + "\n"
-                    if fence { inFence.toggle() }
                 }
                 walk(b.children, indent: continuation)
             }

@@ -326,7 +326,7 @@ final class BlockEditorTextView: NSTextView {
     /// inner text stays selected, so pressing the key again doubles the marker:
     /// `[` `[` → `[[Page]]`, `*` `*` → `**bold**`, `~` `~` → `~~strike~~`.
     private static let wrapMarkers: [String: String] = [
-        "[": "]", "`": "`", "*": "*", "~": "~", "=": "=", "$": "$",
+        "[": "]", "`": "`", "*": "*", "_": "_", "~": "~", "=": "=", "$": "$",
     ]
 
     override func insertText(_ insertString: Any, replacementRange: NSRange) {
@@ -826,9 +826,9 @@ final class BlockEditorTextView: NSTextView {
             rule("^#\\+(?:BEGIN|END)_[A-Za-z_]+.*$",
                  [.foregroundColor: NSColor.tertiaryLabelColor],
                  options: [.anchorsMatchLines, .caseInsensitive]),
-            rule("^TODO(?= |$)", [.foregroundColor: NSColor.controlAccentColor],
+            rule(#"^(?:TODO(?= |$)|\[ \](?=\s|$))"#, [.foregroundColor: NSColor.controlAccentColor],
                  fontStyle: .bold),
-            rule("^(?:DONE|CANCELLED)(?= |$)", [.foregroundColor: NSColor.secondaryLabelColor],
+            rule(#"^(?:(?:DONE|CANCELLED)(?= |$)|\[[xX]\](?=\s|$))"#, [.foregroundColor: NSColor.secondaryLabelColor],
                  fontStyle: .bold),
             rule("^[A-Za-z][\\w-]*:: ", [.foregroundColor: NSColor.tertiaryLabelColor],
                  options: [.anchorsMatchLines]),
@@ -842,7 +842,7 @@ final class BlockEditorTextView: NSTextView {
                  [.strikethroughStyle: NSUnderlineStyle.single.rawValue]),
             rule("(?<!\\\\)==[^=\\n]+==",
                  [.backgroundColor: NSColor.systemYellow.withAlphaComponent(0.3)]),
-            rule("(?<!\\\\)`[^`\\n]+`",
+            rule(#"(?<![\\`])(`++)[^\n]*?(?<!`)\1(?!`)"#,
                  [.backgroundColor: NSColor.quaternarySystemFill,
                   .foregroundColor: NSColor.systemOrange],
                  fontStyle: .mono),
@@ -935,8 +935,16 @@ final class BlockEditorTextView: NSTextView {
         // code line isn't dimmed like a heading or quote.
         let isFence: Bool
         if case .fence = kind { isFence = true } else { isFence = false }
+        let underscores = isFence ? [] : InlineParser.underscoreEmphasis(in: source)
+        for (range, width) in underscores {
+            if width != 2 { storage.addAttribute(.obliqueness, value: 0.18, range: range) }
+            if width >= 2, let font = storage.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont {
+                storage.addAttribute(.font, value: BlockRenderer.bolder(font), range: range)
+            }
+        }
+        let highlightedSource = InlineParser.maskingUnderscoreMarkers(in: source, ranges: underscores)
         for rule in Self.rules where !isFence {
-            rule.regex.enumerateMatches(in: source, options: [], range: full) { match, _, _ in
+            rule.regex.enumerateMatches(in: highlightedSource, options: [], range: full) { match, _, _ in
                 guard let match else { return }
                 if let capture = rule.requiredCapture,
                    match.range(at: capture).location == NSNotFound { return }

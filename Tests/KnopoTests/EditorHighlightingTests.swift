@@ -4,6 +4,22 @@ import Testing
 
 @MainActor
 @Suite struct EditorHighlightingTests {
+    @Test func underscoreEmphasisInTheSourceEditor() throws {
+        let editor = BlockEditorTextView.create()
+        editor.setContent("_one_ snake_case_name `_code_` __two__ ___three___ _#work_")
+        let storage = try #require(editor.textStorage)
+        let tag = (storage.string as NSString).range(of: "#work")
+        #expect(storage.attribute(.foregroundColor, at: tag.location, effectiveRange: nil) as? NSColor == .systemPurple)
+        #expect(storage.attribute(.foregroundColor, at: NSMaxRange(tag), effectiveRange: nil) as? NSColor != .systemPurple)
+        for (word, italic, bold) in [("one", true, false), ("case", false, false), ("code", false, false),
+                                     ("two", false, true), ("three", true, true)] {
+            let at = (storage.string as NSString).range(of: word).location
+            #expect((storage.attribute(.obliqueness, at: at, effectiveRange: nil) != nil) == italic)
+            let font = try #require(storage.attribute(.font, at: at, effectiveRange: nil) as? NSFont)
+            #expect((font == BlockRenderer.bolder(BlockEditorTextView.editorFont)) == bold)
+        }
+    }
+
     @Test func linkColorsPreserveBoundariesAndIncompleteText() throws {
         let cases: [(String, [String])] = [
             ("before [label](url) after", ["[label](url)"]),

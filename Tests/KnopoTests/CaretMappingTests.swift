@@ -30,6 +30,18 @@ import KnopoCore
             inRendered: rendered, at: range.location))
     }
 
+    @Test func multiBacktickCodeMapsInsideItsPadding() throws {
+        let source = "Use `` a ` b ``"
+        #expect(try mappedOffset(of: "b", in: source) == (source as NSString).range(of: "b").location)
+    }
+
+    @Test func angleEmailLinksOpenTheWrittenAddress() throws {
+        let rendered = render("<a#b@example.com>")
+        #expect(rendered.string == "a#b@example.com")
+        let url = try #require(rendered.attribute(.link, at: 0, effectiveRange: nil) as? URL)
+        #expect(url.absoluteString == "mailto:a%23b@example.com")
+    }
+
     @Test func plainTextMapsOneToOne() throws {
         let content = "just some words"
         #expect(try mappedOffset(of: "some", in: content)

@@ -4,6 +4,72 @@ import Foundation
 
 @Suite struct InlineParserTests {
 
+    @Test func portableHorizontalRules() {
+        for divider in ["***", "___", "----", " * * * ", "-\t- -"] {
+            expectEqual(BlockKind.classify(divider), .horizontalRule)
+        }
+        for text in ["**", "*-_", "---\ntext", "_name_"] {
+            expectEqual(BlockKind.classify(text), .paragraph(text: text, todo: nil))
+        }
+    }
+
+    @Test func portableTaskMarkers() {
+        var task = Block(content: "[X] buy milk")
+        expectEqual(BlockKind.classify(task.content), .paragraph(text: "buy milk", todo: .done))
+        task.setTodoState(.todo)
+        expectEqual(task.content, "[ ] buy milk")
+        task.setTodoState(.done)
+        expectEqual(task.content, "[x] buy milk")
+        expectNil(TodoState(content: "[x](url)"))
+        var multiline = Block(content: "[ ]\nnext")
+        multiline.setTodoState(.cancelled)
+        expectEqual(multiline.todoState, .cancelled)
+    }
+
+    @Test func matchingCodeDelimiters() {
+        expectEqual(InlineParser.parse("x ``a ` #literal``"), [.text("x "), .code("a ` #literal")])
+        expectEqual(InlineParser.parse("x ``a ` b"), [.text("x ``a ` b")])
+        let images = "``` ![fake](x) ` ``` ![real](y)"
+        expectEqual(InlineParser.settingImageWidth(images, imageIndex: 0, width: 10),
+                    "``` ![fake](x) ` ``` ![real|10](y)")
+    }
+
+    @Test func matchingFenceDelimiters() {
+        let source = "````md\n```\n~~~\nstatus:: literal\n`````"
+        expectEqual(BlockKind.classify(source), .fence(language: "md", code: "```\n~~~\nstatus:: literal"))
+        expectTrue(BlockKind.caretInsideFence(source, utf16Caret: source.utf16.count))
+        expectFalse(BlockKind.caretInsideFence(source + "\nafter", utf16Caret: source.utf16.count + 1))
+        var block = Block()
+        block.setEditableSource(source)
+        expectEqual(block.content, source)
+        let pasted = OutlineOps.blocksFromPasted(source + "\nafter")
+        expectEqual(pasted.map(\.content), [source, "after"])
+        expectEqual(RefExtractor.extract(from: "example\n````\n```\n#literal\n````\n#real").tags, ["real"])
+        expectEqual(OutlineOps.blocksFromPasted("~~~~md\n~~~\n* example").first?.content,
+                    "~~~~md\n~~~\n* example\n~~~~")
+    }
+
+    @Test func portableAngleLinks() {
+        let source = "<https://example.com/q?> <name@example.com>"
+        expectEqual(InlineParser.plainText(InlineParser.parse(source)), "https://example.com/q? name@example.com")
+        expectEqual(InlineParser.parse(source), [.autolink("https://example.com/q?"), .text(" "),
+                                                .autolink("name@example.com", destination: "mailto:name@example.com")])
+        expectEqual(InlineParser.parse(#"\<name@example.com>"#), [.text("<name@example.com>")])
+        expectEqual(InlineParser.parse("<not an email>"), [.text("<not an email>")])
+        expectEqual(InlineParser.parse("<mailto:me@example.com>"), [.autolink("mailto:me@example.com")])
+    }
+
+    @Test func portableClipboardBullets() {
+        let blocks = OutlineOps.blocksFromPasted("* parent\n  + child\n* * *")
+        expectEqual(blocks.map(\.content), ["parent", "* * *"])
+        expectEqual(blocks.first?.children.map(\.content), ["child"])
+        let nested = OutlineOps.blocksFromPasted("- parent\n  - ---\n  - child")
+        expectEqual(nested.first?.content, "parent")
+        expectEqual(nested.first?.children.map(\.content), ["---", "child"])
+        let body = Block(content: "intro\n* literal\n+ literal")
+        expectEqual(OutlineOps.blocksFromPasted(OutlineOps.copyMarkdown(body)).map(\.content), [body.content])
+    }
+
     @Test func pageRef() {
         expectEqual(
             InlineParser.parse("see [[Project X]] now"),
@@ -58,6 +124,21 @@ import Foundation
         // #[[x]] is a tag, never a page ref. (SPEC §8)
         let nodes = InlineParser.parse("#[[project x]]")
         expectEqual(nodes, [.tag("project x")])
+    }
+
+    @Test func underscoreEmphasis() {
+        expectEqual(InlineParser.parse("_text_"), [.italic([.text("text")])])
+        expectEqual(InlineParser.parse("__bold__ and ___both___"),
+                    [.bold([.text("bold")]), .text(" and "), .bold([.italic([.text("both")])])])
+        expectEqual(InlineParser.parse("(_snake_case_)."),
+                    [.text("("), .italic([.text("snake_case")]), .text(").")])
+        for literal in ["snake_case_name", "FILE__NAME", "_ two_", "_two _", "_a\nb_"] {
+            expectEqual(InlineParser.plainText(InlineParser.parse(literal)), literal)
+        }
+        expectEqual(InlineParser.parse(#"\_literal\_"#), [.text("_literal_")])
+        expectEqual(RefExtractor.extract(from: "_#work_").tags, ["work"])
+        expectEqual(InlineParser.parse("_see [[A_ B]] and `a_ b`_"),
+                    [.italic([.text("see "), .pageRef("A_ B"), .text(" and "), .code("a_ b")])])
     }
 
     @Test func emphasisNesting() {
@@ -242,6 +323,14 @@ import Foundation
             InlineParser.parse("![a|100](x.png){:width 363}"),
             [.image(alt: "a", src: "x.png", size: ImageSize(width: 100))]
         )
+    }
+
+    @Test func nestedMarkupKeepsSourceOffsets() {
+        let source = "🌿 **_![a](x)_** ![b](y)"
+        let emphasis = InlineParser.underscoreEmphasis(in: source)
+        expectEqual(emphasis.map(\.range), [(source as NSString).range(of: "_![a](x)_")])
+        expectEqual(InlineParser.settingImageWidth(source, imageIndex: 0, width: 50),
+                    "🌿 **_![a|50](x)_** ![b](y)")
     }
 
     @Test func settingImageWidth() {

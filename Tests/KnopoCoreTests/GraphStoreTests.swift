@@ -5,6 +5,41 @@ import GRDB
 
 @Suite struct GraphStoreTests {
 
+    @Test func underscoreEmphasisRefreshesIndexedTags() throws {
+        let store = try makeGraph(["Notes": "- _#work_\n", "Other": "- [[Notes]] ![](img_1.png)\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        let db = try DatabaseQueue(path: store.dotDir.appendingPathComponent("cache.db").path)
+        try db.write { try $0.execute(sql: "DELETE FROM tags") }
+        try store.cache.setIndexVersion(9)
+        let reopened = try GraphStore(root: store.root)
+        expectEqual(reopened.cache.indexStats.full, 1)
+        expectEqual(try reopened.cache.blocks(taggedWith: "work").map(\.content), ["_#work_"])
+    }
+
+    @Test func parserUpgradeRepairsTasksAndReferencesInExistingFiles() throws {
+        let source = "- [ ] open\n- [X] closed\n- ``a ` [[Example]]``\n"
+        let store = try makeGraph(["List": source, "Other": "- unaffected\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        let db = try DatabaseQueue(path: store.dotDir.appendingPathComponent("cache.db").path)
+        try db.write { db in
+            try db.execute(sql: "UPDATE blocks SET todo = NULL")
+            try db.execute(sql: """
+                INSERT INTO page_refs (block_id, page_key, target_key, target_display)
+                SELECT id, page_key, 'example', 'Example' FROM blocks WHERE content LIKE '%[[Example]]%'
+                """)
+        }
+        expectEqual(try store.cache.backlinks(of: "example").count, 1)
+        try store.cache.setIndexVersion(8)
+        let reopened = try GraphStore(root: store.root)
+        for (keyword, content) in [("TODO", "[ ] open"), ("DONE", "[X] closed")] {
+            let query = try #require(QueryParser.parse(keyword))
+            expectEqual(try reopened.cache.runQuery(query, limit: 10).hits.map(\.content), [content])
+        }
+        expectTrue(try reopened.cache.backlinks(of: "example").isEmpty)
+        expectEqual(reopened.cache.indexStats.full, 1)
+        expectEqual(try String(contentsOf: store.fileURL(forPageNamed: "List"), encoding: .utf8), source)
+    }
+
     @Test func existingCacheFindsCancelledTasksWithoutReindexingPages() throws {
         let text = "- CANCELLED buy milk\n- CANCELLED\n- CANCELLEDLY plain\n- cancelled plain\n- DONE finished\n"
         let store = try makeGraph(["Tasks": text])
@@ -40,7 +75,7 @@ import GRDB
 
     @Test func olderIndexesDiscoverDashlessHeadingsWithoutRewritingFiles() throws {
         let text = "status:: open\n# Heading [[Target]] #match\n  status:: closed\n- body\n"
-        let store = try makeGraph(["Logseq": text, "Other": "- ```swift\n  let x = 1\n  ```\n"])
+        let store = try makeGraph(["Logseq": text, "Other": "- ordinary `inline` example\n"])
         defer { try? FileManager.default.removeItem(at: store.root) }
         let url = store.fileURL(forPageNamed: "Logseq")
         try store.cache.indexPage(PageDocument(name: "Logseq", blocks: [Block(content: "body")],
@@ -444,6 +479,14 @@ import GRDB
         try store.updateConfig { $0.toggleFavourite("Fav") }
         try store.renamePage(from: "Fav", to: "Fav2")
         expectEqual(store.config.favourites, ["Fav2"])
+    }
+
+    @Test func underscoreBoundariesInTagsAndUnlinkedMentions() throws {
+        let store = try makeGraph(["Notes": "- _#work_ and #work_\n- _Project X_\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        try store.renameTag(from: "work", to: "done")
+        expectEqual(store.page(named: "Notes").blocks.first?.content, "_#done_ and #work_")
+        expectEqual(try store.cache.unlinkedReferences(toPageNamed: "Project X").map(\.content), ["_Project X_"])
     }
 
     @Test func renameTag() throws {

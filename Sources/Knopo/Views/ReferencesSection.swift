@@ -133,7 +133,7 @@ struct ReferencesSection: View {
         let linked = BlockResultList.updateSourceBlock(app, hit.blockID, undoLabel: "Link Reference") {
             content in
             let range = NSRange(content.startIndex..., in: content)
-            guard let match = regex.firstMatch(in: content, range: range),
+            guard let match = regex.firstMatch(in: InlineParser.maskingUnderscoreMarkers(in: content), range: range),
                   let r = Range(match.range, in: content) else { return nil }
             return content.replacingCharacters(in: r, with: "[[\(pageName)]]")
         }

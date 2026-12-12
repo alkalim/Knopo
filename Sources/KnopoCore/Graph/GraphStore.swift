@@ -154,7 +154,7 @@ public final class GraphStore {
         // Earlier versions changed page identity and need a full rebuild.
         let previousVersion = cache.indexVersion
         let staleIndex = previousVersion != CacheDB.indexVersion
-        let repairParsing = (6...7).contains(previousVersion) && CacheDB.indexVersion == 8
+        let repairParsing = (6...9).contains(previousVersion) && CacheDB.indexVersion == 10
         let onDisk = try Self.synchronizeIndexFiles(at: root, cache: cache,
             force: staleIndex && !repairParsing, parsingVersion: repairParsing ? previousVersion : nil)
         pruneStaleFavourites(onDisk: onDisk)
@@ -208,17 +208,7 @@ public final class GraphStore {
             if !force, known[key] == stamp {
                 guard let parsingVersion else { continue }
                 text = try? String(contentsOf: url, encoding: .utf8)
-                guard let source = text else { continue }
-                let crlfChanged = parsingVersion == 6 && source.contains("\r\n")
-                let lines = PageParser.splitKeepingTerminators(source)
-                let markdownChanged = !PageParser.preambleFenceLines(lines).isEmpty || lines.contains { line in
-                    if line.first == "#", case .heading = BlockKind.classify(PageParser.chomp(String(line))) {
-                        return true
-                    }
-                    return false
-                }
-                let bareCRChanged = source.contains("\r")
-                guard crlfChanged || bareCRChanged || markdownChanged else { continue }
+                guard let text, needsReindex(text, from: parsingVersion) else { continue }
             }
             var doc = Self.read(url: url, name: name, isJournal: isJournal, text: text)
             if known[key] == stamp {
@@ -227,6 +217,24 @@ public final class GraphStore {
             try cache.indexPage(doc, stamp: stamp, force: force)
         }
         return onDisk
+    }
+
+    private static func needsReindex(_ source: String, from version: Int) -> Bool {
+        // Emphasis can expose a tag or turn a URL containing brackets into an autolink.
+        if source.contains("_"), source.contains("#") || source.localizedCaseInsensitiveContains("_http") {
+            return true
+        }
+        guard version < 9 else { return false }
+        if ["[ ]", "[x]", "[X]", "``", "~~~"].contains(where: source.contains) { return true }
+        if source.contains("<"), source.contains(">"), source.contains(":") || source.contains("@") { return true }
+        guard version < 8 else { return false }
+        if source.contains("\r") || (version == 6 && source.contains("\r\n")) { return true }
+        // All fenced examples already matched the code markers above.
+        return PageParser.splitKeepingTerminators(source).contains { line in
+            guard line.first == "#" else { return false }
+            if case .heading = BlockKind.classify(PageParser.chomp(String(line))) { return true }
+            return false
+        }
     }
 
     private static func pagesDir(at root: URL) -> URL {
@@ -576,7 +584,8 @@ public final class GraphStore {
         for sourceKey in try cache.pagesUsingTag(old) {
             guard let display = try cache.page(key: sourceKey)?.displayName else { continue }
             var doc = page(named: display)
-            var changed = rewriteBlocks(&doc.blocks, regex: regex, replacement: replacement)
+            var changed = rewriteBlocks(&doc.blocks, regex: regex, replacement: replacement,
+                                        ignoringEmphasis: true)
             for (index, property) in doc.preambleProperties.enumerated() where property.key.lowercased() == "tags" {
                 let value = PageTagValue.rename(old, to: new, in: property.value)
                 if value != property.value {
@@ -605,20 +614,22 @@ public final class GraphStore {
     }
 
     func rewriteBlocks(
-        _ blocks: inout [Block], regex: NSRegularExpression, replacement: String
+        _ blocks: inout [Block], regex: NSRegularExpression, replacement: String, ignoringEmphasis: Bool = false
     ) -> Bool {
         var changed = false
         for i in blocks.indices {
             let content = blocks[i].content
             let range = NSRange(content.startIndex..., in: content)
-            if regex.firstMatch(in: content, range: range) != nil {
-                blocks[i].content = regex.stringByReplacingMatches(
-                    in: content, range: range,
-                    withTemplate: NSRegularExpression.escapedTemplate(for: replacement)
-                )
+            let source = ignoringEmphasis ? InlineParser.maskingUnderscoreMarkers(in: content) : content
+            let matches = regex.matches(in: source, range: range)
+            if !matches.isEmpty {
+                let rewritten = NSMutableString(string: content)
+                for match in matches.reversed() { rewritten.replaceCharacters(in: match.range, with: replacement) }
+                blocks[i].content = rewritten as String
                 changed = true
             }
-            if rewriteBlocks(&blocks[i].children, regex: regex, replacement: replacement) {
+            if rewriteBlocks(&blocks[i].children, regex: regex, replacement: replacement,
+                             ignoringEmphasis: ignoringEmphasis) {
                 changed = true
             }
         }

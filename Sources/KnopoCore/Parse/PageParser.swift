@@ -38,7 +38,8 @@ public enum PageParser {
         var stack: [(indent: Int, depth: Int, contentColumn: Int)] = []
         var pathStack: [Int] = []
         var current: PendingBlock? = nil
-        var inFence = false
+        var fence: CodeFence?
+        var protectedThrough = -1
         var hasList = false
 
         func finishCurrent() {
@@ -56,18 +57,31 @@ public enum PageParser {
             }
             let leadingIndent = plainLinesAsBlocks ? clipboardIndent(line)
                 : line.prefix { $0 == " " || $0 == "\t" }.count
-            var bullet = inFence ? nil : (plainLinesAsBlocks ? matchClipboardBullet(line) : matchBullet(line))
-            // Logseq also uses unindented Markdown headings as outline blocks.
-            // Heading level affects styling, not outline depth.
-            if !plainLinesAsBlocks, !inFence, leadingIndent == 0, line.first == "#",
-               case .heading = BlockKind.classify(chomp(String(line))) {
-                bullet = BulletMatch(indent: 0, text: chomp(String(line)), width: 0, marker: .plain)
+            // Only a sibling on disk can interrupt an unfinished fence.
+            let outsideItem = !plainLinesAsBlocks && current?.marker == .bullet
+                && leadingIndent <= (current?.indent ?? -1)
+            var bullet: BulletMatch?
+            if fence == nil || (outsideItem && lineIndex > protectedThrough) {
+                bullet = plainLinesAsBlocks ? matchClipboardBullet(line, indent: leadingIndent) : matchBullet(line)
+                if !plainLinesAsBlocks, line.first == "#", case .heading = BlockKind.classify(chomp(String(line))) {
+                    bullet = BulletMatch(indent: 0, text: chomp(String(line)), width: 0, marker: .plain)
+                }
+                // A closed example can contain unindented bullets and headings.
+                if bullet != nil, let fence, let current,
+                   let close = lines.indices.dropFirst(lineIndex + 1).first(where: { index in
+                       let candidate = lines[index]
+                       return candidate.prefix { $0 == " " || $0 == "\t" }.count <= current.indent
+                           && fence.closes(String(candidate))
+                   }) {
+                    protectedThrough = close
+                    bullet = nil
+                }
             }
             if bullet != nil, !hasList {
                 hasList = true
                 stack.removeAll()
                 pathStack.removeAll()
-            } else if plainLinesAsBlocks, !inFence, bullet == nil {
+            } else if plainLinesAsBlocks, fence == nil, bullet == nil {
                 let content = String(line).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !content.isEmpty, !hasList || leadingIndent < (current?.contentColumn ?? 0),
                    current == nil || matchProperty(content) == nil {
@@ -106,7 +120,7 @@ public enum PageParser {
                 )
                 pending.appendRaw(line)
                 pending.acceptFirstLine(bullet.text)
-                if fenceToggles(bullet.text) { inFence = true }
+                fence = CodeFence(bullet.text)
                 current = pending
             } else if var pending = current {
                 pending.appendRaw(line)
@@ -114,18 +128,14 @@ public enum PageParser {
                                                        expandTabs: plainLinesAsBlocks)
                 let propertySource = plainLinesAsBlocks || pending.marker == .plain
                     ? stripped.trimmingCharacters(in: .whitespaces) : stripped
-                if inFence {
+                if CodeFence.consume(stripped, active: &fence) {
                     pending.appendContentLine(stripped)
-                    if fenceToggles(stripped) { inFence = false }
-                } else if fenceToggles(stripped) {
-                    pending.appendContentLine(stripped)
-                    inFence = true
                 } else if stripped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     // Blank line: kept in raw for round-trip, not part of content.
                 } else if let prop = matchProperty(propertySource) {
                     pending.acceptProperty(prop)
                 } else {
-                    pending.appendContentLine(plainLinesAsBlocks ? unescapeClipboardOrderedMarker(stripped) : stripped)
+                    pending.appendContentLine(plainLinesAsBlocks ? unescapeClipboardMarker(stripped) : stripped)
                 }
                 current = pending
             } else {
@@ -133,9 +143,8 @@ public enum PageParser {
             }
         }
         // Close pasted fences so they cannot absorb existing blocks on reload.
-        if plainLinesAsBlocks, inFence,
-           let opening = current?.contentLines.first(where: fenceToggles) {
-            current?.appendContentLine(String(opening.trimmingCharacters(in: .whitespaces).prefix(3)))
+        if plainLinesAsBlocks, let fence {
+            current?.appendContentLine(String(fence.delimiter))
         }
         finishCurrent()
         var parsed = ParsedPage(preamble: preamble, blocks: roots)
@@ -163,7 +172,7 @@ public enum PageParser {
         mutating func acceptFirstLine(_ text: String) {
             // A bullet line that is itself a `key:: value` line (page-properties
             // block style) counts as a property, not content.
-            if !fenceToggles(text), let prop = PageParser.matchProperty(text) {
+            if let prop = PageParser.matchProperty(text) {
                 acceptProperty(prop)
             } else {
                 contentLines.append(text)
@@ -212,24 +221,19 @@ public enum PageParser {
     /// later outline blocks remain editable. Closed examples may contain bullets and headings.
     static func preambleFenceLines(_ lines: [Substring]) -> Set<Int> {
         var protected = Set<Int>()
-        var opening: (index: Int, marker: Character, count: Int, indent: Int)?
+        var opening: (index: Int, fence: CodeFence, indent: Int)?
         for (index, line) in lines.enumerated() {
             let text = chomp(String(line)).trimmingCharacters(in: .whitespaces)
             let indent = line.prefix { $0 == " " || $0 == "\t" }.count
             if let start = opening {
-                let run = text.prefix { $0 == start.marker }
-                if indent <= start.indent, run.count >= start.count,
-                   text.dropFirst(run.count).trimmingCharacters(in: .whitespaces).isEmpty {
+                if indent <= start.indent, start.fence.closes(text) {
                     protected.formUnion(start.index...index)
                     opening = nil
                 }
             } else {
                 if matchBullet(line) != nil { break }
                 if line.first == "#", case .heading = BlockKind.classify(chomp(String(line))) { break }
-                if let marker = text.first, marker == "`" || marker == "~" {
-                    let count = text.prefix { $0 == marker }.count
-                    if count >= 3 { opening = (index, marker, count, indent) }
-                }
+                if let fence = CodeFence(text) { opening = (index, fence, indent) }
             }
         }
         return protected
@@ -240,26 +244,10 @@ public enum PageParser {
     static func splitKeepingTerminators(_ text: String) -> [Substring] {
         var lines: [Substring] = []
         var start = text.startIndex
-        var i = text.startIndex
-        while i < text.endIndex {
-            let ch = text[i]
-            if ch == "\n" || ch == "\r\n" {
-                lines.append(text[start...i])
-                i = text.index(after: i)
-                start = i
-            } else if ch == "\r" {
-                let next = text.index(after: i)
-                if next < text.endIndex, text[next] == "\n" {
-                    lines.append(text[start...next])
-                    i = text.index(after: next)
-                } else {
-                    lines.append(text[start...i])
-                    i = next
-                }
-                start = i
-            } else {
-                i = text.index(after: i)
-            }
+        // Swift treats CRLF as one Character.
+        for i in text.indices where text[i] == "\n" || text[i] == "\r\n" || text[i] == "\r" {
+            lines.append(text[start...i])
+            start = text.index(after: i)
         }
         if start < text.endIndex { lines.append(text[start...]) }
         return lines
@@ -281,27 +269,31 @@ public enum PageParser {
         var marker: ClipboardMarker = .bullet
     }
 
-    /// Ordered markers are accepted only on the clipboard, never from graph files.
-    static func matchClipboardBullet(_ line: Substring) -> BulletMatch? {
-        if var bullet = matchBullet(line) {
-            bullet.indent = clipboardIndent(line)
-            return bullet
+    /// Clipboard bullets use the marker's actual width, including tab stops.
+    private static func matchClipboardBullet(_ line: Substring, indent: Int) -> BulletMatch? {
+        let text = line.last?.isNewline == true ? line.dropLast() : line
+        let source = text.drop { $0 == " " || $0 == "\t" }
+        let digits = source.prefix { $0 >= "0" && $0 <= "9" }.count
+        let suffix = source.dropFirst(digits)
+        guard isClipboardMarker(suffix, digits: digits) else { return nil }
+        let body = suffix.dropFirst()
+        if BlockKind.isHorizontalRule(source) {
+            // A copied dash bullet can itself contain a divider.
+            guard source.hasPrefix("- "), BlockKind.isHorizontalRule(body) else { return nil }
         }
-        let whitespace = line.prefix { $0 == " " || $0 == "\t" }.count
-        let indent = clipboardIndent(line)
-        let source = line.dropFirst(whitespace)
-        let digits = source.prefix { $0 >= "0" && $0 <= "9" }
-        guard (1...9).contains(digits.count) else { return nil }
-        let suffix = source.dropFirst(digits.count)
-        guard let delimiter = suffix.first, delimiter == "." || delimiter == ")" else { return nil }
-        let rest = suffix.dropFirst()
-        guard rest.isEmpty || rest.first == " " || rest.first == "\t" || rest.first?.isNewline == true
-        else { return nil }
-        let padding = rest.prefix { $0 == " " || $0 == "\t" }
-        let markerEnd = indent + digits.count + 1
-        let column = padding.reduce(markerEnd) { $1 == "\t" ? ($0 / 4 + 1) * 4 : $0 + 1 }
-        return BulletMatch(indent: indent, text: chomp(String(rest.dropFirst(padding.count))),
-                           width: max(markerEnd + 1, column) - indent, marker: .numbered)
+        let padding = body.prefix { $0 == " " || $0 == "\t" }
+        let gap = digits == 0 ? padding.prefix(1) : padding
+        let markerEnd = indent + digits + 1
+        let column = gap.reduce(markerEnd) { $1 == "\t" ? ($0 / 4 + 1) * 4 : $0 + 1 }
+        return BulletMatch(indent: indent, text: String(body.dropFirst(gap.count)),
+                           width: max(markerEnd + 1, column) - indent, marker: digits == 0 ? .bullet : .numbered)
+    }
+
+    private static func isClipboardMarker(_ suffix: Substring, digits: Int) -> Bool {
+        guard digits <= 9, let marker = suffix.first,
+              (digits == 0 ? "-+*" : ".)").contains(marker) else { return false }
+        guard let next = suffix.dropFirst().first else { return true }
+        return next == " " || next == "\t" || next.isNewline
     }
 
     private static func clipboardIndent(_ line: Substring) -> Int {
@@ -309,32 +301,27 @@ public enum PageParser {
             .reduce(0) { $1 == "\t" ? ($0 / 4 + 1) * 4 : $0 + 1 }
     }
 
-    static func escapeClipboardOrderedMarker(_ line: String) -> String {
-        guard let position = clipboardOrderedEscapePosition(line) else { return line }
+    static func escapeClipboardMarker(_ line: String) -> String {
+        guard let position = clipboardEscapePosition(line) else { return line }
         var escaped = line
         escaped.insert("\\", at: position)
         return escaped
     }
 
-    private static func unescapeClipboardOrderedMarker(_ line: String) -> String {
-        guard let position = clipboardOrderedEscapePosition(line), line[position] == "\\" else { return line }
+    private static func unescapeClipboardMarker(_ line: String) -> String {
+        guard let position = clipboardEscapePosition(line), line[position] == "\\" else { return line }
         var unescaped = line
         unescaped.remove(at: position)
         return unescaped
     }
 
     // Add and remove one escape layer, preserving backslashes already in the body.
-    private static func clipboardOrderedEscapePosition(_ line: String) -> String.Index? {
+    private static func clipboardEscapePosition(_ line: String) -> String.Index? {
         let indent = line.prefix { $0 == " " || $0 == "\t" }.count
         let digits = line.dropFirst(indent).prefix { $0 >= "0" && $0 <= "9" }.count
-        guard (1...9).contains(digits) else { return nil }
         let position = line.index(line.startIndex, offsetBy: indent + digits)
         let suffix = line[position...].drop { $0 == "\\" }
-        guard let delimiter = suffix.first, delimiter == "." || delimiter == ")" else { return nil }
-        let rest = suffix.dropFirst()
-        guard rest.isEmpty || rest.first == " " || rest.first == "\t" || rest.first?.isNewline == true
-        else { return nil }
-        return position
+        return isClipboardMarker(suffix, digits: digits) ? position : nil
     }
 
     /// Matches `^(\s*)- (.*)$` or a bare `^(\s*)-$` (empty block).
@@ -411,8 +398,32 @@ public enum PageParser {
     }
 }
 
-/// True if the (indent-stripped) line opens or closes a fenced code block.
-func fenceToggles(_ line: String) -> Bool {
-    let trimmed = PageParser.chomp(line).trimmingCharacters(in: .whitespaces)
-    return trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~")
+/// Opening delimiter and info string of a fenced code block.
+struct CodeFence {
+    let delimiter: Substring
+    let info: Substring
+
+    init?(_ line: String) {
+        let text = line.trimmingCharacters(in: .whitespacesAndNewlines)[...]
+        guard let marker = text.first, marker == "`" || marker == "~" else { return nil }
+        delimiter = text.prefix { $0 == marker }
+        guard delimiter.count >= 3 else { return nil }
+        info = text[delimiter.endIndex...]
+        guard marker != "`" || !info.contains("`") else { return nil }
+    }
+
+    func closes(_ line: String) -> Bool {
+        let text = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.hasPrefix(delimiter) && text.allSatisfy { $0 == delimiter.first }
+    }
+
+    /// Includes both delimiter lines in the code region.
+    static func consume(_ line: String, active: inout CodeFence?) -> Bool {
+        if let opening = active {
+            if opening.closes(line) { active = nil }
+            return true
+        }
+        active = CodeFence(line)
+        return active != nil
+    }
 }

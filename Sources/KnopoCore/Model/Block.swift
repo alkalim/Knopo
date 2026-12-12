@@ -86,14 +86,21 @@ public struct Block: Identifiable, Sendable {
         for child in children { child.forEachBlock(body) }
     }
 
-    /// Task keyword at the start of the block (SPEC §5.2).
+    /// Task marker at the start of the block (SPEC §5.2).
     public var todoState: TodoState? { TodoState(content: content) }
 
     public mutating func setTodoState(_ state: TodoState) {
-        if let previous = todoState {
-            content = state.rawValue + content.dropFirst(previous.rawValue.count)
-        } else {
+        guard let marker = TodoState.marker(in: content) else {
             content = state.rawValue + " " + content
+            return
+        }
+        let rest = content.dropFirst(marker.spelling.count)
+        if marker.spelling.first == "[", state != .cancelled {
+            content = (state == .todo ? "[ ]" : "[x]") + rest
+        } else {
+            // Keyword tasks need a space even when a bracket task used a tab or newline.
+            let separator = rest.isEmpty || rest.first == " " ? "" : " "
+            content = state.rawValue + separator + rest
         }
     }
 
@@ -160,15 +167,13 @@ public struct Block: Identifiable, Sendable {
         var newContent: [String] = []
         var newProps: [BlockProperty] = []
         var numbering = snapshot
-        var inFence = false
+        var fence: CodeFence?
         for line in text.components(separatedBy: "\n") {
-            if fenceToggles(line) {
-                inFence.toggle()
+            guard !CodeFence.consume(line, active: &fence), let prop = PageParser.matchProperty(line) else {
                 newContent.append(line)
                 continue
             }
-            if !inFence, let prop = PageParser.matchProperty(line),
-               Self.numberingPropertyKeys.contains(prop.key) {
+            if Self.numberingPropertyKeys.contains(prop.key) {
                 numbering.removeAll { $0.key == prop.key }
                 if prop.key == "knopo.list-type", prop.value != "ordered" {
                     numbering.removeAll { $0.key == "logseq.order-list-type" }
@@ -178,8 +183,7 @@ public struct Block: Identifiable, Sendable {
             }
             // `id`/`collapsed`/hidden keys aren't shown in the editor; if typed,
             // leave them as content rather than hijacking the managed properties.
-            if !inFence, let prop = PageParser.matchProperty(line),
-               prop.key != "id", prop.key != "collapsed",
+            if prop.key != "id", prop.key != "collapsed",
                !Self.hiddenPropertyKeys.contains(prop.key) {
                 newProps.append(prop)
             } else {
@@ -202,10 +206,25 @@ public enum TodoState: String, Sendable {
     case cancelled = "CANCELLED"
 
     public init?(content: String) {
-        if content.hasPrefix("TODO ") || content == "TODO" { self = .todo }
-        else if content.hasPrefix("DONE ") || content == "DONE" { self = .done }
-        else if content.hasPrefix("CANCELLED ") || content == "CANCELLED" { self = .cancelled }
-        else { return nil }
+        guard let marker = Self.marker(in: content) else { return nil }
+        self = marker.state
+    }
+
+    public static func marker(in content: String) -> (state: TodoState, spelling: String)? {
+        if content.first == "[" {
+            let spelling = content.prefix(3)
+            guard content.dropFirst(3).first?.isWhitespace != false else { return nil }
+            switch spelling {
+            case "[ ]": return (.todo, "[ ]")
+            case "[x]", "[X]": return (.done, String(spelling))
+            default: return nil
+            }
+        }
+        for state in [TodoState.todo, .done, .cancelled] {
+            let word = state.rawValue
+            if content == word || content.hasPrefix(word + " ") { return (state, word) }
+        }
+        return nil
     }
 
     public var isClosed: Bool { self != .todo }

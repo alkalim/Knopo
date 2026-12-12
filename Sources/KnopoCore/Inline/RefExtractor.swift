@@ -20,24 +20,7 @@ public enum RefExtractor {
         var refs = ExtractedRefs()
         if case .fence = BlockKind.classify(content) { return refs }
 
-        // Multi-line blocks may embed a fence mid-content; parse only the
-        // non-fenced segments.
-        var inFence = false
-        var segment = ""
-        func flushSegment() {
-            guard !segment.isEmpty else { return }
-            collect(InlineParser.parse(segment), into: &refs)
-            segment = ""
-        }
-        for line in content.components(separatedBy: "\n") {
-            if fenceToggles(line) {
-                if !inFence { flushSegment() }
-                inFence.toggle()
-                continue
-            }
-            if !inFence { segment += line + "\n" }
-        }
-        flushSegment()
+        collect(InlineParser.parse(content), into: &refs)
         return refs
     }
 

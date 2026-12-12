@@ -170,7 +170,9 @@ public final class CacheDB: @unchecked Sendable {
     /// v6: recognize the friendly date form `Jun 10th, 2026` as a journal day.
     /// v7: parse CRLF files into individual lines and blocks.
     /// v8: recognize dash-less headings as outline blocks.
-    public static let indexVersion: Int = 8
+    /// v9: index bracket tasks and respect Markdown code and link delimiters.
+    /// v10: index references and tags inside underscore emphasis.
+    public static let indexVersion: Int = 10
 
     /// The index version this cache was last built with (PRAGMA user_version,
     /// independent of the schema migrator). 0 on a fresh/old database.
@@ -1165,7 +1167,7 @@ public final class CacheDB: @unchecked Sendable {
         return candidates.compactMap { row in
             let content: String = row["content"]
             let range = NSRange(content.startIndex..., in: content)
-            guard regex.firstMatch(in: content, range: range) != nil,
+            guard regex.firstMatch(in: InlineParser.maskingUnderscoreMarkers(in: content), range: range) != nil,
                   let uuid = UUID(uuidString: row["block_id"]) else { return nil }
             return SearchHit(
                 blockID: uuid,

@@ -17,8 +17,9 @@ import KnopoCore
         #expect(checkbox.bounds.height > bodyCheckbox.bounds.height)
     }
 
-    @Test(arguments: ["TODO", "CANCELLED"])
-    func clickingReferencedTaskCheckboxTogglesItsSource(initial: String) throws {
+    @Test(arguments: [("TODO", ["DONE", "TODO"]), ("CANCELLED", ["TODO", "DONE"]),
+                      ("[X]", ["[ ]", "[x]"])])
+    func clickingReferencedTaskCheckboxTogglesItsSource(initial: String, states: [String]) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let store = try GraphStore(root: root)
@@ -30,7 +31,6 @@ import KnopoCore
         let nav = Navigator(app: app)
         let originalLocation = nav.current
         let id = page.blocks[0].id
-        let states = initial == "CANCELLED" ? ["TODO", "DONE"] : ["DONE", "TODO"]
         for expected in states {
             let reference = BlockRenderer.render(content: "((\(id)))",
                 context: BlockResultList.renderContext(app))

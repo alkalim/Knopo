@@ -449,6 +449,11 @@ import KnopoCore
         }
     }
 
+    @Test func embeddedFencePreservesLiteralMarkdown() {
+        let source = "Example\n```python\nif __name__ == \"__main__\":\n```"
+        #expect(BlockRenderer.render(content: source, context: .init()).string == source)
+    }
+
     @Test func preambleKeepsFencesAndTagsMatchBlockDisplay() throws {
         let source = "Introduction\n\n```markdown\n# Example\nstatus:: code\n```"
         let document = PageDocument(name: "Test", preamble: "tags:: Project Alpha, [[Team A]]\n" + source)

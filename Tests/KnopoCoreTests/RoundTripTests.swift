@@ -56,6 +56,31 @@ import Foundation
         """)
     }
 
+    @Test(arguments: ["", "Run:\n"])
+    func unindentedClosedFenceKeepsHeadingAndListExamples(prefix: String) {
+        let example = prefix + "```sh\n# build\n- example\n```"
+        let source = "- " + example + "\n- next\n"
+        expectEqual(PageParser.parse(source).blocks.map(\.content), [example, "next"])
+    }
+
+    @Test func unfinishedFenceDoesNotSwallowTheNextOutlineItem() {
+        let id = UUID()
+        let example = "```md\n```js\nx\n```\n```"
+        let text = "- " + example.replacingOccurrences(of: "\n", with: "\n  ") + "\n- next\n  id:: \(id)\n"
+        let page = PageParser.parse(text)
+        expectEqual(page.blocks.map(\.content), [example, "next"])
+        expectEqual(page.blocks.last?.id, id)
+        expectEqual(PageSerializer.serialize(page), text)
+    }
+
+    @Test func shorterFenceKeepsExampleBulletsAndPropertiesInsideCode() {
+        let text = "- ````md\r\n  ```\r\n  - example\r\n  status:: literal\r\n  ````\r\n- after\r\n"
+        let page = PageParser.parse(text)
+        expectEqual(page.blocks.map(\.content), ["````md\n```\n- example\nstatus:: literal\n````", "after"])
+        expectTrue(page.blocks.first?.properties.isEmpty == true)
+        expectEqual(PageSerializer.serialize(page), text)
+    }
+
     @Test func blankLinesBetweenBlocksPreserved() {
         assertRoundTrip("- a\n\n- b\n\n\n- c\n")
     }

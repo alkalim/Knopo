@@ -581,15 +581,14 @@ enum BlockRenderer {
             )
         case .fence(let language, let code):
             let out = NSMutableAttributedString()
-            // The language starts after the three opening backticks. The code starts on the next
-            // line. Both runs keep their source offsets for caret placement.
+            // Keep the source offsets for clicks in the language and code runs.
             let firstLine = content.components(separatedBy: "\n").first ?? content
             let codeStart = (firstLine as NSString).length + 1
             if !language.isEmpty {
                 out.append(NSAttributedString(string: language + "\n", attributes: [
                     .font: NSFont.monospacedSystemFont(ofSize: baseFontSize - 3, weight: .semibold),
                     .foregroundColor: NSColor.secondaryLabelColor,
-                    sourceOffsetKey: 3,
+                    sourceOffsetKey: (firstLine as NSString).range(of: language, options: .backwards).location,
                     sourceVerbatimKey: true,
                 ]))
             }
@@ -858,7 +857,7 @@ enum BlockRenderer {
         for span in InlineParser.parseSpans(text) {
             appendNode(span.node, to: out, font: baseFont, color: baseColor,
                        strike: strikethrough, highlight: false,
-                       sourceOffset: sourceBase.map { $0 + span.range.location },
+                       sourceOffset: sourceBase.map { $0 + span.range.location }, sourceLength: span.range.length,
                        context: context, imageIndex: &imageIndex)
         }
         return out
@@ -928,7 +927,7 @@ enum BlockRenderer {
         color: NSColor,
         strike: Bool,
         highlight: Bool,
-        sourceOffset: Int?,
+        sourceOffset: Int?, sourceLength: Int? = nil,
         context: Context,
         imageIndex: inout Int
     ) {
@@ -971,7 +970,8 @@ enum BlockRenderer {
             case .code(let s):
                 // Thin spaces reserve padding in the layout and map clicks to the source backticks.
                 // Use the surrounding font for the spaces. A monospaced font gives them a full character width.
-                let inner = insideMarker(sourceOffset, 1)
+                let padding = sourceLength.map { ($0 - s.utf16.count) / 2 } ?? 1
+                let inner = insideMarker(sourceOffset, padding)
                 out.append(NSAttributedString(string: "\u{2009}", attributes: attrs([
                     inlineCodeKey: true,
                 ])))
@@ -1007,12 +1007,12 @@ enum BlockRenderer {
                     .foregroundColor: NSColor.linkColor,
                     .font: NSFont.systemFont(ofSize: font.pointSize - 2),
                 ])))
-            case .autolink(let url):
+            case .autolink(let label, let destination):
                 if context.inlineReference {
-                    out.append(NSAttributedString(string: url, attributes: attrs()))
+                    out.append(NSAttributedString(string: label, attributes: attrs()))
                     break
                 }
-                // Bare URLs use their own text as the label. Retry with percent encoding if needed.
+                let url = destination ?? label
                 let dest = URL(string: url)
                     ?? url.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed)
                         .flatMap(URL.init(string:))
@@ -1021,7 +1021,7 @@ enum BlockRenderer {
                     .underlineStyle: NSUnderlineStyle.single.rawValue,
                 ]
                 if let dest { linkAttrs[.link] = dest }
-                out.append(NSAttributedString(string: url, attributes: attrs(linkAttrs)))
+                out.append(NSAttributedString(string: label, attributes: attrs(linkAttrs)))
             case .image(let alt, let src, let size):
                 if context.inlineReference {
                     let filename = (src.hasPrefix("http") ? URL(string: src)?.lastPathComponent : nil)
@@ -1063,18 +1063,18 @@ enum BlockRenderer {
                     inner.resolveQuery = { _ in nil }
                     let preview = NSMutableAttributedString()
                     var text = previewSource(resolved)
-                    let todo = TodoState(content: resolved)
-                    if let todo {
-                        let checkbox = todoCheckbox(todo, blockID: id, font: font)
+                    let marker = TodoState.marker(in: resolved)
+                    if let marker {
+                        let checkbox = todoCheckbox(marker.state, blockID: id, font: font)
                         if let sourceOffset {
                             checkbox.addAttribute(sourceOffsetKey, value: sourceOffset,
                                                   range: NSRange(location: 0, length: checkbox.length))
                         }
                         out.append(checkbox)
-                        text = String(text.dropFirst(todo.rawValue.count)).trimmingCharacters(in: .whitespaces)
+                        text = String(text.dropFirst(marker.spelling.count)).trimmingCharacters(in: .whitespaces)
                     }
                     appendNodes(InlineParser.parse(text), to: preview,
-                                font: font, color: todo?.isClosed == true ? .secondaryLabelColor : color,
+                                font: font, color: marker?.state.isClosed == true ? .secondaryLabelColor : color,
                                 strike: strike, highlight: highlight,
                                 sourceOffset: nil, context: inner, imageIndex: &imageIndex)
                     let range = NSRange(location: 0, length: preview.length)
