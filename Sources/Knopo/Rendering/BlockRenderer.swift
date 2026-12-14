@@ -433,7 +433,7 @@ enum BlockRenderer {
 
     /// Both views use this font to measure the block so focusing it preserves its height (SPEC §5.4).
     static func pinnedFont(forSource source: String) -> NSFont {
-        if case .heading(let level, _) = BlockKind.classify(source) {
+        if let level = BlockKind.headingLevel(source) {
             return headingFont(level: level)
         }
         return weightedSystemFont(ofSize: baseFontSize)
@@ -626,13 +626,8 @@ enum BlockRenderer {
             ])
             bar.append(NSAttributedString(string: "\u{2002}", attributes: [.font: baseFont()]))
             let out = NSMutableAttributedString()
-            for (i, rawLine) in text.components(separatedBy: "\n").enumerated() {
-                var line = rawLine
-                if i > 0 {
-                    if line.hasPrefix("> ") { line.removeFirst(2) }
-                    else if line == ">" { line = "" }
-                    out.append(NSAttributedString(string: "\n", attributes: [.font: baseFont()]))
-                }
+            for (i, line) in BlockKind.quoteLines(text).enumerated() {
+                if i > 0 { out.append(NSAttributedString(string: "\n", attributes: [.font: baseFont()])) }
                 if context.inlineQuoteBar { out.append(bar) }
                 out.append(inline(
                     line,

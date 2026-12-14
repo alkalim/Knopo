@@ -20,6 +20,46 @@ import Testing
         }
     }
 
+    @Test func blockMarkersAndNestedStyles() throws {
+        let editor = BlockEditorTextView.create()
+        editor.setContent("TODO 🌿 **_[[Page]]_**\n## Title\n> quote\nmy.key:: text")
+        let storage = try #require(editor.textStorage)
+        func attribute(_ key: NSAttributedString.Key, _ text: String) -> Any? {
+            storage.attribute(key, at: (storage.string as NSString).range(of: text).location, effectiveRange: nil)
+        }
+        #expect(attribute(.foregroundColor, "TODO") as? NSColor == .controlAccentColor)
+        #expect(attribute(.foregroundColor, "[[Page]]") as? NSColor == .linkColor)
+        #expect(attribute(.obliqueness, "Page") != nil)
+        #expect(attribute(.font, "Page") as? NSFont == BlockRenderer.bolder(BlockEditorTextView.editorFont))
+        #expect(attribute(.foregroundColor, "##") as? NSColor == .tertiaryLabelColor)
+        #expect(attribute(.foregroundColor, ">") as? NSColor == .secondaryLabelColor)
+        #expect(attribute(.foregroundColor, "my.key") as? NSColor == .tertiaryLabelColor)
+    }
+
+    @Test func operatorsInsideCodeDoNotStyleInterveningText() throws {
+        let editor = BlockEditorTextView.create()
+        editor.setContent("`a == b` or `c == d`")
+        let storage = try #require(editor.textStorage)
+        for word in ["a", "or", "d"] {
+            let at = (storage.string as NSString).range(of: word).location
+            let font = try #require(storage.attribute(.font, at: at, effectiveRange: nil) as? NSFont)
+            #expect(font.isFixedPitch == (word != "or"))
+            #expect((storage.attribute(.backgroundColor, at: at, effectiveRange: nil) != nil) == (word != "or"))
+        }
+    }
+
+    @Test func tablePipesFollowCellBoundaries() throws {
+        let editor = BlockEditorTextView.create()
+        editor.setContent("| Name |\n| --- |\n| 🌿 \\| `a|b` |")
+        let storage = try #require(editor.textStorage)
+        let source = storage.string as NSString
+        for (text, dim) in [("---", true), ("\\|", false), ("a|b", false), ("` |", true)] {
+            let at = source.range(of: text).location + (text.firstIndex(of: "|")?.utf16Offset(in: text) ?? 0)
+            let color = storage.attribute(.foregroundColor, at: at, effectiveRange: nil) as? NSColor
+            #expect((color == .tertiaryLabelColor) == dim)
+        }
+    }
+
     @Test func linkColorsPreserveBoundariesAndIncompleteText() throws {
         let cases: [(String, [String])] = [
             ("before [label](url) after", ["[label](url)"]),
@@ -27,6 +67,9 @@ import Testing
             ("[[label](url)", ["[[label](url)"]),
             ("![image](x.png)", ["[image](x.png)"]),
             ("[]()", ["[]()"]),
+            ("![a|80](x){:width 80}", ["[a|80](x)"]),
+            ("{{embed [[Page]]}}", ["[[Page]]"]),
+            ("[wiki](a_(b))", ["[wiki](a_(b))"]),
             ("[label] (url)", []),
             ("[unfinished", []),
             ("[unfinished]", []),

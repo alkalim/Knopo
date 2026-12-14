@@ -127,14 +127,9 @@ struct ReferencesSection: View {
 
     /// Wraps the matched text in `[[...]]` in the source block (SPEC §9.2).
     private func link(_ hit: SearchHit) {
-        let pattern = "(?<![\\[\\w#])" + NSRegularExpression.escapedPattern(for: pageName) + "(?![\\]\\w])"
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
-        else { return }
-        let linked = BlockResultList.updateSourceBlock(app, hit.blockID, undoLabel: "Link Reference") {
-            content in
-            let range = NSRange(content.startIndex..., in: content)
-            guard let match = regex.firstMatch(in: InlineParser.maskingUnderscoreMarkers(in: content), range: range),
-                  let r = Range(match.range, in: content) else { return nil }
+        let match = InlineReferenceEditing.unlinkedMention(of: pageName)
+        let linked = BlockResultList.updateSourceBlock(app, hit.blockID, undoLabel: "Link Reference") { content in
+            guard let range = match(content), let r = Range(range, in: content) else { return nil }
             return content.replacingCharacters(in: r, with: "[[\(pageName)]]")
         }
         if linked { app.flushPendingSaves() }

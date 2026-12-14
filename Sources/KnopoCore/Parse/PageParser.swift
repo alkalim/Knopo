@@ -63,7 +63,7 @@ public enum PageParser {
             var bullet: BulletMatch?
             if fence == nil || (outsideItem && lineIndex > protectedThrough) {
                 bullet = plainLinesAsBlocks ? matchClipboardBullet(line, indent: leadingIndent) : matchBullet(line)
-                if !plainLinesAsBlocks, line.first == "#", case .heading = BlockKind.classify(chomp(String(line))) {
+                if !plainLinesAsBlocks, BlockKind.headingLevel(line) != nil {
                     bullet = BulletMatch(indent: 0, text: chomp(String(line)), width: 0, marker: .plain)
                 }
                 // A closed example can contain unindented bullets and headings.
@@ -232,7 +232,7 @@ public enum PageParser {
                 }
             } else {
                 if matchBullet(line) != nil { break }
-                if line.first == "#", case .heading = BlockKind.classify(chomp(String(line))) { break }
+                if BlockKind.headingLevel(line) != nil { break }
                 if let fence = CodeFence(text) { opening = (index, fence, indent) }
             }
         }

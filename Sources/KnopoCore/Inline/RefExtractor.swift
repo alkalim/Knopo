@@ -18,7 +18,7 @@ public enum RefExtractor {
     /// inline code spans. A block that *is* a fence yields nothing.
     public static func extract(from content: String) -> ExtractedRefs {
         var refs = ExtractedRefs()
-        if case .fence = BlockKind.classify(content) { return refs }
+        guard BlockKind.openingFence(in: content) == nil else { return refs }
 
         collect(InlineParser.parse(content), into: &refs)
         return refs

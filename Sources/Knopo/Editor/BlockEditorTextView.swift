@@ -676,14 +676,6 @@ final class BlockEditorTextView: NSTextView {
             }
             return true
         }
-        // Inside a code block, multi-line text stays in the block verbatim —
-        // splitting it would let lines "escape" the fence (§5.5.1). Same for a
-        // quote block: it is one multi-line block by design (§5.2), so pasted
-        // lines become continuation lines instead of separate blocks.
-        let isQuote: Bool = {
-            if case .quote = BlockKind.classify(string) { return true }
-            return false
-        }()
         let text = pasteboard.string(forType: .string)
         if let text,
            let completion = InlineReferenceEditing.pastedReference(
@@ -698,15 +690,15 @@ final class BlockEditorTextView: NSTextView {
             }
             return true
         }
-        // A table is one block as well — both when pasting into one and when the
-        // pasted text is itself a table (the common case: a table copied from a
-        // page into an empty block). Splitting it by lines would shred the grid
-        // into a block per row.
-        let isTable = BlockKind.classify(string).isTable
-            || (text.map { BlockKind.classify($0).isTable } ?? false)
-        if let text, text.contains("\n"), let actions,
-           !isQuote, !isTable,
-           !BlockKind.caretInsideFence(string, utf16Caret: selectedRange().location) {
+        if let text, text.contains("\n"), let actions {
+            // Keep quotes, code and tables together, including a pasted table.
+            switch BlockKind.classify(string) {
+            case .quote, .table: return false
+            case .fence where BlockKind.caretInsideFence(string, utf16Caret: selectedRange().location):
+                return false
+            default: break
+            }
+            guard !BlockKind.classify(text).isTable else { return false }
             actions.editorPasteBlocks(text)
             return true
         }
@@ -796,70 +788,43 @@ final class BlockEditorTextView: NSTextView {
 
     // MARK: - Syntax highlighting (SPEC §15)
 
-    private struct Rule {
-        enum FontStyle { case none, bold, mono }
-        let regex: NSRegularExpression
-        let attributes: [NSAttributedString.Key: Any]
-        var fontStyle: FontStyle = .none
-        var requiredCapture: Int? = nil
-    }
-
-    private static let rules: [Rule] = {
-        func rule(_ pattern: String, _ attributes: [NSAttributedString.Key: Any],
-                  options: NSRegularExpression.Options = [],
-                  fontStyle: Rule.FontStyle = .none, requiredCapture: Int? = nil) -> Rule? {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else {
-                return nil
-            }
-            return Rule(regex: regex, attributes: attributes, fontStyle: fontStyle,
-                        requiredCapture: requiredCapture)
+    private func highlight(_ span: MarkdownSyntax.Span, in storage: NSTextStorage) {
+        let (syntax, range) = span
+        let color: NSColor
+        func font() -> NSFont {
+            storage.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont ?? Self.editorFont
         }
-        return [
-            // Block-level prefixes (SPEC §5.2). Heading text gets its real
-            // size from the base-font pass (Logseq-style: big text with the
-            // `#` marks visible); this rule just dims the marks.
-            rule("^#{1,6}(?= )", [.foregroundColor: NSColor.tertiaryLabelColor],
-                 options: [.anchorsMatchLines]),
-            rule("^> ", [.foregroundColor: NSColor.secondaryLabelColor],
-                 options: [.anchorsMatchLines]),
-            // Logseq/org-mode quote container markers.
-            rule("^#\\+(?:BEGIN|END)_[A-Za-z_]+.*$",
-                 [.foregroundColor: NSColor.tertiaryLabelColor],
-                 options: [.anchorsMatchLines, .caseInsensitive]),
-            rule(#"^(?:TODO(?= |$)|\[ \](?=\s|$))"#, [.foregroundColor: NSColor.controlAccentColor],
-                 fontStyle: .bold),
-            rule(#"^(?:(?:DONE|CANCELLED)(?= |$)|\[[xX]\](?=\s|$))"#, [.foregroundColor: NSColor.secondaryLabelColor],
-                 fontStyle: .bold),
-            rule("^[A-Za-z][\\w-]*:: ", [.foregroundColor: NSColor.tertiaryLabelColor],
-                 options: [.anchorsMatchLines]),
-            // Inline grammar (SPEC §5.1). A leading `(?<!\\)` keeps a backslash-
-            // escaped opener (`\#`, `\[[`, `` \` ``, `\*`, …) from highlighting,
-            // matching how the rendered view treats the escape (§5.1).
-            rule("(?<!\\\\)\\*\\*[^\\n]+?\\*\\*", [:], fontStyle: .bold),
-            rule("(?<![\\*\\w\\\\])\\*[^\\*\\n]+\\*(?![\\*\\w])",
-                 [.obliqueness: 0.18]),
-            rule("(?<!\\\\)~~[^~\\n]+~~",
-                 [.strikethroughStyle: NSUnderlineStyle.single.rawValue]),
-            rule("(?<!\\\\)==[^=\\n]+==",
-                 [.backgroundColor: NSColor.systemYellow.withAlphaComponent(0.3)]),
-            rule(#"(?<![\\`])(`++)[^\n]*?(?<!`)\1(?!`)"#,
-                 [.backgroundColor: NSColor.quaternarySystemFill,
-                  .foregroundColor: NSColor.systemOrange],
-                 fontStyle: .mono),
-            // Consume incomplete candidates once instead of retrying every inner '['.
-            // Only a complete destination captures its closing parenthesis.
-            rule(#"(?<!\\)\[[^\]\n]*(?:\](?:\([^)\n]*(\))?)?)?"#,
-                 [.foregroundColor: NSColor.linkColor], requiredCapture: 1),
-            rule("(?<!\\\\)\\[\\[[^\\[\\]\\n]+\\]\\]",
-                 [.foregroundColor: NSColor.linkColor]),
-            rule("(?<!\\\\)\\(\\([0-9a-fA-F-]{36}\\)\\)",
-                 [.foregroundColor: NSColor.systemTeal,
-                  .underlineStyle: NSUnderlineStyle.single.rawValue
-                      | NSUnderlineStyle.patternDot.rawValue]),
-            rule("(?<![\\w#\\\\])#(?:\\[\\[[^\\[\\]\\n]+\\]\\]|[\\w-]+)",
-                 [.foregroundColor: NSColor.systemPurple]),
-        ].compactMap { $0 }
-    }()
+        switch syntax {
+        case .marker: color = .tertiaryLabelColor
+        case .quote: color = .secondaryLabelColor
+        case .task(let state):
+            storage.addAttribute(.font, value: BlockRenderer.bolder(font()), range: range)
+            color = state.isClosed ? .secondaryLabelColor : .controlAccentColor
+        case .bold:
+            storage.addAttribute(.font, value: BlockRenderer.bolder(font()), range: range)
+            return
+        case .italic:
+            storage.addAttribute(.obliqueness, value: 0.18, range: range)
+            return
+        case .strike:
+            storage.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: range)
+            return
+        case .highlight:
+            storage.addAttribute(.backgroundColor, value: NSColor.systemYellow.withAlphaComponent(0.3), range: range)
+            return
+        case .code:
+            let mono = NSFont.monospacedSystemFont(ofSize: font().pointSize - 1, weight: .regular)
+            storage.addAttributes([.font: mono, .backgroundColor: NSColor.quaternarySystemFill], range: range)
+            color = .systemOrange
+        case .link: color = .linkColor
+        case .blockRef:
+            let dotted = NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDot.rawValue
+            storage.addAttribute(.underlineStyle, value: dotted, range: range)
+            color = .systemTeal
+        case .tag: color = .systemPurple
+        }
+        storage.addAttribute(.foregroundColor, value: color, range: range)
+    }
 
     /// The base font for the raw source. Heading fonts are applied per paragraph.
     private static func baseFont(for kind: BlockKind) -> NSFont {
@@ -874,41 +839,13 @@ final class BlockEditorTextView: NSTextView {
         }
     }
 
-    /// Dims a table's cell separators and its whole delimiter row (the second
-    /// line, which has no rendered counterpart). An escaped `\|` is cell content,
-    /// not a separator, so it stays as typed.
-    private func dimTableSyntax(_ storage: NSTextStorage, source: String) {
-        let dim = [NSAttributedString.Key.foregroundColor: NSColor.tertiaryLabelColor]
-        let ns = source as NSString
-        var offset = 0
-        for (index, line) in source.components(separatedBy: "\n").enumerated() {
-            let length = (line as NSString).length
-            if index == 1 {
-                storage.addAttributes(dim, range: NSRange(location: offset, length: length))
-            } else {
-                var search = NSRange(location: offset, length: length)
-                while search.length > 0 {
-                    let pipe = ns.range(of: "|", range: search)
-                    guard pipe.location != NSNotFound else { break }
-                    if pipe.location == offset
-                        || ns.substring(with: NSRange(location: pipe.location - 1, length: 1)) != "\\" {
-                        storage.addAttributes(dim, range: pipe)
-                    }
-                    let next = NSMaxRange(pipe)
-                    search = NSRange(location: next, length: max(0, NSMaxRange(search) - next))
-                }
-            }
-            offset += length + 1 // + the "\n"
-        }
-    }
-
     /// Full re-highlight of the (single-paragraph) block source. Attribute-only
     /// edits, so this never re-enters `didChangeText`.
     private func applyHighlighting() {
         guard !hasMarkedText(), let storage = textStorage else { return }
         let full = NSRange(location: 0, length: storage.length)
         let source = storage.string
-        let kind = BlockKind.classify(source)
+        let (kind, spans) = BlockKind.parseSource(source)
         let base = Self.baseFont(for: kind)
         // Pin the line height to match the rendered view, so emoji (whose
         // substituted font carries extra leading) don't make the focused row
@@ -930,41 +867,7 @@ final class BlockEditorTextView: NSTextView {
             storage.addAttribute(.font, value: BlockRenderer.headingFont(level: level), range: first)
         }
         BlockRenderer.pinBlockLineHeights(storage, kind: kind, lineSpacing: BlockRenderer.lineSpacing)
-        // Inside a fenced code block the content is code, not markdown, so skip
-        // the inline rules: it stays plain monospace, and a `#`/`>`-prefixed
-        // code line isn't dimmed like a heading or quote.
-        let isFence: Bool
-        if case .fence = kind { isFence = true } else { isFence = false }
-        let underscores = isFence ? [] : InlineParser.underscoreEmphasis(in: source)
-        for (range, width) in underscores {
-            if width != 2 { storage.addAttribute(.obliqueness, value: 0.18, range: range) }
-            if width >= 2, let font = storage.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont {
-                storage.addAttribute(.font, value: BlockRenderer.bolder(font), range: range)
-            }
-        }
-        let highlightedSource = InlineParser.maskingUnderscoreMarkers(in: source, ranges: underscores)
-        for rule in Self.rules where !isFence {
-            rule.regex.enumerateMatches(in: highlightedSource, options: [], range: full) { match, _, _ in
-                guard let match else { return }
-                if let capture = rule.requiredCapture,
-                   match.range(at: capture).location == NSNotFound { return }
-                var attrs = rule.attributes
-                let font = storage.attribute(.font, at: match.range.location, effectiveRange: nil) as? NSFont ?? base
-                switch rule.fontStyle {
-                case .none: break
-                case .bold: attrs[.font] = BlockRenderer.bolder(font)
-                case .mono:
-                    attrs[.font] = NSFont.monospacedSystemFont(ofSize: font.pointSize - 1, weight: .regular)
-                }
-                storage.addAttributes(attrs, range: match.range)
-            }
-        }
-        // A table's pipes and delimiter row are structure, not content: dim them
-        // so the focused source reads as the grid it renders to (§5.2). Cell text
-        // keeps the inline highlighting above.
-        if case .table = kind {
-            dimTableSyntax(storage, source: source)
-        }
+        for span in spans { highlight(span, in: storage) }
         // Match the rendered view's emoji size so they don't grow on focus.
         BlockRenderer.shrinkEmoji(storage, scale: BlockRenderer.emojiScale)
         storage.endEditing()

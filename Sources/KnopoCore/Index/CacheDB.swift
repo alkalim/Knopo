@@ -1160,14 +1160,10 @@ public final class CacheDB: @unchecked Sendable {
                 arguments: [ftsPhrase(name), PageName.key(name)]
             )
         }
-        let pattern = "(?<![\\[\\w#])\(NSRegularExpression.escapedPattern(for: name))(?![\\]\\w])"
-        guard let regex = try? NSRegularExpression(
-            pattern: pattern, options: [.caseInsensitive]
-        ) else { return [] }
+        let match = InlineReferenceEditing.unlinkedMention(of: name)
         return candidates.compactMap { row in
             let content: String = row["content"]
-            let range = NSRange(content.startIndex..., in: content)
-            guard regex.firstMatch(in: InlineParser.maskingUnderscoreMarkers(in: content), range: range) != nil,
+            guard match(content) != nil,
                   let uuid = UUID(uuidString: row["block_id"]) else { return nil }
             return SearchHit(
                 blockID: uuid,

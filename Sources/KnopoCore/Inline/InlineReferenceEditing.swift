@@ -85,22 +85,11 @@ public enum InlineReferenceEditing {
     public static func pastedReference(
         _ pastedText: String, in source: String, replacing selection: NSRange
     ) -> Paste? {
-        let pasted = pastedText as NSString
-        let syntax: (open: String, close: String, target: EmbedTarget, blockID: UUID?)
-        if pasted.length > 4,
-           pasted.substring(to: 2) == "((",
-           pasted.substring(from: pasted.length - 2) == "))" {
-            let value = pasted.substring(with: NSRange(location: 2, length: pasted.length - 4))
-            guard let id = UUID(uuidString: value) else { return nil }
-            syntax = ("((", "))", .block(id), id)
-        } else if pasted.length > 4,
-                  pasted.substring(to: 2) == "[[",
-                  pasted.substring(from: pasted.length - 2) == "]]" {
-            let value = pasted.substring(with: NSRange(location: 2, length: pasted.length - 4))
-            guard !value.isEmpty, !value.contains("["), !value.contains("]") else { return nil }
-            syntax = ("[[", "]]", .page(value), nil)
-        } else {
-            return nil
+        guard let target = InlineParser.reference(pastedText) else { return nil }
+        let syntax: (open: String, close: String, blockID: UUID?)
+        switch target {
+        case .block(let id): syntax = ("((", "))", id)
+        case .page: syntax = ("[[", "]]", nil)
         }
 
         guard selection.location >= 0, selection.length >= 0,
@@ -123,15 +112,37 @@ public enum InlineReferenceEditing {
             in: completion.replacementRange, with: pastedText
         )
         let belongsToEmbed = InlineParser.parseSpans(completed).contains { span in
-            span.node == .embed(syntax.target)
+            span.node == .embed(target)
                 && NSLocationInRange(completion.replacementRange.location, span.range)
         }
         guard belongsToEmbed else { return nil }
         return Paste(
             insertion: pastedText,
             replacementRange: completion.replacementRange,
-            caretLocation: completion.replacementRange.location + pasted.length,
+            caretLocation: completion.replacementRange.location + pastedText.utf16.count,
             blockID: syntax.blockID
         )
+    }
+
+    /// Compile once for all candidate blocks. The Link action checks the current text again.
+    public static func unlinkedMention(of name: String) -> (String) -> NSRange? {
+        let pattern = #"(?<![\[\w#])\#(NSRegularExpression.escapedPattern(for: name))(?![\]\w])"#
+        let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive)
+        return { content in
+            regex?.firstMatch(in: InlineParser.maskingUnderscoreMarkers(in: content),
+                              range: NSRange(content.startIndex..., in: content))?.range
+        }
+    }
+
+    /// Renames also cover literal spellings inside queries and embeds.
+    static func pagePattern(_ name: String) throws -> NSRegularExpression {
+        let pattern = #"(?<!#)\[\[\s*\#(NSRegularExpression.escapedPattern(for: name))\s*\]\]"#
+        return try NSRegularExpression(pattern: pattern, options: .caseInsensitive)
+    }
+
+    static func tagPattern(_ name: String) throws -> NSRegularExpression {
+        let tag = NSRegularExpression.escapedPattern(for: name)
+        let pattern = #"#(?:\[\[\s*\#(tag)\s*\]\]|\#(tag)(?![\w-]))"#
+        return try NSRegularExpression(pattern: pattern, options: .caseInsensitive)
     }
 }

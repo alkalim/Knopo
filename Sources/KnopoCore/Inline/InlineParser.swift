@@ -52,217 +52,6 @@ public enum EmbedTarget: Equatable, Hashable, Sendable {
     case page(String)
 }
 
-/// Column alignment of a GFM table, from its delimiter row: `:---` left,
-/// `:---:` center, `---:` right (a bare `---` is left).
-public enum TableAlignment: String, Equatable, Sendable {
-    case left, center, right
-}
-
-/// Block-level classification of a block's content (SPEC §5.2).
-public enum BlockKind: Equatable, Sendable {
-    case paragraph(text: String, todo: TodoState?)
-    case heading(level: Int, text: String)
-    case quote(text: String)
-    case fence(language: String, code: String)
-    /// A GFM pipe table — like a fence, one block holding every table line.
-    /// Cells carry raw inline Markdown (refs, tags, emphasis render normally).
-    case table(header: [String], alignments: [TableAlignment], rows: [[String]])
-    case horizontalRule
-
-    /// Whether this is a table, without spelling out its payload.
-    public var isTable: Bool {
-        if case .table = self { return true }
-        return false
-    }
-
-    static func isHorizontalRule(_ line: some StringProtocol) -> Bool {
-        let text = line.drop { $0 == " " || $0 == "\t" }
-        guard let marker = text.first, "-*_".contains(marker) else { return false }
-        var count = 0
-        for character in text {
-            if character == marker { count += 1 }
-            else if character != " " && character != "\t" { return false }
-        }
-        return count >= 3
-    }
-
-    public static func classify(_ content: String) -> BlockKind {
-        if isHorizontalRule(content) { return .horizontalRule }
-        if let table = tableKind(content) { return table }
-        if let fence = openingFence(in: content) {
-            var lines = content.components(separatedBy: "\n").dropFirst()
-            if let last = lines.last, fence.closes(last) { lines.removeLast() }
-            return .fence(language: fence.info.trimmingCharacters(in: .whitespaces),
-                          code: lines.joined(separator: "\n"))
-        }
-        // Logseq/org-mode compatibility: `#+BEGIN_QUOTE … #+END_QUOTE` is a
-        // quote container. Render-only — the markers round-trip untouched.
-        if content.uppercased().hasPrefix("#+BEGIN_QUOTE") {
-            var lines = content.components(separatedBy: "\n")
-            lines.removeFirst()
-            if let last = lines.last,
-               last.trimmingCharacters(in: .whitespaces).uppercased() == "#+END_QUOTE" {
-                lines.removeLast()
-            }
-            return .quote(text: lines.joined(separator: "\n"))
-        }
-        if content.hasPrefix("#") {
-            var level = 0
-            var idx = content.startIndex
-            while idx < content.endIndex, content[idx] == "#", level < 6 {
-                level += 1
-                idx = content.index(after: idx)
-            }
-            if level >= 1, idx < content.endIndex, content[idx] == " " {
-                return .heading(level: level, text: String(content[content.index(after: idx)...]))
-            }
-        }
-        if content.hasPrefix("> ") {
-            return .quote(text: String(content.dropFirst(2)))
-        }
-        if let marker = TodoState.marker(in: content) {
-            let text = String(content.dropFirst(marker.spelling.count))
-                .trimmingCharacters(in: .whitespaces)
-            return .paragraph(text: text, todo: marker.state)
-        }
-        return .paragraph(text: content, todo: nil)
-    }
-
-    private static func openingFence(in content: String) -> CodeFence? {
-        guard content.hasPrefix("```") || content.hasPrefix("~~~") else { return nil }
-        return CodeFence(String(content.prefix { !$0.isNewline }))
-    }
-
-    /// Whether a newline inserted at `utf16Caret` falls inside a fenced code
-    /// block — i.e. the block opens with a ``` / `~~~` fence and the caret is
-    /// on or before the closing fence line (SPEC §5.5.1). The editor uses this
-    /// to keep `Enter` from splitting a code block mid-fence: inside, `Enter`
-    /// inserts a newline; only past the closing fence does it split.
-    public static func caretInsideFence(_ content: String, utf16Caret: Int) -> Bool {
-        guard let fence = openingFence(in: content) else { return false }
-        var offset = 0 // UTF-16 offset at the start of the current line
-        for (i, line) in content.components(separatedBy: "\n").enumerated() {
-            let lineEnd = offset + (line as NSString).length
-            if i > 0, fence.closes(line) {
-                // On or before the closing fence line → inside.
-                return utf16Caret <= lineEnd
-            }
-            offset = lineEnd + 1 // + the "\n"
-        }
-        // No closing fence yet: the whole block is an open fence.
-        return true
-    }
-
-    // MARK: - Tables (GFM pipe tables, SPEC §5.2)
-
-    /// Classifies `content` as a table, or nil if it isn't one. The GFM
-    /// signature is a first line starting with `|` followed by a delimiter row
-    /// (`| --- | :---: |`) of the same cell count — a pipe in prose, or a run of
-    /// pipe lines with no delimiter, stays a paragraph.
-    static func tableKind(_ content: String) -> BlockKind? {
-        guard content.hasPrefix("|") else { return nil }
-        let lines = content.components(separatedBy: "\n")
-        guard lines.count >= 2 else { return nil }
-        let header = tableCells(lines[0])
-        guard !header.isEmpty,
-              let alignments = tableAlignments(lines[1]),
-              alignments.count == header.count
-        else { return nil }
-        // Every remaining line is a row, padded/truncated to the header's width
-        // (GFM discards extra cells and treats missing ones as empty).
-        let rows = lines.dropFirst(2).map { line in
-            var cells = tableCells(line)
-            if cells.count > header.count { cells.removeLast(cells.count - header.count) }
-            cells += Array(repeating: "", count: max(0, header.count - cells.count))
-            return cells
-        }
-        return .table(header: header, alignments: alignments, rows: rows)
-    }
-
-    /// The delimiter row's per-column alignments, or nil if `line` isn't one.
-    /// Every cell must be dashes with optional leading/trailing colons.
-    private static func tableAlignments(_ line: String) -> [TableAlignment]? {
-        let cells = tableCells(line)
-        guard !cells.isEmpty else { return nil }
-        var alignments: [TableAlignment] = []
-        for cell in cells {
-            let left = cell.hasPrefix(":")
-            let right = cell.hasSuffix(":")
-            let dashes = cell.dropFirst(left ? 1 : 0).dropLast(right && cell.count > 1 ? 1 : 0)
-            guard !dashes.isEmpty, dashes.allSatisfy({ $0 == "-" }) else { return nil }
-            switch (left, right) {
-            case (true, true): alignments.append(.center)
-            case (false, true): alignments.append(.right)
-            default: alignments.append(.left)
-            }
-        }
-        return alignments
-    }
-
-    /// Splits one table line into trimmed cells. The outer pipes are structure,
-    /// not content; a `\|` is a literal pipe in the cell, and a `|` inside a
-    /// `` `code span` `` doesn't split (both per GFM).
-    static func tableCells(_ line: String) -> [String] {
-        var cells: [String] = []
-        var cell = ""
-        var escaped = false
-        let chars = Array(line)
-        var search = InlineParser.DelimiterSearch(chars: chars)
-        var codeEnd = 0
-        for (index, character) in chars.enumerated() {
-            if escaped {
-                // Only `\|` is ours to unescape; every other escape belongs to
-                // the inline parser and must reach it intact.
-                cell += character == "|" ? "|" : "\\\(character)"
-                escaped = false
-            } else if character == "\\" {
-                // Splitting and unescaping run before inline parsing, so `\|`
-                // is a literal pipe even inside a code span (GFM §4.10).
-                escaped = true
-            } else if character == "`" {
-                if index >= codeEnd {
-                    codeEnd = search.codeRun(at: index).end
-                }
-                cell.append(character)
-            } else if character == "|", index >= codeEnd {
-                cells.append(cell)
-                cell = ""
-            } else {
-                cell.append(character)
-            }
-        }
-        if escaped { cell += "\\" }
-        cells.append(cell)
-        // A leading pipe opens the row (empty first cell) and a trailing one
-        // closes it — drop both, but never the cells of a `|` -only line.
-        if let first = cells.first, first.trimmingCharacters(in: .whitespaces).isEmpty {
-            cells.removeFirst()
-        }
-        if cells.count > 1, let last = cells.last,
-           last.trimmingCharacters(in: .whitespaces).isEmpty {
-            cells.removeLast()
-        }
-        return cells.map { $0.trimmingCharacters(in: .whitespaces) }
-    }
-
-    /// Whether a newline inserted at `utf16Caret` falls inside a table — i.e.
-    /// the block is a table and the caret sits on one of its lines. The editor
-    /// uses this to keep `Enter` from splitting a table: inside, `Enter` adds a
-    /// row; on a trailing blank line (Enter pressed twice) it splits as usual.
-    public static func caretInsideTable(_ content: String, utf16Caret: Int) -> Bool {
-        guard case .table = classify(content) else { return false }
-        var offset = 0 // UTF-16 offset at the start of the current line
-        for line in content.components(separatedBy: "\n") {
-            let lineEnd = offset + (line as NSString).length
-            if utf16Caret <= lineEnd {
-                return !line.trimmingCharacters(in: .whitespaces).isEmpty
-            }
-            offset = lineEnd + 1 // + the "\n"
-        }
-        return false
-    }
-}
-
 /// Recursive-descent tokenizer for the inline grammar. Emphasis nests
 /// (`**bold with [[Page]]**` keeps the page ref); code spans and math are
 /// opaque. Unmatched delimiters fall back to literal text.
@@ -271,7 +60,7 @@ public enum InlineParser {
     /// Backslashes only escape Markdown openers.
     static let escapable: Set<Character> = ["#", "[", "(", "{", "<", "`", "*", "_", "~", "=", "$"]
 
-    fileprivate struct DelimiterSearch {
+    struct DelimiterSearch {
         let chars: [Character]
         var results: [[Character]: (starts: ClosedRange<Int>, end: Int?)] = [:]
         var urlResult: (from: Int, end: Int?)?
@@ -321,6 +110,31 @@ public enum InlineParser {
             // The lower bound keeps image lookahead from hiding earlier matches.
             results[close] = (from...index, nil)
             return nil
+        }
+
+        mutating func bracketedName(at start: Int) -> Range<Int>? {
+            guard chars[start...].starts(with: "[["), let end = find(["]", "]"], from: start + 2),
+                  end > start + 2, !chars[start + 2..<end].contains(where: { $0 == "[" || $0 == "]" })
+            else { return nil }
+            return start + 2..<end
+        }
+
+        mutating func blockRef(at start: Int) -> (id: UUID, end: Int)? {
+            let from = start + 2
+            guard chars[start...].starts(with: "(("),
+                  let end = find([")", ")"], from: from), end - from == 36,
+                  let id = UUID(uuidString: String(chars[from..<end])) else { return nil }
+            return (id, end + 2)
+        }
+
+        /// Links and images share the same label and balanced destination.
+        mutating func link(at start: Int, editing: Bool = false) -> (label: String, url: String, end: Int)? {
+            guard start < chars.count, chars[start] == "[", let label = find(["]"], from: start + 1),
+                  label + 1 < chars.count, chars[label + 1] == "(" else { return nil }
+            // While typing, show the link up to the first ')' if the outer pair is unfinished.
+            guard let end = findURLEnd(from: label + 2) ?? (editing ? find([")"], from: label + 2) : nil)
+            else { return nil }
+            return (String(chars[start + 1..<label]), String(chars[label + 2..<end]), end + 1)
         }
 
         /// Finds the destination's closing parenthesis, allowing balanced inner pairs.
@@ -390,28 +204,6 @@ public enum InlineParser {
         return ImageSize(width: width, height: height)
     }
 
-    private static func imageToken(
-        in chars: [Character], at start: Int, search: inout DelimiterSearch
-    ) -> (node: InlineNode, end: Int)? {
-        guard start + 1 < chars.count, chars[start] == "!", chars[start + 1] == "[",
-              let altEnd = search.find(["]"], from: start + 2),
-              altEnd + 1 < chars.count, chars[altEnd + 1] == "(",
-              let srcEnd = search.findURLEnd(from: altEnd + 2) else { return nil }
-
-        let rawAlt = String(chars[start + 2..<altEnd])
-        let parsedAlt = pipeImageSize(in: rawAlt)
-        let src = String(chars[altEnd + 2..<srcEnd])
-        var end = srcEnd + 1
-        var logseqSize: ImageSize?
-        if end < chars.count, chars[end] == "{",
-           let suffixEnd = search.find(["}"], from: end + 1),
-           let parsed = parseLogseqSize(String(chars[end + 1..<suffixEnd])) {
-            logseqSize = parsed
-            end = suffixEnd + 1
-        }
-        return (.image(alt: parsedAlt.alt, src: src, size: parsedAlt.size ?? logseqSize), end)
-    }
-
     /// Angle brackets delimit the entire destination, including trailing punctuation.
     private static func angleLink(_ chars: [Character], at start: Int) -> (node: InlineNode, end: Int)? {
         var end = start + 1
@@ -467,15 +259,22 @@ public enum InlineParser {
         tokenize(text).spans
     }
 
+    /// Source styling keeps the markup inside macros, images and math visible.
+    /// The same scanner returns flat ranges instead of building the node tree.
+    static func sourceSyntax(_ line: String, offset: Int) -> [MarkdownSyntax.Span] {
+        tokenize(line, offset: offset, editing: true).syntax
+    }
+
     /// Keep source positions for editing, including tokens nested inside emphasis.
     private struct Parsed {
         var spans: [InlineSpan] = []
+        var syntax: [MarkdownSyntax.Span] = []
         var underscores: [UnderscoreRange] = []
         var images: [(range: NSRange, alt: String, src: String)] = []
     }
 
     private static func tokenize(
-        _ text: String, offset: Int = 0, underscorePairs: [Int: Int] = [:]
+        _ text: String, offset: Int = 0, editing: Bool = false, underscorePairs: [Int: Int] = [:]
     ) -> Parsed {
         // Discover pairs while walking tokens so underscores inside code and links stay opaque.
         var openUnderscores: [Int: Int] = [:]
@@ -483,8 +282,9 @@ public enum InlineParser {
         let chars = Array(text)
         var search = DelimiterSearch(chars: chars)
         var result = Parsed()
-        var literal = ""
+        var literal: String? = editing ? nil : ""
         var literalStart = 0
+        var codeEnd = 0
         var i = 0
 
         // Node ranges are reported in UTF-16 (what the editor's selection uses)
@@ -498,37 +298,46 @@ public enum InlineParser {
         }
 
         func flush() {
-            guard !literal.isEmpty else { return }
-            result.spans.append(InlineSpan(node: .text(literal), range: span(literalStart, i)))
+            guard let text = literal, !text.isEmpty else { return }
+            result.spans.append(InlineSpan(node: .text(text), range: span(literalStart, i)))
             literal = ""
         }
 
-        func emit(_ node: InlineNode, to end: Int) {
-            flush()
+        func emit(_ node: @autoclosure () -> InlineNode, to end: Int, syntax: MarkdownSyntax? = nil) {
             let range = span(i, end)
+            defer { i = end }
+            if editing {
+                if let syntax { result.syntax.append((syntax, range)) }
+                return
+            }
+            flush()
+            let node = node()
             result.spans.append(InlineSpan(node: node, range: range))
             if case .image(let alt, let src, _) = node {
                 result.images.append((range, alt, src))
             }
-            i = end
         }
 
         func children(_ start: Int, _ end: Int) -> [InlineNode] {
-            let inner = tokenize(slice(start, end), offset: offset + utf16Offsets[start])
+            let inner = tokenize(slice(start, end), offset: offset + utf16Offsets[start], editing: editing)
+            result.syntax += inner.syntax
             result.underscores += inner.underscores
             result.images += inner.images
             return inner.spans.map(\.node)
         }
 
         func emphasize(_ width: Int, until close: Int) {
-            let inner = children(i + width, close)
-            let node: InlineNode
-            switch width {
-            case 1: node = .italic(inner)
-            case 2: node = .bold(inner)
-            default: node = .bold([.italic(inner)])
+            if editing {
+                let range = span(i, close + width)
+                if width >= 2 { result.syntax.append((.bold, range)) }
+                if width != 2 { result.syntax.append((.italic, range)) }
             }
-            emit(node, to: close + width)
+            let inner = children(i + width, close)
+            switch width {
+            case 1: emit(.italic(inner), to: close + width)
+            case 2: emit(.bold(inner), to: close + width)
+            default: emit(.bold([.italic(inner)]), to: close + width)
+            }
         }
 
         func slice(_ a: Int, _ b: Int) -> String { String(chars[a..<b]) }
@@ -596,12 +405,13 @@ public enum InlineParser {
             if start < end { recordUnderscores(start..<end) }
         }
 
-        let checkFences = offset == 0 && (text.contains("```") || text.contains("~~~"))
+        let checkFences = !editing && offset == 0 && (text.contains("```") || text.contains("~~~"))
         var fence: CodeFence?
         while i < chars.count {
+            let start = i
             let c = chars[i]
             let prev: Character? = i > 0 ? chars[i - 1] : nil
-            if literal.isEmpty { literalStart = i }
+            if literal?.isEmpty == true { literalStart = i }
 
             // A paragraph or heading can contain a fenced example on continuation lines.
             if checkFences, !c.isNewline, i == 0 || prev?.isNewline == true {
@@ -612,13 +422,16 @@ public enum InlineParser {
                 }
             }
 
+            // Only references, links and their escapes remain active in inline code while editing.
+            if i < codeEnd, !"[(#\\".contains(c) {
+                i += 1
+                continue
+            }
             switch c {
             case "\\":
                 if i + 1 < chars.count, Self.escapable.contains(chars[i + 1]) {
-                    literal.append(chars[i + 1])
+                    literal?.append(chars[i + 1])
                     i += 2
-                } else {
-                    literal.append(c); i += 1
                 }
 
             case "\n":
@@ -628,58 +441,53 @@ public enum InlineParser {
             case "`":
                 let run = search.codeRun(at: i)
                 if let range = run.body {
+                    if editing {
+                        result.syntax.append((.code, span(i, run.end)))
+                        codeEnd = run.end
+                        i = range.lowerBound
+                        continue
+                    }
                     var body = chars[range]
                     if body.first == " ", body.last == " ", body.contains(where: { $0 != " " }) {
                         body = body.dropFirst().dropLast()
                     }
                     emit(.code(String(body)), to: run.end)
                 } else {
-                    literal += slice(i, run.end)
+                    literal?.append(slice(i, run.end))
                     i = run.end
                 }
 
             case "<":
                 if let link = angleLink(chars, at: i) {
                     emit(link.node, to: link.end)
-                } else {
-                    literal.append(c); i += 1
                 }
 
             case "[":
-                if i + 1 < chars.count, chars[i + 1] == "[" {
-                    if let end = search.find(["]", "]"], from: i + 2),
-                       end > i + 2,
-                       !chars[i + 2..<end].contains(where: { $0 == "[" || $0 == "]" }) {
-                        emit(.pageRef(slice(i + 2, end)), to: end + 2)
-                        continue
-                    }
-                }
-                if let labelEnd = search.find(["]"], from: i + 1),
-                   labelEnd + 1 < chars.count, chars[labelEnd + 1] == "(",
-                   let urlEnd = search.findURLEnd(from: labelEnd + 2) {
-                    emit(.link(label: slice(i + 1, labelEnd), url: slice(labelEnd + 2, urlEnd)), to: urlEnd + 1)
-                } else {
-                    literal.append(c); i += 1
+                if let name = search.bracketedName(at: i) {
+                    emit(.pageRef(String(chars[name])), to: name.upperBound + 2, syntax: .link)
+                } else if let link = search.link(at: i, editing: editing) {
+                    emit(.link(label: link.label, url: link.url), to: link.end, syntax: .link)
                 }
 
-            case "!":
-                if let image = Self.imageToken(in: chars, at: i, search: &search) {
-                    emit(image.node, to: image.end)
-                } else {
-                    literal.append(c); i += 1
+            case "!" where !editing:
+                guard let link = search.link(at: i + 1) else { break }
+                let alt = pipeImageSize(in: link.label)
+                var size = alt.size
+                var end = link.end
+                if end < chars.count, chars[end] == "{",
+                   let close = search.find(["}"], from: end + 1),
+                   let suffix = parseLogseqSize(slice(end + 1, close)) {
+                    size = size ?? suffix
+                    end = close + 1
                 }
+                emit(.image(alt: alt.alt, src: link.url, size: size), to: end)
 
             case "(":
-                if i + 1 < chars.count, chars[i + 1] == "(",
-                   let end = search.find([")", ")"], from: i + 2),
-                   end - (i + 2) == 36,
-                   let uuid = UUID(uuidString: slice(i + 2, end)) {
-                    emit(.blockRef(uuid), to: end + 2)
-                } else {
-                    literal.append(c); i += 1
+                if let ref = search.blockRef(at: i) {
+                    emit(.blockRef(ref.id), to: ref.end, syntax: .blockRef)
                 }
 
-            case "{":
+            case "{" where !editing:
                 // Recognize embeds and queries. Keep unknown `{{…}}` forms as literal text (§17).
                 if i + 1 < chars.count, chars[i + 1] == "{",
                    let end = search.find(["}", "}"], from: i + 2) {
@@ -691,8 +499,6 @@ public enum InlineParser {
                     } else {
                         emit(.text(slice(i, end + 2)), to: end + 2)
                     }
-                } else {
-                    literal.append(c); i += 1
                 }
 
             case "#":
@@ -700,26 +506,19 @@ public enum InlineParser {
                 // punctuation; `x#y` is not a tag. (SPEC §8.1)
                 let boundaryOK = prev == nil || prev!.isWhitespace
                     || "([{'\"".contains(prev!)
-                guard boundaryOK else { literal.append(c); i += 1; continue }
-                if i + 2 < chars.count, chars[i + 1] == "[", chars[i + 2] == "[" {
-                    if let end = search.find(["]", "]"], from: i + 3),
-                       !chars[i + 3..<end].contains(where: { $0 == "[" || $0 == "]" }),
-                       case let name = slice(i + 3, end)
-                           .trimmingCharacters(in: .whitespaces).lowercased(),
-                       !name.isEmpty {
-                        emit(.tag(name), to: end + 2)
+                guard boundaryOK else { break }
+                if let range = search.bracketedName(at: i + 1) {
+                    let name = String(chars[range]).trimmingCharacters(in: .whitespaces).lowercased()
+                    if !name.isEmpty {
+                        emit(.tag(name), to: range.upperBound + 2, syntax: .tag)
                         continue
                     }
-                    literal.append(c); i += 1
-                    continue
                 }
                 var j = i + 1
                 while j < chars.count, isTagChar(chars[j]) { j += 1 }
                 if j > i + 1 {
                     recordTrailingUnderscores(before: j)
-                    emit(.tag(slice(i + 1, j).lowercased()), to: j)
-                } else {
-                    literal.append(c); i += 1
+                    emit(.tag(slice(i + 1, j).lowercased()), to: j, syntax: .tag)
                 }
 
             case "_":
@@ -727,50 +526,35 @@ public enum InlineParser {
                 while end < chars.count, chars[end] == "_" { end += 1 }
                 let width = end - i
                 if let close = underscorePairs[i] {
-                    result.underscores.append((span(i, close + width), width))
+                    if !editing { result.underscores.append((span(i, close + width), width)) }
                     emphasize(width, until: close)
                 } else {
                     recordUnderscores(i..<end)
-                    literal += slice(i, end)
+                    literal?.append(slice(i, end))
                     i = end
                 }
 
             case "*":
-                if i + 2 < chars.count, chars[i + 1] == "*", chars[i + 2] == "*",
-                   let end = search.find(["*", "*", "*"], from: i + 3), end > i + 3 {
-                    // `***text***` → bold + italic (CommonMark strong+emphasis).
-                    emphasize(3, until: end)
-                } else if i + 1 < chars.count, chars[i + 1] == "*",
-                   let end = search.find(["*", "*"], from: i + 2), end > i + 2 {
-                    emphasize(2, until: end)
-                } else if let end = search.find(["*"], from: i + 1), end > i + 1,
-                          chars[i + 1] != "*" {
-                    emphasize(1, until: end)
-                } else {
-                    literal.append(c); i += 1
+                // Try triple emphasis first, then shorter pairs.
+                let run = chars[i...].prefix(3).prefix { $0 == "*" }
+                for width in (1...run.count).reversed() {
+                    if let close = search.find(Array(run.prefix(width)), from: i + width), close > i + width {
+                        emphasize(width, until: close)
+                        break
+                    }
                 }
 
-            case "~":
-                if i + 1 < chars.count, chars[i + 1] == "~",
-                   let end = search.find(["~", "~"], from: i + 2), end > i + 2 {
-                    emit(.strike(children(i + 2, end)), to: end + 2)
-                } else {
-                    literal.append(c); i += 1
+            case "~", "=":
+                if i + 1 < chars.count, chars[i + 1] == c,
+                   let end = search.find([c, c], from: i + 2), end > i + 2 {
+                    if editing { result.syntax.append((c == "~" ? .strike : .highlight, span(i, end + 2))) }
+                    let inner = children(i + 2, end)
+                    emit(c == "~" ? .strike(inner) : .highlight(inner), to: end + 2)
                 }
 
-            case "=":
-                if i + 1 < chars.count, chars[i + 1] == "=",
-                   let end = search.find(["=", "="], from: i + 2), end > i + 2 {
-                    emit(.highlight(children(i + 2, end)), to: end + 2)
-                } else {
-                    literal.append(c); i += 1
-                }
-
-            case "$":
+            case "$" where !editing:
                 if let end = search.find(["$"], from: i + 1), end > i + 1 {
                     emit(.math(slice(i + 1, end)), to: end + 1)
-                } else {
-                    literal.append(c); i += 1
                 }
 
             case "h", "H":
@@ -781,15 +565,17 @@ public enum InlineParser {
                 if boundaryOK, let end = autolinkEnd(from: i) {
                     recordTrailingUnderscores(before: end)
                     emit(.autolink(slice(i, end)), to: end)
-                } else {
-                    literal.append(c); i += 1
                 }
 
-            default:
-                literal.append(c); i += 1
+            default: break
+            }
+            // Unmatched openers are ordinary text.
+            if i == start {
+                literal?.append(c)
+                i += 1
             }
         }
-        if !pairs.isEmpty { return tokenize(text, offset: offset, underscorePairs: pairs) }
+        if !pairs.isEmpty { return tokenize(text, offset: offset, editing: editing, underscorePairs: pairs) }
         flush()
         return result
     }
@@ -799,16 +585,15 @@ public enum InlineParser {
     static func embedTarget(_ inner: String) -> EmbedTarget? {
         let trimmed = inner.trimmingCharacters(in: .whitespaces)
         guard trimmed.lowercased().hasPrefix("embed") else { return nil }
-        let rest = trimmed.dropFirst("embed".count).trimmingCharacters(in: .whitespaces)
-        if rest.hasPrefix("(("), rest.hasSuffix("))") {
-            let id = rest.dropFirst(2).dropLast(2)
-            if let uuid = UUID(uuidString: String(id)) { return .block(uuid) }
-        }
-        if rest.hasPrefix("[["), rest.hasSuffix("]]") {
-            let name = String(rest.dropFirst(2).dropLast(2))
-            if !name.isEmpty, !name.contains("["), !name.contains("]") { return .page(name) }
-        }
-        return nil
+        return reference(trimmed.dropFirst("embed".count).trimmingCharacters(in: .whitespaces))
+    }
+
+    static func reference(_ text: String) -> EmbedTarget? {
+        guard text.hasPrefix("[[") || text.hasPrefix("((") else { return nil }
+        var search = DelimiterSearch(chars: Array(text))
+        if let ref = search.blockRef(at: 0), ref.end == search.chars.count { return .block(ref.id) }
+        guard let name = search.bracketedName(at: 0), name.upperBound + 2 == search.chars.count else { return nil }
+        return .page(String(search.chars[name]))
     }
 
     /// Parses the inside of `{{…}}` as a `{{query …}}` expression, else nil.

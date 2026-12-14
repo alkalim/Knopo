@@ -231,9 +231,7 @@ public final class GraphStore {
         if source.contains("\r") || (version == 6 && source.contains("\r\n")) { return true }
         // All fenced examples already matched the code markers above.
         return PageParser.splitKeepingTerminators(source).contains { line in
-            guard line.first == "#" else { return false }
-            if case .heading = BlockKind.classify(PageParser.chomp(String(line))) { return true }
-            return false
+            BlockKind.headingLevel(line) != nil
         }
     }
 
@@ -524,7 +522,7 @@ public final class GraphStore {
         }
 
         var touched: Set<String> = []
-        let regex = try pageReferencePattern(for: oldName)
+        let regex = try InlineReferenceEditing.pagePattern(oldName)
         for sourceKey in try cache.pagesReferencing(pageKey: oldKey) where sourceKey != oldKey {
             guard let display = try cache.page(key: sourceKey)?.displayName else { continue }
             var doc = page(named: display)
@@ -575,11 +573,7 @@ public final class GraphStore {
         let old = oldTag.lowercased()
         let new = newTag.lowercased()
         let replacement = new.contains(where: { $0.isWhitespace }) ? "#[[\(new)]]" : "#\(new)"
-        let word = "#" + NSRegularExpression.escapedPattern(for: old) + "(?![\\w-])"
-        let bracketed = "#\\[\\[\\s*" + NSRegularExpression.escapedPattern(for: old) + "\\s*\\]\\]"
-        let regex = try NSRegularExpression(
-            pattern: "(?:\(bracketed))|(?:\(word))", options: [.caseInsensitive]
-        )
+        let regex = try InlineReferenceEditing.tagPattern(old)
         var touched: Set<String> = []
         for sourceKey in try cache.pagesUsingTag(old) {
             guard let display = try cache.page(key: sourceKey)?.displayName else { continue }
@@ -605,12 +599,6 @@ public final class GraphStore {
             try saveConfig()
         }
         return touched
-    }
-
-    func pageReferencePattern(for oldName: String) throws -> NSRegularExpression {
-        let pattern = "(?<!#)\\[\\[\\s*" + NSRegularExpression.escapedPattern(for: oldName)
-            + "\\s*\\]\\]"
-        return try NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
     }
 
     func rewriteBlocks(

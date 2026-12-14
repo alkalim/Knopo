@@ -83,33 +83,20 @@ public enum QueryParser {
             if c == "(" { tokens.append(.open); i += 1; continue }
             if c == ")" { tokens.append(.close); i += 1; continue }
 
-            if c == "#" {
-                // #[[multi word]] or #tag
-                if i + 2 < chars.count, chars[i + 1] == "[", chars[i + 2] == "[" {
-                    i += 3
-                    var s = ""
-                    while i + 1 < chars.count, !(chars[i] == "]" && chars[i + 1] == "]") {
-                        s.append(chars[i]); i += 1
-                    }
-                    if i + 1 < chars.count { i += 2 } // ]]
-                    tokens.append(.tag(s.trimmingCharacters(in: .whitespaces).lowercased()))
-                } else {
-                    i += 1
-                    var s = ""
-                    while i < chars.count, !isBareTerminator(chars[i]) { s.append(chars[i]); i += 1 }
-                    tokens.append(.tag(s.lowercased()))
-                }
+            let start = c == "#" ? i + 1 : i
+            if chars[start...].starts(with: "[[") {
+                i = start + 2
+                let nameStart = i
+                while i + 1 < chars.count, !(chars[i] == "]" && chars[i + 1] == "]") { i += 1 }
+                let name = String(chars[nameStart..<i]).trimmingCharacters(in: .whitespaces)
+                if i + 1 < chars.count { i += 2 }
+                tokens.append(c == "#" ? .tag(name.lowercased()) : .page(name))
                 continue
             }
-
-            if c == "[", i + 1 < chars.count, chars[i + 1] == "[" {
-                i += 2
-                var s = ""
-                while i + 1 < chars.count, !(chars[i] == "]" && chars[i + 1] == "]") {
-                    s.append(chars[i]); i += 1
-                }
-                if i + 1 < chars.count { i += 2 } // ]]
-                tokens.append(.page(s.trimmingCharacters(in: .whitespaces)))
+            if c == "#" {
+                i += 1
+                while i < chars.count, !isBareTerminator(chars[i]) { i += 1 }
+                tokens.append(.tag(String(chars[start..<i]).lowercased()))
                 continue
             }
 

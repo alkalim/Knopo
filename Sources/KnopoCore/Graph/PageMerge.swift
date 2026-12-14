@@ -52,7 +52,7 @@ extension GraphStore {
         }
         guard source.nameKey != target.nameKey else { throw GraphError.pageAlreadyExists(destination) }
 
-        let regex = try pageReferencePattern(for: source.name)
+        let regex = try InlineReferenceEditing.pagePattern(source.name)
         let replacement = "[[\(target.name)]]"
         var merged = target
         if !source.preamble.isEmpty {
