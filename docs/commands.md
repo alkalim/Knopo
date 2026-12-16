@@ -115,6 +115,9 @@ whole blocks rather than text.
 | `⌘A` | Select all visible blocks in the outline. |
 | `Esc` | Clear block selection. |
 
+After clearing the selection with `Esc`, press `Enter` to resume editing the
+last active block, or press `↑` or `↓` once to select it again.
+
 A multi-block indent or move requires the top-level selected blocks to be
 contiguous siblings. If a parent and one of its descendants are selected, the
 parent is the moving unit and carries its subtree.

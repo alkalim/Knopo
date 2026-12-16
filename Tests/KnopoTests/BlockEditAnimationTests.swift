@@ -6,10 +6,66 @@ import KnopoCore
 
 @MainActor
 @Suite struct BlockEditAnimationTests {
+    @Test func focusChangesRedrawTheSelectedBlock() async throws {
+        let block = Block(content: "Selected")
+        try await withOutline(blocks: [block]) { _, controller, table, window in
+            controller.selectViaClick(block.id, extend: false, toggle: false)
+            let cell = try #require(table.view(atColumn: 0, row: 0, makeIfNecessary: true) as? OutlineRowCell)
+            let layer = try #require(cell.layer)
+            layer.displayIfNeeded()
+            window.makeFirstResponder(nil)
+            #expect(layer.needsDisplay())
+            layer.displayIfNeeded()
+            window.makeFirstResponder(table)
+            #expect(layer.needsDisplay())
+            layer.displayIfNeeded()
+            NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
+            #expect(layer.needsDisplay())
+            #expect(cell.isSelectedBlock)
+        }
+    }
+
+    @Test func removingTheAnchorKeepsReturnOnASelectedBlock() async throws {
+        let first = Block(content: "First"), second = Block(content: "Second")
+        try await withOutline(blocks: [first, second]) { _, controller, table, window in
+            controller.selectViaClick(first.id, extend: false, toggle: false)
+            controller.selectViaClick(second.id, extend: true, toggle: false)
+            controller.selectViaClick(first.id, extend: false, toggle: true)
+            table.keyDown(with: try keyEvent(36, "\r", in: window))
+            #expect((window.firstResponder as? BlockEditorTextView)?.string == second.content)
+        }
+    }
+
+    @Test(arguments: [UInt16(36), 126, 125])
+    func keyboardReturnsToBlockAfterTwoEscapes(key: UInt16) async throws {
+        let block = Block(content: "Middle")
+        try await withOutline(blocks: [Block(content: "First"), block, Block(content: "Last")]) {
+            app, controller, table, window in
+            controller.focusBlock(block.id, selection: NSRange(location: 2, length: 0))
+            window.firstResponder?.keyDown(with: try keyEvent(53, "\u{1b}", in: window))
+            let selected = try #require(controller.selectionMarkdown())
+            window.firstResponder?.keyDown(with: try keyEvent(53, "\u{1b}", in: window))
+            #expect(window.firstResponder === table)
+            #expect(controller.selectionMarkdown() == nil)
+            if key != 36 {
+                var document = app.document(for: "Insertion")
+                document.blocks.removeFirst()
+                app.commit(document)
+                try await waitUntil { table.numberOfRows == 2 }
+                table.keyDown(with: try keyEvent(key, key == 126 ? "\u{f700}" : "\u{f701}", in: window))
+                #expect(controller.selectionMarkdown() == selected)
+            }
+            table.keyDown(with: try keyEvent(36, "\r", in: window))
+            let editor = try #require(window.firstResponder as? BlockEditorTextView)
+            #expect(editor.string == block.content)
+            #expect(editor.selectedRange().location == 2)
+        }
+    }
+
     @Test func selectionFollowsBlocksAcrossReloadAndClearsEveryFill() async throws {
         let blocks = [Block(content: "A"), Block(content: "B"), Block(content: "C")]
         try await withOutline(blocks: blocks) { app, controller, table, window in
-            func selectedCells() -> Set<Int> {
+            @MainActor func selectedCells() -> Set<Int> {
                 Set((0..<table.numberOfRows).filter {
                     (table.view(atColumn: 0, row: $0, makeIfNecessary: true)
                         as? OutlineRowCell)?.isSelectedBlock == true
@@ -30,13 +86,12 @@ import KnopoCore
             #expect(selectedCells() == [2, 3])
             controller.selectViaClick(blocks[0].id, extend: false, toggle: false)
             #expect(selectedCells() == [1])
-            let escape = try #require(NSEvent.keyEvent(
-                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
-                windowNumber: window.windowNumber, context: nil, characters: "\u{1b}",
-                charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53))
-            table.keyDown(with: escape)
+            table.keyDown(with: try keyEvent(53, "\u{1b}", in: window))
             #expect(selectedCells().isEmpty)
             #expect(controller.selectionMarkdown() == nil)
+            controller.present(pageName: "Insertion", zoom: blocks[1].id)
+            let down = try keyEvent(125, "\u{f701}", in: window)
+            #expect(table.onKeyDown?(down) == false)
         }
     }
 
@@ -624,6 +679,13 @@ import KnopoCore
             if hasAnimation(view) { count += 1 }
         }
         return count
+    }
+
+    private func keyEvent(_ code: UInt16, _ characters: String, in window: NSWindow) throws -> NSEvent {
+        try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: characters,
+            charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
     }
 
     private func pressEnter(_ editor: BlockEditorTextView, window: NSWindow,

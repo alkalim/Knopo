@@ -58,7 +58,7 @@ final class OutlineRowCell: NSTableCellView {
     private let codeBackground = CodeBackgroundView(frame: .zero)
     private let embedBackground = EmbedBackgroundView(frame: .zero)
     private let colorBackground = ColorBoxView(frame: .zero)  // background-color:: box
-    // The full-width selection fill stays still while the content slides.
+    // The selection stays still while the content slides.
     var indentationAnimationViews: [NSView] { [foldButton, bullet, container] }
     private var blockColor: NSColor?
     private var depth = 0
@@ -321,19 +321,26 @@ final class OutlineRowCell: NSTableCellView {
         callbacks.focusContent(index)
     }
 
+    private var selectionIsActive: Bool {
+        guard let window, window.isKeyWindow,
+              let table = window.firstResponder as? OutlineTableView else { return false }
+        return isDescendant(of: table)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         if isSelectedBlock {
+            var rect = bounds.insetBy(dx: 3, dy: 1)
+            let color: NSColor
             if isEmbed {
-                // A block whose body is a generated region (embed/query results)
-                // would otherwise become a giant blue blob. Mark selection with a
-                // slim leading accent bar instead — the read-only results keep
-                // their own grey region.
-                NSColor.selectedContentBackgroundColor.setFill()
-                NSRect(x: 0, y: 0, width: 3, height: bounds.height).fill()
+                // Keep generated results on their own background.
+                rect.size.width = 3
+                color = selectionIsActive ? .selectedContentBackgroundColor : .secondaryLabelColor
             } else {
-                NSColor.selectedContentBackgroundColor.withAlphaComponent(0.25).setFill()
-                bounds.fill()
+                color = selectionIsActive ? .selectedContentBackgroundColor.withAlphaComponent(0.25)
+                    : .unemphasizedSelectedContentBackgroundColor
             }
+            color.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6).fill()
         }
         super.draw(dirtyRect)
     }

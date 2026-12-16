@@ -310,6 +310,27 @@ final class OutlineTableView: NSTableView, NSMenuItemValidation {
 
     override var acceptsFirstResponder: Bool { true }
 
+    override func becomeFirstResponder() -> Bool {
+        guard super.becomeFirstResponder() else { return false }
+        redrawBlockSelection()
+        return true
+    }
+
+    override func resignFirstResponder() -> Bool {
+        guard super.resignFirstResponder() else { return false }
+        redrawBlockSelection()
+        return true
+    }
+
+    func redrawBlockSelection() {
+        guard hasBlockSelection?() == true else { return }
+        enumerateAvailableRowViews { row, _ in
+            if let cell = row.view(atColumn: 0) as? OutlineRowCell, cell.isSelectedBlock {
+                cell.needsDisplay = true
+            }
+        }
+    }
+
     @objc func cut(_ sender: Any?) { onCut?() }
     @objc func copy(_ sender: Any?) { onCopy?() }
     @objc func paste(_ sender: Any?) { onPaste?() }
@@ -645,6 +666,7 @@ final class OutlineEditorController: NSObject {
     /// that Shift+↑/↓ moves. Together they let Shift+↑ shrink a downward
     /// selection (and vice versa) instead of always growing.
     private var selectionAnchor: Int?
+    /// Escape keeps the active row for keyboard navigation without selecting it.
     private var selectionActive: Int?
     /// The one controller that currently holds a node-selection. Several outline
     /// editors can be on screen at once (journal home, right-sidebar panes), but
@@ -705,6 +727,15 @@ final class OutlineEditorController: NSObject {
         tableView.onSelectAllBlocks = { [weak self] in self?.selectAllBlocks() ?? false }
         tableView.onDragExited = { [weak self] in self?.cancelSpringLoad() }
         tableView.registerForDraggedTypes([Self.blockDragType, .fileURL])
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(windowKeyChanged(_:)), name: name, object: nil)
+        }
+    }
+
+    @objc private func windowKeyChanged(_ notification: Notification) {
+        guard hasSelection, notification.object as? NSWindow === tableView.window else { return }
+        tableView.redrawBlockSelection()
     }
 
     private func setUpAutocomplete() {
@@ -853,6 +884,7 @@ final class OutlineEditorController: NSObject {
             // A reused journal editor must not keep its previous day's matches.
             nav.find.unregister(self)
             revealRequest = nil
+            clearSelection()
             self.pageName = pageName
             self.zoom = zoom
             focusedBlockID = nil
@@ -2062,13 +2094,7 @@ final class OutlineEditorController: NSObject {
         tableView.blockEditAnimation.cancel()
         // Editing clears block selection in this outline and any other outline that owns it.
         if let owner = Self.selectionOwner, owner !== self { owner.clearSelection() }
-        Self.selectionOwner = nil
-        if hasSelection {
-            let stale = selectedRows
-            selectedRows = []
-            selectionAnchor = nil
-            stale.forEach(reloadRow)
-        }
+        clearSelection()
         flushEditSessionUndo()
         let previous = focusedBlockID
         attachEditor(to: id, selection: selection, startSession: true)
@@ -2219,7 +2245,7 @@ final class OutlineEditorController: NSObject {
     private var hasSelection: Bool { !selectedRows.isEmpty }
 
     private func remapSelection(from old: [Row]) {
-        guard hasSelection else { return }
+        guard hasSelection || selectionActive != nil else { return }
         let ids = Set(selectedRows.compactMap { old.indices.contains($0) ? old[$0].block.id : nil })
         let anchorID = selectionAnchor.flatMap { old.indices.contains($0) ? old[$0].block.id : nil }
         let activeID = selectionActive.flatMap { old.indices.contains($0) ? old[$0].block.id : nil }
@@ -2252,7 +2278,7 @@ final class OutlineEditorController: NSObject {
     }
 
     private func clearSelection() {
-        guard hasSelection else { return }
+        guard hasSelection || selectionActive != nil else { return }
         setSelection([], anchor: nil)
     }
 
@@ -2260,23 +2286,24 @@ final class OutlineEditorController: NSObject {
     private func handleSelectionKeyDown(_ event: NSEvent) -> Bool {
         guard focusedBlockID == nil, !rows.isEmpty else { return false }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let resumeRow = flags.isDisjoint(with: [.command, .control, .option, .shift]) ? selectionActive : nil
         switch event.keyCode {
-        case 126: // Up
-            guard hasSelection else { return false }
-            if flags.contains(.option) { moveSelection(by: -1) }
-            else { stepSelection(up: true, extend: flags.contains(.shift)) }
+        case 125, 126: // Down / Up
+            let up = event.keyCode == 126
+            if !hasSelection {
+                guard let index = resumeRow else { return false }
+                setSelection([index], anchor: index)
+                tableView.scrollRowToVisible(index)
+            } else if flags.contains(.option) {
+                moveSelection(by: up ? -1 : 1)
+            } else {
+                stepSelection(up: up, extend: flags.contains(.shift))
+            }
             return true
-        case 125: // Down
-            guard hasSelection else { return false }
-            if flags.contains(.option) { moveSelection(by: 1) }
-            else { stepSelection(up: false, extend: flags.contains(.shift)) }
-            return true
-        case 36, 76: // Return → edit the anchor block
-            guard hasSelection, let i = selectionAnchor ?? selectedRows.min(),
+        case 36, 76: // Return edits the anchor or resumes after Escape.
+            guard let i = selectionAnchor ?? selectedRows.min() ?? resumeRow,
                   rows.indices.contains(i) else { return false }
-            let id = rows[i].block.id
-            clearSelection()
-            focusBlock(id, selection: nil)
+            focusBlock(rows[i].block.id, selection: nil)
             return true
         case 51, 117: // Delete / forward-delete
             guard hasSelection else { return false }
@@ -2288,7 +2315,7 @@ final class OutlineEditorController: NSObject {
             return true
         case 53: // Esc clears selection
             guard hasSelection else { return false }
-            clearSelection()
+            setSelection([], anchor: nil, active: selectionActive)
             return true
         case 49 where flags.isEmpty: // Space → Quick Look
             guard hasSelection else { return false }
@@ -2357,8 +2384,13 @@ final class OutlineEditorController: NSObject {
         if toggle {
             var next = selectedRows
             let anchor: Int?
-            if next.contains(index) { next.remove(index); anchor = selectionAnchor }
-            else { next.insert(index); anchor = index }
+            if next.contains(index) {
+                next.remove(index)
+                anchor = selectionAnchor == index ? next.min() : selectionAnchor
+            } else {
+                next.insert(index)
+                anchor = index
+            }
             setSelection(next, anchor: anchor)
         } else if extend, let anchor = selectionAnchor {
             setSelection(Set(min(anchor, index)...max(anchor, index)), anchor: anchor, active: index)
