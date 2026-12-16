@@ -293,7 +293,7 @@ import KnopoCore
             preferences.zoom = zoom
             try await settle()
             let font = try #require(editor.textStorage?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
-            #expect(font.pointSize == BlockEditorTextView.editorFont.pointSize)
+            #expect(font.pointSize == 13 * zoom)
             #expect((editor.typingAttributes[.font] as? NSFont)?.pointSize == font.pointSize)
             #expect(editor.string == text)
             #expect(editor.selectedRange() == selection)
@@ -359,7 +359,7 @@ import KnopoCore
         editor.unmarkText()
         editor.insertText("", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
         try await settle()
-        #expect(editor.bounds.height >= NSLayoutManager().defaultLineHeight(for: BlockEditorTextView.editorFont))
+        #expect(editor.bounds.height >= NSLayoutManager().defaultLineHeight(for: PageMetadataView.propertyFont))
     }
 
     private func renderedViews(_ view: NSView) -> [RenderedTextView] {
@@ -397,7 +397,7 @@ import KnopoCore
             try await Task.sleep(for: .milliseconds(50))
             let value = try #require(renderedViews(host).first { $0.string == "notes" })
             let x = value.convert(.zero, to: host).x
-            let width = ("description" as NSString).size(withAttributes: [.font: BlockEditorTextView.editorFont]).width
+            let width = ("description" as NSString).size(withAttributes: [.font: PageMetadataView.propertyFont]).width
             #expect(x >= width)
             // The space between the key and its value is part of the edit target.
             let point = value.convert(NSPoint(x: -8, y: value.bounds.midY), to: nil)
@@ -499,9 +499,13 @@ import KnopoCore
         #expect(BlockRenderer.render(content: source, context: .init()).string == source)
     }
 
-    @Test func pageTagsUseTheSameLineHeightAsPlainValues() {
+    @Test func pageTagsUseTheSameFontAndLineHeightAsPlainValues() throws {
         let tags = PageMetadataView.renderValue(BlockProperty(key: "tags", value: "project"))
         let plain = PageMetadataView.renderValue(BlockProperty(key: "type", value: "project"))
+        for value in [tags, plain] {
+            let font = try #require(value.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
+            #expect(font.pointSize == 13 * BlockRenderer.zoom)
+        }
         #expect(OutlineRowCell.textHeight(for: tags, contentWidth: 400)
                 == OutlineRowCell.textHeight(for: plain, contentWidth: 400))
     }

@@ -17,8 +17,8 @@ struct PageMetadataView: View {
         let _ = app.dataVersion
         let document = app.document(for: pageName)
         let (rows, propertyCount, keyWidth) = Self.metadata(in: document)
-        let twoColumnWidth = keyWidth + Self.columnGap + 16 + BlockRenderer.baseFontSize * 8
-        VStack(alignment: .leading, spacing: stacked ? 6 : 3) {
+        let twoColumnWidth = keyWidth + Self.columnGap + 16 + Self.propertyFont.pointSize * 8
+        VStack(alignment: .leading, spacing: stacked ? 6 : 2) {
             ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                 switch row {
                 case .property(let index, let property):
@@ -59,6 +59,9 @@ struct PageMetadataView: View {
     }
 
     private static let columnGap: CGFloat = 16
+    static var propertyFont: NSFont {
+        BlockRenderer.weightedSystemFont(ofSize: 13 * BlockRenderer.zoom)
+    }
 
     private func propertyRow(
         _ property: BlockProperty, keyWidth: CGFloat, index: Int, source: String
@@ -68,7 +71,7 @@ struct PageMetadataView: View {
                              : AnyLayout(HStackLayout(alignment: .top, spacing: 0))
         return layout {
             Text(verbatim: property.key)
-                .font(Font(BlockEditorTextView.editorFont))
+                .font(Font(Self.propertyFont))
                 .foregroundStyle(.secondary)
                 .frame(width: stacked ? nil : keyWidth, alignment: .leading)
                 .padding(.top, 1)
@@ -82,7 +85,7 @@ struct PageMetadataView: View {
                                 onClick: { _, _ in edit() })
                 Button(action: edit) {
                     Image(systemName: "pencil").font(.caption)
-                        .frame(height: BlockRenderer.lineHeight(forSource: "") + 2)
+                        .frame(height: BlockRenderer.lineHeight(for: Self.propertyFont) + 2)
                         .opacity(hovered == index || focusedProperty == index ? 0.65 : 0)
                 }
                 .buttonStyle(.plain)
@@ -106,7 +109,7 @@ struct PageMetadataView: View {
     }
 
     private var editor: some View {
-        let font = BlockEditorTextView.editorFont
+        let font = Self.propertyFont
         let placeholder = String(localized: "property:: value",
                                  comment: "Example page property. Translate both words and keep the double colon.")
         return VStack(alignment: .leading, spacing: 2) {
@@ -152,7 +155,7 @@ struct PageMetadataView: View {
 
     static func metadata(in document: PageDocument) -> (rows: [Row], propertyCount: Int, keyWidth: CGFloat) {
         guard !document.preamble.isEmpty else { return ([], 0, 0) }
-        let font = BlockEditorTextView.editorFont
+        let font = propertyFont
         var widest: CGFloat = 0
         var rows: [Row] = []
         var text: [String] = []
@@ -181,7 +184,7 @@ struct PageMetadataView: View {
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = BlockRenderer.lineSpacing
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: BlockEditorTextView.editorFont, .foregroundColor: BlockRenderer.bodyColor,
+            .font: propertyFont, .foregroundColor: BlockRenderer.bodyColor,
             .paragraphStyle: paragraph,
         ]
         guard property.key.lowercased() == "tags" else {
