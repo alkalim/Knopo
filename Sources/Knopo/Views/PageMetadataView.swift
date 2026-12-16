@@ -1,7 +1,7 @@
 import SwiftUI
 import KnopoCore
 
-/// Page properties share the outline's rendered and source-editing presentation.
+/// Page properties share a label column. The active row edits its full source.
 struct PageMetadataView: View {
     @EnvironmentObject var app: AppState
     @EnvironmentObject var nav: Navigator
@@ -10,40 +10,46 @@ struct PageMetadataView: View {
     let addRequest: UUID?
     var onRequestHandled: () -> Void = {}
     @State private var hovered: Int?
+    @State private var stacked = false
     @FocusState private var focusedProperty: Int?
 
     var body: some View {
         let _ = app.dataVersion
         let document = app.document(for: pageName)
-        let rows = Self.rows(in: document)
-        VStack(alignment: .leading, spacing: 0) {
+        let (rows, propertyCount, keyWidth) = Self.metadata(in: document)
+        let twoColumnWidth = keyWidth + Self.columnGap + 16 + BlockRenderer.baseFontSize * 8
+        VStack(alignment: .leading, spacing: stacked ? 6 : 3) {
             ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                 switch row {
                 case .property(let index, let property):
-                    if session.inserting, session.index == index { editor }
-                    propertyRow(property, index: index, source: document.preamble)
+                    let editing = session.index == index
+                    if editing { editor }
+                    if !editing || session.inserting {
+                        propertyRow(property, keyWidth: keyWidth, index: index, source: document.preamble)
+                    }
                 case .text(let source):
                     PagePreambleText(source: source)
+                        .padding(.leading, OutlineRowCell.gutterWidth)
                 }
             }
-            if let index = session.index, index >= document.preambleProperties.count {
+            if let index = session.index, index >= propertyCount {
                 editor
             }
         }
-        .padding(.leading, OutlineRowCell.gutterWidth)
-        .onChange(of: addRequest) { _, request in
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.bottom, propertyCount > 0 || session.index != nil ? 16 : 0)
+        .onGeometryChange(for: Bool.self) { geometry in
+            // Leave room for a short value and the edit button beside the key.
+            propertyCount > 0 && geometry.size.width < twoColumnWidth
+        } action: { stacked = $0 }
+        .onChange(of: addRequest, initial: true) { _, request in
             if request != nil {
-                begin(at: app.document(for: pageName).preambleProperties.count)
+                begin(at: propertyCount)
                 onRequestHandled()
             }
         }
         .onAppear {
-            if addRequest != nil {
-                begin(at: document.preambleProperties.count)
-                onRequestHandled()
-            } else {
-                session.restore(app: app, pageName: pageName)
-            }
+            if addRequest == nil { session.restore(app: app, pageName: pageName) }
         }
         .onChange(of: pageName) { _, name in
             session.leave()
@@ -52,35 +58,49 @@ struct PageMetadataView: View {
         .onDisappear { session.leave() }
     }
 
-    @ViewBuilder private func propertyRow(_ property: BlockProperty, index: Int, source: String) -> some View {
-        if !session.inserting, session.index == index {
-            editor
-        } else {
-            HStack(alignment: .center, spacing: 4) {
-                ResultBlockText(text: Self.render(property),
+    private static let columnGap: CGFloat = 16
+
+    private func propertyRow(
+        _ property: BlockProperty, keyWidth: CGFloat, index: Int, source: String
+    ) -> some View {
+        let edit = { begin(at: index, source: source) }
+        let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+                             : AnyLayout(HStackLayout(alignment: .top, spacing: 0))
+        return layout {
+            Text(verbatim: property.key)
+                .font(Font(BlockEditorTextView.editorFont))
+                .foregroundStyle(.secondary)
+                .frame(width: stacked ? nil : keyWidth, alignment: .leading)
+                .padding(.top, 1)
+                .padding(.trailing, stacked ? 0 : Self.columnGap)
+                .contentShape(Rectangle())
+                .onTapGesture(perform: edit)
+            HStack(alignment: .top, spacing: 4) {
+                ResultBlockText(text: Self.renderValue(property),
                                 onLink: { nav.openURL($0, inSidebar: $1) },
                                 fitsContent: true, verticalInset: 1,
-                                onClick: { _, _ in begin(at: index, source: source) })
-                Button { begin(at: index, source: source) } label: {
+                                onClick: { _, _ in edit() })
+                Button(action: edit) {
                     Image(systemName: "pencil").font(.caption)
+                        .frame(height: BlockRenderer.lineHeight(forSource: "") + 2)
                         .opacity(hovered == index || focusedProperty == index ? 0.65 : 0)
                 }
                 .buttonStyle(.plain)
                 .focused($focusedProperty, equals: index)
                 .accessibilityLabel("Edit Property")
             }
-            .contentShape(Rectangle())
-            .onHover { hovered = $0 ? index : nil }
-            .contextMenu {
-                Button("Edit Property") { begin(at: index, source: source) }
-                Button("Remove Property") {
-                    guard session.finish() else { return }
-                    var document = app.document(for: pageName)
-                    guard let target = session.resolve(index: index, source: source, current: document.preamble) else { return }
-                    let before = document.preamble
-                    guard document.setPreambleProperty(at: target, to: nil) else { return }
-                    app.commitPagePreamble(document.preamble, for: pageName, expected: before)
-                }
+        }
+        .contentShape(Rectangle())
+        .onHover { hovered = $0 ? index : nil }
+        .contextMenu {
+            Button("Edit Property", action: edit)
+            Button("Remove Property") {
+                guard session.finish() else { return }
+                var document = app.document(for: pageName)
+                guard let target = session.resolve(index: index, source: source, current: document.preamble) else { return }
+                let before = document.preamble
+                guard document.setPreambleProperty(at: target, to: nil) else { return }
+                app.commitPagePreamble(document.preamble, for: pageName, expected: before)
             }
         }
     }
@@ -130,7 +150,10 @@ struct PageMetadataView: View {
         case text(String)
     }
 
-    static func rows(in document: PageDocument) -> [Row] {
+    static func metadata(in document: PageDocument) -> (rows: [Row], propertyCount: Int, keyWidth: CGFloat) {
+        guard !document.preamble.isEmpty else { return ([], 0, 0) }
+        let font = BlockEditorTextView.editorFont
+        var widest: CGFloat = 0
         var rows: [Row] = []
         var text: [String] = []
         var index = 0
@@ -142,26 +165,35 @@ struct PageMetadataView: View {
         for line in document.preambleLines {
             if let property = line.property {
                 flush()
+                // Measure the edited key too so the other values stay put.
+                let width = (property.key as NSString).size(withAttributes: [.font: font]).width
+                widest = max(widest, width)
                 rows.append(.property(index, property))
                 index += 1
             } else { text.append(line.text) }
         }
         flush()
-        return rows
+        let keyWidth = min(font.pointSize * 8, max(font.pointSize * 3.5, ceil(widest)))
+        return (rows, index, keyWidth)
     }
 
-    static func render(_ property: BlockProperty) -> NSAttributedString {
-        let result = NSMutableAttributedString(string: "\(property.key): ", attributes: [
-            .font: BlockEditorTextView.editorFont, .foregroundColor: NSColor.tertiaryLabelColor,
-        ])
-        if property.key.lowercased() == "tags" {
-            let tags = PageTagValue.tokens(in: property.value)
-            let source = tags.map { "#[[\($0.name)]]" }.joined(separator: " ")
-            result.append(BlockRenderer.render(content: source, context: .init()))
-        } else {
-            result.append(NSAttributedString(string: property.value, attributes: [
-                .font: BlockEditorTextView.editorFont, .foregroundColor: NSColor.secondaryLabelColor,
-            ]))
+    static func renderValue(_ property: BlockProperty) -> NSAttributedString {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = BlockRenderer.lineSpacing
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: BlockEditorTextView.editorFont, .foregroundColor: BlockRenderer.bodyColor,
+            .paragraphStyle: paragraph,
+        ]
+        guard property.key.lowercased() == "tags" else {
+            return NSAttributedString(string: property.value, attributes: attributes)
+        }
+        let result = NSMutableAttributedString()
+        for tag in PageTagValue.tokens(in: property.value) {
+            if result.length > 0 {
+                result.append(NSAttributedString(string: "\u{2002}", attributes: attributes))
+            }
+            // Nonbreaking spaces keep the padding inside each clickable pill.
+            result.append(BlockRenderer.tag(tag.name, attributes: attributes, padding: "\u{A0}"))
         }
         return result
     }

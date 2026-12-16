@@ -362,38 +362,83 @@ import KnopoCore
         #expect(editor.bounds.height >= NSLayoutManager().defaultLineHeight(for: BlockEditorTextView.editorFont))
     }
 
-    @Test(arguments: [true, false])
-    func propertyClickKeepsTargetAfterNativeFocusCommit(inserting: Bool) async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("knopo-property-click-\(UUID())")
+    private func renderedViews(_ view: NSView) -> [RenderedTextView] {
+        ((view as? RenderedTextView).map { [$0] } ?? []) + view.subviews.flatMap(renderedViews)
+    }
+
+    private func withPropertyWindow(
+        _ preamble: String, width: CGFloat, zoom: CGFloat = 1,
+        _ body: (AppState, PagePropertyEditSession, NSWindow, NSView) async throws -> Void
+    ) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let app = AppState(store: try GraphStore(root: root))
         defer { app.shutdown() }
-        app.store.updatePage(PageDocument(name: "Test", preamble: "tags:: project\nstatus:: open\npriority:: high\n"))
+        let previousZoom = BlockRenderer.zoom
+        defer { BlockRenderer.zoom = previousZoom }
+        BlockRenderer.zoom = zoom
+        app.store.updatePage(PageDocument(name: "Test", preamble: preamble))
         let session = PagePropertyEditSession()
         let host = NSHostingView(rootView: PageMetadataView(pageName: "Test", session: session, addRequest: nil)
             .environmentObject(app).environmentObject(Navigator(app: app)))
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 300),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 300),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = host
         defer { session.leave(); window.contentView = nil }
-        session.begin(app: app, pageName: "Test", index: inserting ? 1 : 0, inserting: inserting)
-        for _ in 0..<10 {
+        try await body(app, session, window, host)
+    }
+
+    @Test func zoomedPropertyLabelOpensEditorWithoutShiftingOtherValues() async throws {
+        let preamble = "description:: notes\nstatus:: open\n"
+        try await withPropertyWindow(preamble, width: 600, zoom: 2) { _, session, window, host in
+            window.orderFront(nil)
+            defer { window.orderOut(nil) }
             window.layoutIfNeeded()
-            try await Task.sleep(for: .milliseconds(10))
+            try await Task.sleep(for: .milliseconds(50))
+            let value = try #require(renderedViews(host).first { $0.string == "notes" })
+            let x = value.convert(.zero, to: host).x
+            let width = ("description" as NSString).size(withAttributes: [.font: BlockEditorTextView.editorFont]).width
+            #expect(x >= width)
+            // The space between the key and its value is part of the edit target.
+            let point = value.convert(NSPoint(x: -8, y: value.bounds.midY), to: nil)
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let event = try #require(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+                window.sendEvent(event)
+            }
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(session.text == "description:: notes")
+            let other = try #require(renderedViews(host).first { $0.string == "open" })
+            #expect(other.convert(.zero, to: host).x == x)
         }
-        func renderedViews(_ view: NSView) -> [RenderedTextView] {
-            ((view as? RenderedTextView).map { [$0] } ?? []) + view.subviews.flatMap(renderedViews)
+    }
+
+    @Test(arguments: [true, false], [true, false])
+    func propertyClickKeepsTargetAfterNativeFocusCommit(inserting: Bool, compact: Bool) async throws {
+        let preamble = "tags:: project\nstatus:: open\npriority:: high\n"
+        try await withPropertyWindow(preamble, width: compact ? 110 : 600) { app, session, window, host in
+            session.begin(app: app, pageName: "Test", index: inserting ? 1 : 0, inserting: inserting)
+            for _ in 0..<10 {
+                window.layoutIfNeeded()
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let values = renderedViews(host)
+            let target = try #require(values.first { $0.string == "open" })
+            let priority = try #require(values.first { $0.string == "high" })
+            let valueX = target.convert(.zero, to: host).x
+            #expect(valueX == priority.convert(.zero, to: host).x)
+            #expect(compact ? valueX == 0 : valueX > 0)
+            let editor = try #require(window.firstResponder as? PagePropertyTextView)
+            editor.insertText(inserting ? "owner:: Alex" : "",
+                              replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+            // AppKit resigns the old editor before delivering the target's click.
+            #expect(window.makeFirstResponder(target))
+            #expect(session.index == nil)
+            target.onFocusRequest(0)
+            #expect(session.text == "status:: open")
+            #expect(session.index == (inserting ? 2 : 0))
         }
-        let target = try #require(renderedViews(host).first { $0.string == "status: open" })
-        let editor = try #require(window.firstResponder as? PagePropertyTextView)
-        editor.insertText(inserting ? "owner:: Alex" : "",
-                          replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
-        // AppKit resigns the old editor before delivering the target's click.
-        #expect(window.makeFirstResponder(target))
-        #expect(session.index == nil)
-        target.onFocusRequest(0)
-        #expect(session.text == "status:: open")
-        #expect(session.index == (inserting ? 2 : 0))
     }
 
     @Test func restoredDraftDoesNotTakeFocusOrCloseAnotherEdit() async throws {
@@ -454,10 +499,17 @@ import KnopoCore
         #expect(BlockRenderer.render(content: source, context: .init()).string == source)
     }
 
+    @Test func pageTagsUseTheSameLineHeightAsPlainValues() {
+        let tags = PageMetadataView.renderValue(BlockProperty(key: "tags", value: "project"))
+        let plain = PageMetadataView.renderValue(BlockProperty(key: "type", value: "project"))
+        #expect(OutlineRowCell.textHeight(for: tags, contentWidth: 400)
+                == OutlineRowCell.textHeight(for: plain, contentWidth: 400))
+    }
+
     @Test func preambleKeepsFencesAndTagsMatchBlockDisplay() throws {
         let source = "Introduction\n\n```markdown\n# Example\nstatus:: code\n```"
         let document = PageDocument(name: "Test", preamble: "tags:: Project Alpha, [[Team A]]\n" + source)
-        let rows = PageMetadataView.rows(in: document)
+        let rows = PageMetadataView.metadata(in: document).rows
         #expect(rows.count == 2)
         guard case .text(let text) = rows.last else { Issue.record("Expected grouped preamble text"); return }
         #expect(text == source)
@@ -466,10 +518,15 @@ import KnopoCore
         #expect(location != NSNotFound)
         let font = try #require(rendered.attribute(.font, at: location, effectiveRange: nil) as? NSFont)
         #expect(font.pointSize != BlockRenderer.headingFont(level: 1).pointSize)
-        let tags = PageMetadataView.render(try #require(document.preambleProperties.first))
+        let tags = PageMetadataView.renderValue(try #require(document.preambleProperties.first))
         let blockTags = BlockRenderer.render(content: "#[[Project Alpha]] #[[Team A]]", context: .init())
-        #expect(tags.string == "tags: " + blockTags.string)
-        #expect(tags.string.contains("#project alpha"))
+        #expect(tags.string.split(whereSeparator: \.isWhitespace) == blockTags.string.split(whereSeparator: \.isWhitespace))
+        for name in ["project alpha", "team a"] {
+            let range = (tags.string as NSString).range(of: "#\(name)")
+            try #require(range.location != NSNotFound)
+            #expect(tags.attribute(.link, at: range.location, effectiveRange: nil) as? URL == KnopoURL.tag(name))
+            #expect(tags.attribute(BlockRenderer.tagKey, at: range.location, effectiveRange: nil) as? Bool == true)
+        }
         #expect(document.preamble.hasPrefix("tags:: Project Alpha, [[Team A]]"))
     }
 

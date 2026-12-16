@@ -212,6 +212,15 @@ enum BlockRenderer {
     static let inlineCodeKey = NSAttributedString.Key("knopoInlineCode")
     /// Marks a tag for `RenderedTextView` to draw a background at the run's line height.
     static let tagKey = NSAttributedString.Key("knopoTag")
+
+    static func tag(_ name: String, attributes: [NSAttributedString.Key: Any], padding: String = "") -> NSAttributedString {
+        var attributes = attributes
+        attributes[.link] = KnopoURL.tag(name)
+        attributes[.foregroundColor] = tagColor
+        attributes[tagKey] = true
+        return NSAttributedString(string: "\(padding)#\(name)\(padding)", attributes: attributes)
+    }
+
     /// Ordinal of an image token within one top-level block render. Attached to
     /// the object-replacement character so the row view can rewrite its source.
     static let imageIndexKey = NSAttributedString.Key("knopoImageIndex")
@@ -1097,12 +1106,7 @@ enum BlockRenderer {
                     out.append(NSAttributedString(string: "#\(name)", attributes: attrs()))
                     break
                 }
-                // `RenderedTextView` limits the tag background to the text height even beside a tall image.
-                out.append(NSAttributedString(string: "#\(name)", attributes: attrs([
-                    .link: KnopoURL.tag(name),
-                    .foregroundColor: BlockRenderer.tagColor,
-                    BlockRenderer.tagKey: true,
-                ])))
+                out.append(tag(name, attributes: attrs()))
             case .embed(let target):
                 // Show the read-only embed while the host block is unfocused (§7.6).
                 if let rendered = context.resolveEmbed(target) {
