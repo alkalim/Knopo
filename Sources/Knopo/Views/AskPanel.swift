@@ -13,7 +13,8 @@ struct AskPanel: View {
     @State private var answer: GroundedAnswer?
     @State private var errorMessage: String?
     @State private var asking = false
-    @State private var phase = AskPhase.retrieving
+    @State private var phase = AskPhase.planning
+    @State private var journalRange: ClosedRange<JournalDate>?
     @State private var answerTask: Task<Void, Never>?
     @FocusState private var questionFocused: Bool
 
@@ -53,13 +54,29 @@ struct AskPanel: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
+            if let journalRange {
+                let start = app.displayTitle(for: journalRange.lowerBound.pageName)
+                let end = app.displayTitle(for: journalRange.upperBound.pageName)
+                let dates = journalRange.lowerBound == journalRange.upperBound ? start : "\(start) – \(end)"
+                Text("Journals only · \(dates)")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
             if asking {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text(phase == .retrieving
-                        ? "Reading relevant notes…"
-                        : "Writing an answer from them…")
-                        .font(.callout).foregroundStyle(.secondary)
+                    Group {
+                        switch phase {
+                        case .planning: Text("Understanding your question…")
+                        case .retrieving: Text("Reading relevant notes…")
+                        case .writing, .batch: Text("Writing an answer from them…")
+                        }
+                    }
+                    .font(.callout).foregroundStyle(.secondary)
+                    if case .batch(let index, let total) = phase {
+                        Text(verbatim: "\(index)/\(total)")
+                            .monospacedDigit().foregroundStyle(.secondary)
+                    }
                 }
             } else if let errorMessage {
                 Text(errorMessage)
@@ -68,14 +85,18 @@ struct AskPanel: View {
                 Divider()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
-                        if answer.presentation == .retrievedNotes {
+                        if answer.presentation != .generated {
+                            if answer.presentation == .matchingNotes {
+                                Text("I couldn’t verify an answer. These notes matched your search.")
+                                    .font(.callout).foregroundStyle(.secondary)
+                            }
                             ForEach(answer.claims) { claim in
                                 if let citation = claim.citations.first {
                                     Button {
                                         open(citation.source)
                                     } label: {
                                         VStack(alignment: .leading, spacing: 3) {
-                                            Text(citation.source.pageDisplayName)
+                                            Text(app.displayTitle(for: citation.source.pageDisplayName))
                                                 .font(.caption.weight(.semibold))
                                                 .foregroundStyle(.secondary)
                                             Text(claim.text)
@@ -100,7 +121,7 @@ struct AskPanel: View {
                                         Button {
                                             open(citation.source)
                                         } label: {
-                                            Text("[\(index + 1)] \(citation.source.pageDisplayName): “\(citation.quote)”")
+                                            Text(verbatim: "[\(index + 1)] \(app.displayTitle(for: citation.source.pageDisplayName)): “\(citation.quote)”")
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                                 .lineLimit(2)
@@ -154,12 +175,16 @@ struct AskPanel: View {
         let submitted = question.trimmingCharacters(in: .whitespacesAndNewlines)
         answerTask?.cancel()
         asking = true
-        phase = .retrieving
+        phase = .planning
+        journalRange = nil
         answer = nil
         errorMessage = nil
         answerTask = Task { @MainActor in
             do {
-                let result = try await app.answerNotesQuestion(submitted) { phase = $0 }
+                let result = try await app.answerNotesQuestion(submitted) { update in
+                    phase = update
+                    if case .retrieving(let range) = update { journalRange = range }
+                }
                 guard !Task.isCancelled else { return }
                 answer = result
             } catch {

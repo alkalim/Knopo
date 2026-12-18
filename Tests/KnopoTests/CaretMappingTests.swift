@@ -10,8 +10,15 @@ import KnopoCore
 @MainActor
 @Suite struct CaretMappingTests {
 
+    /// The date-ref test below asserts on rendered English, so both the format
+    /// and the locale are pinned: `.default` is a semantic style now, and would
+    /// otherwise follow whatever region the machine is set to.
     private func render(_ content: String) -> NSAttributedString {
-        BlockRenderer.render(content: content, context: BlockRenderer.Context())
+        BlockRenderer.render(
+            content: content,
+            context: BlockRenderer.Context(
+                journalDateFormat: JournalDateFormat(rawValue: "MMM d{ordinal}, yyyy"),
+                journalLocale: Locale(identifier: "en_US")))
     }
 
     /// Source offset for the rendered index of `needle`'s first character.
@@ -21,6 +28,18 @@ import KnopoCore
         try #require(range.location != NSNotFound)
         return try #require(OutlineEditorController.sourceOffset(
             inRendered: rendered, at: range.location))
+    }
+
+    @Test func multiBacktickCodeMapsInsideItsPadding() throws {
+        let source = "Use `` a ` b ``"
+        #expect(try mappedOffset(of: "b", in: source) == (source as NSString).range(of: "b").location)
+    }
+
+    @Test func angleEmailLinksOpenTheWrittenAddress() throws {
+        let rendered = render("<a#b@example.com>")
+        #expect(rendered.string == "a#b@example.com")
+        let url = try #require(rendered.attribute(.link, at: 0, effectiveRange: nil) as? URL)
+        #expect(url.absoluteString == "mailto:a%23b@example.com")
     }
 
     @Test func plainTextMapsOneToOne() throws {
@@ -67,6 +86,14 @@ import KnopoCore
             == ("TODO buy milk" as NSString).range(of: "milk").location)
         #expect(try mappedOffset(of: "Title", in: "### A Title here")
             == ("### A Title here" as NSString).range(of: "Title").location)
+    }
+
+    @Test func headingContinuationKeepsSourceOffsets() throws {
+        let content = "# A **heading** 👩🏽‍💻\nBody with **bold** text and `code`"
+        for word in ["Body", "bold", "code"] {
+            #expect(try mappedOffset(of: word, in: content)
+                == (content as NSString).range(of: word).location)
+        }
     }
 
     /// A tag renders with its `#`, and a click inside it maps to the token.

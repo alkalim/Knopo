@@ -15,19 +15,23 @@ public enum OutlineOps {
     }
 
     /// Flattens the forest for display. When `zoomRoot` is set, that block
-    /// becomes the temporary page root (its subtree only, itself at depth -1
-    /// shown as the zoom header by the UI; rows start at its children).
+    /// becomes the temporary page root: its own row first at depth 0, then its
+    /// subtree. Its children show even when it is collapsed.
     public static func visibleRows(
         in blocks: [Block], zoomRoot: UUID? = nil
     ) -> [VisibleRow] {
         var scope: [Block] = blocks
         var basePath: [Int] = []
+        var baseDepth = 0
+        var rows: [VisibleRow] = []
         if let zoomRoot, let path = blocks.path(to: zoomRoot),
            let root = blocks.block(at: path) {
+            rows.append(VisibleRow(block: root, depth: 0, path: path,
+                                   hasChildren: !root.children.isEmpty))
             scope = root.children
             basePath = path
+            baseDepth = 1
         }
-        var rows: [VisibleRow] = []
         func walk(_ list: [Block], depth: Int, prefix: [Int]) {
             for (i, block) in list.enumerated() {
                 let path = prefix + [i]
@@ -40,8 +44,50 @@ public enum OutlineOps {
                 }
             }
         }
-        walk(scope, depth: 0, prefix: basePath)
+        walk(scope, depth: baseDepth, prefix: basePath)
         return rows
+    }
+
+    /// Whether an edit made in a zoomed view keeps to its subtree. The root must
+    /// stay where it is. A block from the subtree, or a new block, must not end
+    /// up elsewhere on the page, or it would vanish from the view. Deleting a
+    /// block is fine.
+    public static func keepsZoomScope(before: [Block], after: [Block], root: UUID) -> Bool {
+        guard let rootPath = before.path(to: root), after.path(to: root) == rootPath,
+              let oldRoot = before.block(at: rootPath),
+              let newRoot = after.block(at: rootPath) else { return false }
+        func ids(_ list: [Block]) -> Set<UUID> {
+            Set(list.flatMap { [$0.id] + ids($0.children) })
+        }
+        let oldInside = ids(oldRoot.children)
+        let newInside = ids(newRoot.children)
+        let oldAll = ids(before)
+        for id in ids(after) where id != root && !newInside.contains(id) {
+            if oldInside.contains(id) || !oldAll.contains(id) { return false }
+        }
+        return true
+    }
+
+    /// Enter in a zoomed view's root. Splits like `split`, but the new block is
+    /// always the root's first child, so it stays in the view. At the very start
+    /// of the root the root keeps its text and the new child is empty.
+    /// Returns the new block's id.
+    public static func splitZoomRoot(
+        _ path: [Int], at offset: Int, in blocks: inout [Block]
+    ) -> UUID? {
+        guard let block = blocks.block(at: path) else { return nil }
+        let content = block.content
+        let idx = content.index(content.startIndex, offsetBy: min(max(offset, 0), content.count))
+        let head = String(content[..<idx])
+        let tail = String(content[idx...])
+        var new = Block(content: head.isEmpty ? "" : tail)
+        new.setNumbered(block.children.first?.isNumbered == true)
+        blocks.update(at: path) {
+            if !head.isEmpty { $0.content = head }
+            $0.children.insert(new, at: 0)
+            $0.collapsed = false
+        }
+        return new.id
     }
 
     /// Inserts a new empty block as the next sibling (Enter). If the reference
@@ -51,7 +97,11 @@ public enum OutlineOps {
     public static func insertBlockAfter(
         _ path: [Int], in blocks: inout [Block], content: String = ""
     ) -> UUID {
-        let new = Block(content: content)
+        var new = Block(content: content)
+        if let block = blocks.block(at: path) {
+            let child = !block.children.isEmpty && !block.collapsed
+            new.setNumbered(child ? block.children.first?.isNumbered == true : block.isNumbered)
+        }
         if let block = blocks.block(at: path), !block.children.isEmpty, !block.collapsed {
             blocks.update(at: path) { $0.children.insert(new, at: 0) }
         } else {
@@ -298,12 +348,15 @@ public enum OutlineOps {
         // block (head and tail both empty) falls through to make a sibling
         // below, preserving "Enter on a blank line adds another below".
         if head.isEmpty, !tail.isEmpty {
-            let new = Block(content: "")
+            var new = Block(content: "")
+            new.setNumbered(block.isNumbered)
             blocks.insert(new, at: path)
             return block.id // cursor stays at the start of the (unchanged) block
         }
         blocks.update(at: path) { $0.content = head }
-        let new = Block(content: tail)
+        var new = Block(content: tail)
+        let child = !block.children.isEmpty && !block.collapsed
+        new.setNumbered(child ? block.children.first?.isNumbered == true : block.isNumbered)
         if let b = blocks.block(at: path), !b.children.isEmpty, !b.collapsed {
             blocks.update(at: path) { $0.children.insert(new, at: 0) }
         } else {
@@ -337,33 +390,100 @@ public enum OutlineOps {
 
     /// Markdown (with indentation) for a copied subtree.
     public static func copyMarkdown(_ block: Block) -> String {
+        copyMarkdown([block])
+    }
+
+    /// One writer serves subtree copies and the forest built from selected rows.
+    public static func copyMarkdown(_ blocks: [Block]) -> String {
         var out = ""
-        func walk(_ b: Block, depth: Int) {
-            let indent = String(repeating: "  ", count: depth)
-            let lines = b.content.isEmpty ? [""] : b.content.components(separatedBy: "\n")
-            out += indent + "- " + lines[0] + "\n"
-            for line in lines.dropFirst() {
-                out += indent + "  " + line + "\n"
+        func walk(_ siblings: [Block], indent: String) {
+            var ordinal = 0
+            for b in siblings {
+                ordinal = b.isNumbered ? ordinal + 1 : 0
+                let lines = b.content.isEmpty ? [""] : b.content.components(separatedBy: "\n")
+                // A dash bullet and dash-only text can form a thematic break on the clipboard.
+                let bullet = BlockKind.isHorizontalRule("- " + lines[0]) ? "+ " : "- "
+                let marker = b.isNumbered ? "\(ordinal). " : bullet
+                let continuation = indent + String(repeating: " ", count: marker.count)
+                out += indent + marker + lines[0] + "\n"
+                var fence = CodeFence(lines[0])
+                for line in lines.dropFirst() {
+                    let text = CodeFence.consume(line, active: &fence) ? line : PageParser.escapeClipboardMarker(line)
+                    out += continuation + text + "\n"
+                }
+                walk(b.children, indent: continuation)
             }
-            for child in b.children { walk(child, depth: depth + 1) }
         }
-        walk(block, depth: 0)
+        walk(blocks, indent: "")
         return out
     }
 
     /// Splits pasted multi-line Markdown into blocks: by list structure when
     /// bullet markers are present, else one block per non-empty line.
+    /// Leading text also becomes blocks, keeping code fences together.
     public static func blocksFromPasted(_ text: String) -> [Block] {
-        if text.contains("\n- ") || text.hasPrefix("- ") {
-            var parsed = PageParser.parse(text)
-            invalidateAll(&parsed.blocks)
-            return parsed.blocks
+        clipboardOutline(text).blocks
+    }
+
+    private static func clipboardOutline(_ text: String) -> ParsedPage {
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        var parsed = PageParser.parse(normalized, plainLinesAsBlocks: true)
+        invalidateAll(&parsed.blocks)
+        return parsed
+    }
+
+    /// Fills an empty placeholder without losing its identity or hidden metadata.
+    public static func paste(
+        _ text: String, at path: [Int], focusedSourceIsEmpty: Bool,
+        zoomRoot: UUID? = nil, in blocks: inout [Block]
+    ) -> UUID? {
+        guard let current = blocks.block(at: path) else { return nil }
+        let clipboard = clipboardOutline(text)
+        var incoming = clipboard.blocks
+        guard !incoming.isEmpty else { return nil }
+        let isZoom = current.id == zoomRoot
+        let fill = focusedSourceIsEmpty && current.editableSource.isEmpty && current.content.isEmpty
+            && (isZoom || current.children.isEmpty)
+        if fill, current.isNumbered {
+            for i in incoming.indices where clipboard.rootMarkers[i] == .plain {
+                // An explicit property takes precedence over implicit continuation.
+                if incoming[i].numberingProperties.isEmpty { incoming[i].setNumbered(true) }
+            }
         }
-        return text
-            .components(separatedBy: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-            .map { Block(content: $0) }
+        var focus = incoming.last!.id
+        if fill {
+            let first = incoming.removeFirst()
+            if incoming.isEmpty { focus = current.id }
+            blocks.update(at: path) { block in
+                block.content = first.content
+                let userProps = first.properties.filter { !Block.numberingPropertyKeys.contains($0.key) }
+                let keys = Set(userProps.map(\.key))
+                block.properties.removeAll { keys.contains($0.key) }
+                block.properties += userProps
+                if clipboard.rootMarkers[0] == .bullet && first.numberingProperties.isEmpty {
+                    block.setNumbered(false)
+                } else if !first.numberingProperties.isEmpty {
+                    if !first.isNumbered || !block.isNumbered {
+                        block.properties.removeAll { Block.numberingPropertyKeys.contains($0.key) }
+                        block.properties += first.numberingProperties
+                    }
+                }
+                block.children.insert(contentsOf: first.children, at: 0)
+            }
+        }
+        if isZoom {
+            let offset = fill ? (clipboard.blocks.first?.children.count ?? 0) : 0
+            blocks.update(at: path) { $0.children.insert(contentsOf: incoming, at: offset) }
+        } else {
+            var insertion = path
+            insertion[insertion.count - 1] += 1
+            for block in incoming {
+                blocks.insert(block, at: insertion)
+                insertion[insertion.count - 1] += 1
+            }
+        }
+        return focus
     }
 
     private static func invalidateAll(_ blocks: inout [Block]) {

@@ -4,26 +4,33 @@ import Testing
 
 @Suite struct SemanticIndexTests {
 
-    /// The embedding model is chosen from a sample of the graph's own prose, so
-    /// the sample has to be spread across pages: taken from the first rows, one
-    /// long English page could decide the model for a Russian graph.
-    @Test func languageSampleSpreadsAcrossPages() throws {
+    @Test func pendingEmbeddingsResumeAcrossPages() throws {
         let cache = try CacheDB()
-        for pageIndex in 0..<40 {
-            let text = pageIndex == 0
-                ? "A long English page that would otherwise dominate the sample entirely."
-                : "Это заметка на русском языке про индексирование и поиск."
-            try cache.indexPage(PageDocument(
-                name: "Page \(pageIndex)",
-                blocks: (0..<10).map { Block(content: "\(text) \($0)") },
-                isJournal: false, fileExists: true), stamp: nil)
-        }
-        let sample = try cache.languageSampleText(characterLimit: 2_000)
-        expectFalse(sample.isEmpty)
-        // Both pages contribute, and the majority language dominates the sample.
-        let russianLines = sample.split(separator: "\n").filter { $0.contains("русском") }
-        let englishLines = sample.split(separator: "\n").filter { $0.contains("English") }
-        expectTrue(russianLines.count > englishLines.count)
+        let first = Block(content: "One")
+        let second = Block(content: "Two")
+        try cache.indexPage(PageDocument(name: "Z", blocks: [first]), stamp: nil)
+        try cache.indexPage(PageDocument(name: "A", blocks: [second]), stamp: nil)
+        let batch = try cache.pendingEmbeddingInputs(modelID: model, limit: 1)
+        expectEqual(batch.map(\.blockID), [first.id])
+        let next = try cache.pendingEmbeddingInputs(modelID: model, after: first.id)
+        expectEqual(next.map(\.blockID), [second.id])
+        try cache.removePage(key: "z")
+        expectEqual(try cache.pendingEmbeddingInputs(modelID: model, after: first.id), next)
+    }
+
+    @Test func modelSwitchRebuildsOldVectorsAndSkippedBlocksOnly() throws {
+        let cache = try CacheDB()
+        let blocks = ["Old", "Skipped", "Current"].map { Block(content: $0) }
+        try cache.indexPage(PageDocument(name: "Notes", blocks: blocks), stamp: nil)
+        let inputs = try cache.pendingEmbeddingInputs(modelID: "new")
+        try cache.storeEmbedding([1, 0], for: inputs[0], modelID: "old")
+        try cache.skipEmbedding(inputs[1], modelID: "old")
+        try cache.storeEmbedding([0, 1], for: inputs[2], modelID: "new")
+
+        expectEqual(try cache.pendingEmbeddingInputs(modelID: "new"), Array(inputs.prefix(2)))
+        expectEqual(try cache.embeddingIndexStatus(modelID: "new").completed, 1)
+        let hits = try cache.semanticSearch(vector: [1, 0], modelID: "new")
+        expectEqual(hits.map(\.hit.blockID), [blocks[2].id])
     }
 
     /// The scan keeps a running top-N instead of sorting every stored vector, so
@@ -58,7 +65,7 @@ import Testing
 
     @Test func reciprocalRankFusionCombinesListsWithoutDuplicates() {
         let fused = SemanticRanker.fuse(
-            lexical: ["lexical", "both"], semantic: ["semantic", "both"], limit: 3)
+            rankedLists: [(["lexical", "both"], 1), (["semantic", "both"], 1.25)], limit: 3)
         expectEqual(fused.first, "both")
         expectEqual(Set(fused), Set(["lexical", "semantic", "both"]))
 
@@ -164,6 +171,7 @@ import Testing
         changed.content = "A changed decision about the local index"
         try cache.indexPage(PageDocument(name: "Design", blocks: [changed]), stamp: nil)
         expectEqual(try cache.pendingEmbeddingInputs(modelID: model).map(\.blockID), [reparsed.id])
+        expectTrue(try cache.semanticSearch(vector: [1, 0, 0], modelID: model).isEmpty)
     }
 
     @Test func semanticSearchDecodesVectorsAndExcludesCurrentPage() throws {
@@ -185,7 +193,7 @@ import Testing
         expectEqual(excluded.map(\.hit.blockID), [far.id])
     }
 
-    @Test func fusedRetrievalIncludesMeaningMatchWithoutSharedWords() throws {
+    @Test func retrievalIncludesMeaningMatchWithoutSharedWords() throws {
         let lexical = Block(content: "database format details")
         let semantic = Block(content: "We chose one file per page")
         let cache = try CacheDB()
@@ -198,5 +206,221 @@ import Testing
         let hits = try cache.retrieve(
             "database", semanticVector: [1, 0], modelID: model, limit: 2)
         expectEqual(Set(hits.map(\.blockID)), Set([lexical.id, semantic.id]))
+    }
+
+    @Test func lexicalMatchesStayFirstWhenSemanticResultsArrive() throws {
+        let code = Block(content: "```swift\nlet uniqueSymbol = 42\n```")
+        let prose = Block(content: "A variable in the listing")
+        let cache = try CacheDB()
+        try cache.indexPage(PageDocument(name: "Code", blocks: [code, prose]), stamp: nil)
+        let input = try #require(cache.pendingEmbeddingInputs(modelID: model).first)
+        try cache.storeEmbedding([1, 0], for: input, modelID: model)
+        let hits = try cache.retrieve("uniqueSym", semanticVector: [1, 0], modelID: model)
+        expectEqual(hits.first?.blockID, code.id)
+        expectEqual(try cache.retrieve("uniqueSym", semanticVector: nil, modelID: nil).map(\.blockID), [code.id])
+        expectEqual(try cache.retrieve("uniqueSym", semanticVector: [1, 0], modelID: model, limit: 1)
+            .map(\.blockID), [code.id])
+        expectTrue(try cache.retrieve("other", semanticVector: [0.75, 0.66], modelID: model).isEmpty)
+    }
+
+    @Test func commonVectorComponentDoesNotCountAsEvidence() throws {
+        let cache = try CacheDB()
+        let blocks = [Block(content: "Weather"), Block(content: "Traffic")]
+        try cache.indexPage(PageDocument(name: "Today", blocks: blocks), stamp: nil)
+        let inputs = try cache.pendingEmbeddingInputs(modelID: model)
+        try cache.storeEmbedding([10, 1, 0], for: inputs[0], modelID: model)
+        try cache.storeEmbedding([10, -1, 0], for: inputs[1], modelID: model)
+        let query: [Float] = [10, 0, 1]
+        expectTrue(try cache.scanEmbeddings(vector: query, modelID: model, forEvidence: true).hits.isEmpty)
+        expectTrue(try cache.retrieveFocused(
+            phrases: ["volcanoes"], lexicalTerms: ["volcanoes"],
+            semanticVector: query, modelID: model).isEmpty)
+        expectEqual(try cache.scanEmbeddings(vector: [10, 1, 0], modelID: model, forEvidence: true).hits
+            .map(\.hit.blockID), [blocks[0].id])
+    }
+
+    @Test func editedBlockStopsMatchingBeforeBackfill() throws {
+        let cache = try CacheDB()
+        var block = Block(content: "Budget")
+        try cache.indexPage(PageDocument(name: "A", blocks: [block]), stamp: nil)
+        let input = try #require(cache.pendingEmbeddingInputs(modelID: model).first)
+        try cache.storeEmbedding([1, 0], for: input, modelID: model)
+        block.content = "```swift\nprint(0)\n```"
+        try cache.indexPage(PageDocument(name: "A", blocks: [block]), stamp: nil)
+        try cache.storeEmbedding([1, 0], for: input, modelID: model)
+        expectTrue(try cache.semanticSearch(vector: [1, 0], modelID: model).isEmpty)
+    }
+
+    @Test func evidenceSkipsFencedRelativesBeforeApplyingLimit() throws {
+        let note = Block(content: "Reason for the decision")
+        let anchor = Block(content: "Budget", children: [Block(content: "~~~\ncode\n~~~"), note])
+        let parent = Block(content: "```\ncode\n```", children: [anchor])
+        let cache = try CacheDB()
+        try cache.indexPage(PageDocument(name: "A", blocks: [parent]), stamp: nil)
+        expectEqual(try cache.contextBlocks(around: anchor.id, childLimit: 1).map(\.blockID), [note.id])
+    }
+
+    @Test func isolatedTermCannotAnswerUnrelatedQuestion() throws {
+        let cache = try CacheDB()
+        let blocks = [Block(content: "Train tickets"), Block(content: "We chose SQLite")]
+        try cache.indexPage(PageDocument(name: "A", blocks: blocks), stamp: nil)
+        expectTrue(try cache.retrieveFocused(
+            phrases: ["opera tickets"], lexicalTerms: ["opera", "tickets"],
+            semanticVector: nil, modelID: nil).isEmpty)
+        // FTS does not equate "choose" with "chose". A single shared name
+        // cannot establish evidence for the opposite decision.
+        expectTrue(try cache.retrieveFocused(
+            phrases: ["not choose SQLite"], lexicalTerms: ["choose", "SQLite"],
+            semanticVector: nil, modelID: nil).isEmpty)
+    }
+
+    @Test func exactMatchLeavesRoomForDistinctNeighbors() throws {
+        let cache = try CacheDB()
+        let blocks = ["Anomaly detection", "Outlier screening", "Outlier screening", "Weather", "Traffic"]
+            .map { Block(content: $0) }
+        try cache.indexPage(PageDocument(name: "A", blocks: blocks), stamp: nil)
+        let vectors: [[Float]] = [[1, 0], [0.85, 0.53], [0.85, 0.53], [0.73, 0.68], [0.72, 0.69]]
+        for (input, vector) in zip(try cache.pendingEmbeddingInputs(modelID: model), vectors) {
+            try cache.storeEmbedding(vector, for: input, modelID: model)
+        }
+        let hits = try cache.retrieve("anomaly detection", semanticVector: vectors[0], modelID: model)
+        expectEqual(hits.map(\.content), ["Anomaly detection", "Outlier screening"])
+    }
+
+    @Test func twoDistinctTermsCanSupplyEvidenceWithoutAModel() throws {
+        let cache = try CacheDB()
+        let note = Block(content: "Postgres migration planned for March")
+        let other = Block(content: "Downtime last week")
+        try cache.indexPage(PageDocument(name: "A", blocks: [note, other]), stamp: nil)
+        let hits = try cache.retrieveFocused(
+            phrases: ["postgres migration downtime"], lexicalTerms: ["postgres", "migration", "downtime"],
+            semanticVector: nil, modelID: nil)
+        expectEqual(hits.map(\.blockID), [note.id])
+    }
+
+    @Test func askFiltersJournalDatesBeforeRanking() throws {
+        let cache = try CacheDB()
+        let old = (0..<65).map { _ in Block(content: "Bird survey") }
+        try cache.indexPage(PageDocument(name: "2025-01-01", blocks: old, isJournal: true), stamp: nil)
+        try cache.indexPage(PageDocument(name: "Birds", blocks: [Block(content: "Bird survey")]), stamp: nil)
+        let recent = Block(content: "Bird survey near the marsh at sunrise")
+        try cache.indexPage(PageDocument(name: "2025-03-15", blocks: [recent], isJournal: true), stamp: nil)
+        let day = try #require(JournalDate(pageName: "2025-03-15"))
+        let hits = try cache.retrieveFocused(
+            phrases: ["bird survey"], lexicalTerms: ["bird", "survey"], semanticVector: nil, modelID: nil,
+            journalRange: day...day)
+        expectEqual(hits.map(\.blockID), [recent.id])
+    }
+
+    @Test func askDateRangeAlsoRestrictsSemanticMatches() throws {
+        let cache = try CacheDB()
+        let day = try #require(JournalDate(pageName: "2025-04-04"))
+        for offset in -1...1 {
+            let block = Block(content: "Observation \(offset)")
+            try cache.indexPage(PageDocument(name: day.adding(days: offset).pageName,
+                                             blocks: [block], isJournal: true), stamp: nil)
+            let input = try #require(cache.pendingEmbeddingInputs(modelID: model).first)
+            try cache.storeEmbedding(offset == 1 ? [10, -1] : [10, 1], for: input, modelID: model)
+        }
+        let hits = try cache.retrieveFocused(
+            phrases: [], lexicalTerms: [], semanticVector: [10, 1], modelID: model, journalRange: day...day)
+        expectEqual(hits.map(\.pageKey), [day.pageName])
+    }
+
+    @Test func fullReindexDropsVectorForEditedSurvivingID() throws {
+        let cache = try CacheDB()
+        var note = Block(content: "Old text")
+        try cache.indexPage(PageDocument(name: "A", blocks: [note]), stamp: nil)
+        let input = try #require(cache.pendingEmbeddingInputs(modelID: model).first)
+        try cache.storeEmbedding([1, 0], for: input, modelID: model)
+        note.content = "New text"
+        note.children = [Block(content: "New child")]
+        try cache.indexPage(PageDocument(name: "A", blocks: [note]), stamp: nil)
+        expectTrue(try cache.semanticSearch(vector: [1, 0], modelID: model).isEmpty)
+    }
+
+    @Test func otherModelsCannotCrowdOutTheDirectionSample() throws {
+        let cache = try CacheDB()
+        var blocks = (0..<256).map { Block(content: "Old \($0)") }
+        let first = Block(id: UUID(uuidString: "ffffffff-ffff-ffff-ffff-fffffffffffe")!, content: "Weather")
+        let second = Block(id: UUID(uuidString: "ffffffff-ffff-ffff-ffff-ffffffffffff")!, content: "Traffic")
+        blocks += [first, second]
+        try cache.indexPage(PageDocument(name: "A", blocks: blocks), stamp: nil)
+        let inputs = try cache.pendingEmbeddingInputs(modelID: model, limit: blocks.count)
+        for input in inputs.prefix(256) {
+            try cache.skipEmbedding(input, modelID: "old")
+        }
+        try cache.storeEmbedding([10, 1, 0], for: inputs[256], modelID: model)
+        try cache.storeEmbedding([10, -1, 0], for: inputs[257], modelID: model)
+        expectTrue(try cache.scanEmbeddings(vector: [10, 0, 1], modelID: model, forEvidence: true).hits.isEmpty)
+    }
+
+    @Test func relatedGroupsKeepBestPageFirstAndNestParentsBeforeChildren() throws {
+        let cache = try CacheDB()
+        let child = Block(content: "Closest")
+        let parent = Block(content: "Context", children: [child])
+        let other = Block(content: "Next closest")
+        try cache.indexPage(PageDocument(name: "Travel", blocks: [parent]), stamp: nil)
+        try cache.indexPage(PageDocument(name: "Agenda", blocks: [other]), stamp: nil)
+        let vectors: [UUID: [Float]] = [child.id: [1, 0], other.id: [1, 0.1], parent.id: [1, 0.2]]
+        for input in try cache.pendingEmbeddingInputs(modelID: model) {
+            try cache.storeEmbedding(try #require(vectors[input.blockID]), for: input, modelID: model)
+        }
+        let hits = try cache.semanticSearch(vector: [1, 0], modelID: model)
+        let groups = SemanticHit.referenceGroups(hits)
+        expectEqual(groups.map(\.key), ["Travel", "Agenda"])
+        expectEqual(groups.map { $0.value.map(\.blockID) }, [[parent.id, child.id], [other.id]])
+    }
+
+    @Test func relatedExcludesRepeatedSourceTextBeforeLimiting() throws {
+        let cache = try CacheDB()
+        let blocks = ["Template", "Template", "Neighbor", "Other"].map { Block(content: $0) }
+        try cache.indexPage(PageDocument(name: "A", blocks: blocks), stamp: nil)
+        let vectors: [[Float]] = [[10, 1, 0], [10, 1, 0], [10, 0.4, 0.9], [10, -1.4, -0.9]]
+        for (input, vector) in zip(try cache.pendingEmbeddingInputs(modelID: model), vectors) {
+            try cache.storeEmbedding(vector, for: input, modelID: model)
+        }
+        let hits = try cache.semanticSearch(
+            vector: vectors[0], modelID: model, limit: 1, excludingContent: "Template", minimumScore: 0.83)
+        expectEqual(hits.map(\.hit.blockID), [blocks[2].id])
+    }
+
+    @Test func fullTextResultsLeaveRoomForParaphrases() throws {
+        let cache = try CacheDB()
+        let literal = (0..<26).map { Block(content: "Bike \($0)") }
+        let other = Block(content: "Replace the bicycle chain")
+        try cache.indexPage(PageDocument(name: "Travel", blocks: literal + [other]), stamp: nil)
+        for input in try cache.pendingEmbeddingInputs(modelID: model) {
+            let vector: [Float] = input.blockID == other.id ? [0.85, 0.53] : [1, 0]
+            try cache.storeEmbedding(vector, for: input, modelID: model)
+        }
+        let hits = try cache.retrieve("bike", semanticVector: [1, 0], modelID: model)
+        expectEqual(Array(hits.prefix(20)), try cache.searchBlocks("bike", limit: 20))
+        expectEqual(hits.filter(\.isSemantic).map(\.blockID), [other.id])
+    }
+
+    @Test func similarlyWeakNeighborsDoNotFillSearch() throws {
+        let cache = try CacheDB()
+        let blocks = (0..<5).map { Block(content: "Note \($0)") }
+        try cache.indexPage(PageDocument(name: "Misc", blocks: blocks), stamp: nil)
+        for input in try cache.pendingEmbeddingInputs(modelID: model) {
+            try cache.storeEmbedding([0.8, 0.6], for: input, modelID: model)
+        }
+        expectTrue(try cache.retrieve("unknown", semanticVector: [1, 0], modelID: model).isEmpty)
+    }
+
+    @Test func marginalSimilarityNeedsMoreEvidenceInALargerGraph() throws {
+        let cache = try CacheDB()
+        let query: [Float] = [10, 0.26, 0.96]
+        for i in 0..<32 {
+            let block = Block(content: "Block \(i)")
+            try cache.indexPage(PageDocument(name: "Page \(i)", blocks: [block]), stamp: nil)
+            let input = try #require(cache.pendingEmbeddingInputs(modelID: model).first)
+            try cache.storeEmbedding([10, i.isMultiple(of: 2) ? 1 : -1, 0], for: input, modelID: model)
+            if i == 1 {
+                expectEqual(try cache.scanEmbeddings(vector: query, modelID: model, forEvidence: true).hits.count, 1)
+            }
+        }
+        expectTrue(try cache.scanEmbeddings(vector: query, modelID: model, forEvidence: true).hits.isEmpty)
     }
 }

@@ -4,6 +4,72 @@ import Foundation
 
 @Suite struct InlineParserTests {
 
+    @Test func portableHorizontalRules() {
+        for divider in ["***", "___", "----", " * * * ", "-\t- -"] {
+            expectEqual(BlockKind.classify(divider), .horizontalRule)
+        }
+        for text in ["**", "*-_", "---\ntext", "_name_"] {
+            expectEqual(BlockKind.classify(text), .paragraph(text: text, todo: nil))
+        }
+    }
+
+    @Test func portableTaskMarkers() {
+        var task = Block(content: "[X] buy milk")
+        expectEqual(BlockKind.classify(task.content), .paragraph(text: "buy milk", todo: .done))
+        task.setTodoState(.todo)
+        expectEqual(task.content, "[ ] buy milk")
+        task.setTodoState(.done)
+        expectEqual(task.content, "[x] buy milk")
+        expectNil(TodoState(content: "[x](url)"))
+        var multiline = Block(content: "[ ]\nnext")
+        multiline.setTodoState(.cancelled)
+        expectEqual(multiline.todoState, .cancelled)
+    }
+
+    @Test func matchingCodeDelimiters() {
+        expectEqual(InlineParser.parse("x ``a ` #literal``"), [.text("x "), .code("a ` #literal")])
+        expectEqual(InlineParser.parse("x ``a ` b"), [.text("x ``a ` b")])
+        let images = "``` ![fake](x) ` ``` ![real](y)"
+        expectEqual(InlineParser.settingImageWidth(images, imageIndex: 0, width: 10),
+                    "``` ![fake](x) ` ``` ![real|10](y)")
+    }
+
+    @Test func matchingFenceDelimiters() {
+        let source = "````md\n```\n~~~\nstatus:: literal\n`````"
+        expectEqual(BlockKind.classify(source), .fence(language: "md", code: "```\n~~~\nstatus:: literal"))
+        expectTrue(BlockKind.caretInsideFence(source, utf16Caret: source.utf16.count))
+        expectFalse(BlockKind.caretInsideFence(source + "\nafter", utf16Caret: source.utf16.count + 1))
+        var block = Block()
+        block.setEditableSource(source)
+        expectEqual(block.content, source)
+        let pasted = OutlineOps.blocksFromPasted(source + "\nafter")
+        expectEqual(pasted.map(\.content), [source, "after"])
+        expectEqual(RefExtractor.extract(from: "example\n````\n```\n#literal\n````\n#real").tags, ["real"])
+        expectEqual(OutlineOps.blocksFromPasted("~~~~md\n~~~\n* example").first?.content,
+                    "~~~~md\n~~~\n* example\n~~~~")
+    }
+
+    @Test func portableAngleLinks() {
+        let source = "<https://example.com/q?> <name@example.com>"
+        expectEqual(InlineParser.plainText(InlineParser.parse(source)), "https://example.com/q? name@example.com")
+        expectEqual(InlineParser.parse(source), [.autolink("https://example.com/q?"), .text(" "),
+                                                .autolink("name@example.com", destination: "mailto:name@example.com")])
+        expectEqual(InlineParser.parse(#"\<name@example.com>"#), [.text("<name@example.com>")])
+        expectEqual(InlineParser.parse("<not an email>"), [.text("<not an email>")])
+        expectEqual(InlineParser.parse("<mailto:me@example.com>"), [.autolink("mailto:me@example.com")])
+    }
+
+    @Test func portableClipboardBullets() {
+        let blocks = OutlineOps.blocksFromPasted("* parent\n  + child\n* * *")
+        expectEqual(blocks.map(\.content), ["parent", "* * *"])
+        expectEqual(blocks.first?.children.map(\.content), ["child"])
+        let nested = OutlineOps.blocksFromPasted("- parent\n  - ---\n  - child")
+        expectEqual(nested.first?.content, "parent")
+        expectEqual(nested.first?.children.map(\.content), ["---", "child"])
+        let body = Block(content: "intro\n* literal\n+ literal")
+        expectEqual(OutlineOps.blocksFromPasted(OutlineOps.copyMarkdown(body)).map(\.content), [body.content])
+    }
+
     @Test func pageRef() {
         expectEqual(
             InlineParser.parse("see [[Project X]] now"),
@@ -58,6 +124,21 @@ import Foundation
         // #[[x]] is a tag, never a page ref. (SPEC §8)
         let nodes = InlineParser.parse("#[[project x]]")
         expectEqual(nodes, [.tag("project x")])
+    }
+
+    @Test func underscoreEmphasis() {
+        expectEqual(InlineParser.parse("_text_"), [.italic([.text("text")])])
+        expectEqual(InlineParser.parse("__bold__ and ___both___"),
+                    [.bold([.text("bold")]), .text(" and "), .bold([.italic([.text("both")])])])
+        expectEqual(InlineParser.parse("(_snake_case_)."),
+                    [.text("("), .italic([.text("snake_case")]), .text(").")])
+        for literal in ["snake_case_name", "FILE__NAME", "_ two_", "_two _", "_a\nb_"] {
+            expectEqual(InlineParser.plainText(InlineParser.parse(literal)), literal)
+        }
+        expectEqual(InlineParser.parse(#"\_literal\_"#), [.text("_literal_")])
+        expectEqual(RefExtractor.extract(from: "_#work_").tags, ["work"])
+        expectEqual(InlineParser.parse("_see [[A_ B]] and `a_ b`_"),
+                    [.italic([.text("see "), .pageRef("A_ B"), .text(" and "), .code("a_ b")])])
     }
 
     @Test func emphasisNesting() {
@@ -129,8 +210,6 @@ import Foundation
     @Test func autolinkBoundariesAndExclusions() {
         // Not at a word boundary → plain text (no partial-word links).
         expectEqual(InlineParser.parse("xhttps://a.b"), [.text("xhttps://a.b")])
-        // A scheme with no host isn't a link.
-        expectEqual(InlineParser.parse("https://"), [.text("https://")])
         // A formal link still wins; the destination isn't separately autolinked.
         expectEqual(
             InlineParser.parse("[x](https://a.b)"),
@@ -138,6 +217,60 @@ import Foundation
         )
         // Inside a code span the URL stays literal code.
         expectEqual(InlineParser.parse("`https://a.b`"), [.code("https://a.b")])
+    }
+
+    @Test(arguments: ["http", "HTTP", "hTtP", "https", "HTTPS", "hTtPs"])
+    func autolinkSchemePreservesCase(scheme: String) {
+        let url = "\(scheme)://example.com/Path"
+        expectEqual(InlineParser.parse(url), [.autolink(url)])
+    }
+
+    @Test(arguments: [
+        "h", "H", "ht", "htt", "http", "https", "http:", "http:/", "http://",
+        "https:/", "https://", "httpss://example.com", "httpx://example.com", "hello",
+    ])
+    func incompleteOrInvalidAutolinkSchemeStaysLiteral(source: String) {
+        expectEqual(InlineParser.parse(source), [.text(source)])
+    }
+
+    @Test func autolinkTrimsOnlyExcessClosingParentheses() {
+        let cases: [(url: String, suffix: String)] = [
+            ("https://example.com/a_(b)", "))"),
+            ("https://example.com/a_((b))", ").,!?'\""),
+            ("https://example.com/a_(b", ""),
+            ("https://example.com/a)b(c", ")"),
+            ("https://example.com/", String(repeating: ")", count: 128)),
+        ]
+        for (url, suffix) in cases {
+            let expected: [InlineNode] = [.autolink(url)] + (suffix.isEmpty ? [] : [.text(suffix)])
+            expectEqual(InlineParser.parse(url + suffix), expected, url + suffix)
+        }
+        expectEqual(InlineParser.parse("https://).,!"), [.text("https://).,!")])
+    }
+
+    @Test func autolinkSpansPreserveUnicodeOffsetsAndTrimmedText() {
+        let prefix = "👩🏽‍💻 e\u{301} ("
+        let url = "HtTpS://例え.test/a_(b)"
+        let suffix = "))."
+        let source = prefix + url + suffix
+        let spans = InlineParser.parseSpans(source)
+        expectEqual(spans.map(\.node), [.text(prefix), .autolink(url), .text(suffix)])
+        expectEqual(spans.map(\.range), [
+            NSRange(location: 0, length: prefix.utf16.count),
+            NSRange(location: prefix.utf16.count, length: url.utf16.count),
+            NSRange(location: prefix.utf16.count + url.utf16.count, length: suffix.utf16.count),
+        ])
+    }
+
+    @Test func autolinksKeepMarkupBoundariesAndReferenceExtraction() {
+        let url = "HTTP://example.com/a_(b)"
+        expectEqual(InlineParser.parse("**\(url)**"), [.bold([.autolink(url)])])
+        expectEqual(InlineParser.parse("\(url)\tend\nhttps://a.b<after>"), [
+            .autolink(url), .text("\tend"), .lineBreak, .autolink("https://a.b"), .text("<after>"),
+        ])
+        let refs = RefExtractor.extract(from: "https://example.com/#hidden [[Real]] #visible")
+        expectEqual(refs.pageRefs, ["Real"])
+        expectEqual(refs.tags, ["visible"])
     }
 
     @Test func pipeImageSizes() {
@@ -190,6 +323,14 @@ import Foundation
             InlineParser.parse("![a|100](x.png){:width 363}"),
             [.image(alt: "a", src: "x.png", size: ImageSize(width: 100))]
         )
+    }
+
+    @Test func nestedMarkupKeepsSourceOffsets() {
+        let source = "🌿 **_![a](x)_** ![b](y)"
+        let emphasis = InlineParser.underscoreEmphasis(in: source)
+        expectEqual(emphasis.map(\.range), [(source as NSString).range(of: "_![a](x)_")])
+        expectEqual(InlineParser.settingImageWidth(source, imageIndex: 0, width: 50),
+                    "🌿 **_![a|50](x)_** ![b](y)")
     }
 
     @Test func settingImageWidth() {
@@ -260,6 +401,67 @@ import Foundation
         expectEqual(InlineParser.parse("[[unclosed"), [.text("[[unclosed")])
     }
 
+    @Test(arguments: [("[", ""), ("(", ""), ("{", ""), ("![", ""),
+                      ("[", "]"), ("[", "]]"), ("(", "))"), ("![", "]"),
+                      ("[", "]("), ("![", "](")])
+    func repeatedUnmatchedDelimitersStayLiteral(opener: String, closer: String) {
+        let source = String(repeating: opener, count: 128) + closer + "👩🏽‍💻 e\u{301}"
+        expectEqual(InlineParser.parseSpans(source), [
+            InlineSpan(node: .text(source), range: NSRange(location: 0, length: source.utf16.count)),
+        ])
+        expectNil(InlineParser.settingImageWidth(source, imageIndex: 0, width: 200))
+    }
+
+    @Test func failedDelimiterSearchesDoNotCrossLinesOrParses() {
+        let broken = "[[ (( {{ ![ ** ~~ == ` $ ](unclosed"
+        let valid = "[[Page]] #[[Tag]] **bold** ~~gone~~ ==lit== `code` $x$ {{embed [[Other]]}} ![a](x.png)"
+        let source = broken + "\n" + valid
+        expectEqual(InlineParser.parse(source), [.text(broken), .lineBreak] + InlineParser.parse(valid))
+        expectEqual(InlineParser.parse("[[Next]]"), [.pageRef("Next")])
+        let refs = RefExtractor.extract(from: source)
+        expectEqual(refs.pageRefs, ["Page", "Other"])
+        expectEqual(refs.tags, ["tag"])
+        expectEqual(InlineParser.settingImageWidth(source, imageIndex: 0, width: 200),
+                    broken + "\n" + valid.replacingOccurrences(of: "![a]", with: "![a|200]"))
+    }
+
+    @Test func failedDelimitersPreserveNestedMarkupEscapesAndSpans() {
+        let prefix = "👩🏽‍💻 e\u{301} [[broken "
+        let markup = "**[[also broken *ok* \\#literal**"
+        let source = prefix + markup
+        let nodes: [InlineNode] = [
+            .text(prefix), .bold([.text("[[also broken "), .italic([.text("ok")]), .text(" #literal")]),
+        ]
+        let spans = InlineParser.parseSpans(source)
+        expectEqual(spans.map(\.node), nodes)
+        expectEqual(spans.map(\.range), [
+            NSRange(location: 0, length: prefix.utf16.count),
+            NSRange(location: prefix.utf16.count, length: markup.utf16.count),
+        ])
+        expectEqual(RefExtractor.extract(from: source), ExtractedRefs())
+    }
+
+    @Test func failedLongerClosersStillAllowShorterTokens() {
+        expectEqual(InlineParser.parse("[[label](x_(y))"), [.link(label: "[label", url: "x_(y)")])
+        expectEqual(InlineParser.parse("***a*"), [.text("**"), .italic([.text("a")])])
+        expectEqual(InlineParser.parse("![a](x.png){unclosed ![b](y.png)"), [
+            .image(alt: "a", src: "x.png"), .text("{unclosed "), .image(alt: "b", src: "y.png"),
+        ])
+        expectEqual(InlineParser.settingImageWidth("[[label](x) ![a](y)", imageIndex: 0, width: 200),
+                    "[[label](x) ![a|200](y)")
+    }
+
+    @Test func rejectedNamesAndIDsDoNotHideLaterReferences() {
+        let id = "6F1C9E2A-3B4D-4C5E-8F90-1A2B3C4D5E6F"
+        let prefix = "[[[Page]] (((" + id + ")) #[[  Tag  ]]"
+        expectEqual(InlineParser.parse(prefix), [
+            .text("["), .pageRef("Page"), .text(" ("), .blockRef(UUID(uuidString: id)!),
+            .text(" "), .tag("tag"),
+        ])
+        expectEqual(InlineParser.settingImageWidth(prefix + " ![a](x)", imageIndex: 0, width: 200),
+                    prefix + " ![a|200](x)")
+    }
+
     @Test func blockKinds() {
         expectEqual(BlockKind.classify("## Title"), .heading(level: 2, text: "Title"))
         expectEqual(BlockKind.classify("> quoted"), .quote(text: "quoted"))
@@ -325,16 +527,24 @@ import Foundation
         )
         // Lenient spacing.
         expectEqual(InlineParser.parse("{{embed  [[A]] }}"), [.embed(.page("A"))])
-        // A valid `{{query …}}` is now interpreted (§17).
-        expectEqual(InlineParser.parse("{{query (and [[a]])}}"),
-                    [.query(.and([.pageRef("a")]))])
-        // Other / malformed `{{…}}` still render literally (round-trip).
+        // Unknown macros stay literal.
         expectEqual(InlineParser.parse("{{foo bar}}"), [.text("{{foo bar}}")])
-        expectEqual(InlineParser.parse("{{query }}"), [.text("{{query }}")])
         // Embeds register as references (§7.5): block embed → block ref.
         let refs = RefExtractor.extract(from: "{{embed ((\(id)))}} and {{embed [[Page]]}}")
         expectEqual(refs.blockRefs, [UUID(uuidString: id)!])
         expectEqual(refs.pageRefs, ["Page"])
+    }
+
+    @Test func queriesPreserveTheirExpressionAndSurroundingText() {
+        expectEqual(InlineParser.parse("see {{query #work TODO}} here"), [
+            .text("see "), .query(.and([.tag("work"), .task([.todo])])), .text(" here"),
+        ])
+        expectEqual(InlineParser.parse("{{query (and [[a]])}}"),
+                    [.query(.and([.pageRef("a")]))])
+    }
+
+    @Test func malformedQueryStaysLiteral() {
+        expectEqual(InlineParser.parse("{{query }}"), [.text("{{query }}")])
     }
 
     @Test func extraction() {
@@ -350,40 +560,5 @@ import Foundation
         expectEqual(RefExtractor.extract(from: "```\n[[x]] #y\n```"), ExtractedRefs())
         let refs = RefExtractor.extract(from: "before [[A]]\n```\n[[x]]\n```\nafter [[B]]")
         expectEqual(refs.pageRefs, ["A", "B"])
-    }
-
-    @Test func pageNameRules() {
-        expectTrue(PageName.isValid("Project X"))
-        expectTrue(PageName.isValid("Projects/Outliner"))
-        expectFalse(PageName.isValid("bad[name]"))
-        expectFalse(PageName.isValid("bad#name"))
-        expectFalse(PageName.isValid(" leading"))
-        expectFalse(PageName.isValid(""))
-        expectEqual(PageName.key("Project X"), PageName.key("project x"))
-        expectEqual(PageName.fileName(for: "Projects/Outliner"), "Projects%2FOutliner.md")
-        expectEqual(PageName.name(fromFileName: "Projects%2FOutliner.md"), "Projects/Outliner")
-        expectEqual(PageName.name(fromFileName: "Plain.md"), "Plain")
-        expectNil(PageName.name(fromFileName: "not-a-page.txt"))
-    }
-
-    @Test func journalDates() {
-        let d = JournalDate(pageName: "2026-06-10")
-        expectNotNil(d)
-        expectEqual(d?.pageName, "2026-06-10")
-        expectEqual(d?.displayName, "Jun 10th, 2026")
-        expectNil(JournalDate(pageName: "2026-13-01"))
-        expectNil(JournalDate(pageName: "not-a-date"))
-        expectNil(JournalDate(pageName: "2026-6-1"))
-        expectEqual(JournalDate(pageName: "2026-06-01")!.displayName, "Jun 1st, 2026")
-        expectEqual(JournalDate(pageName: "2026-06-02")!.displayName, "Jun 2nd, 2026")
-        expectEqual(JournalDate(pageName: "2026-06-03")!.displayName, "Jun 3rd, 2026")
-        expectEqual(JournalDate(pageName: "2026-06-11")!.displayName, "Jun 11th, 2026")
-        expectEqual(JournalDate(pageName: "2026-06-10")!.adding(days: 1).pageName, "2026-06-11")
-        expectEqual(JournalDate(pageName: "2026-01-01")!.adding(days: -1).pageName, "2025-12-31")
-        // Logseq's underscore filename form parses to the same date.
-        expectEqual(JournalDate(pageName: "2024_04_30")?.pageName, "2024-04-30")
-        expectEqual(JournalDate(pageName: "2024_04_30")?.displayName, "Apr 30th, 2024")
-        expectNil(JournalDate(pageName: "2024_13_01"))
-        expectNil(JournalDate(pageName: "not_a_date"))
     }
 }

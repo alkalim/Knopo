@@ -45,13 +45,21 @@ private enum CacheAIPerformanceLog {
 /// One row of backlink lookup: a block somewhere in the graph that references
 /// the page in question (SPEC §9.1).
 public struct BacklinkHit: Equatable, Sendable {
+    public var isPageResult: Bool { blockID == CacheDB.pageHitBlockID }
     public var blockID: UUID
     public var pageKey: String
     public var pageDisplayName: String
     public var content: String
 }
 
+/// One ancestor of a block, for a clickable breadcrumb.
+public struct BreadcrumbItem: Equatable, Sendable {
+    public var id: UUID
+    public var content: String
+}
+
 public struct SearchHit: Equatable, Sendable {
+    public var isSemantic = false
     public var blockID: UUID
     public var pageKey: String
     public var pageDisplayName: String
@@ -82,7 +90,7 @@ public struct PageListing: Equatable, Sendable {
 /// The rebuildable index in `.knopo/cache.db` (SPEC §4.1, §9.3, §17).
 ///
 /// Stores, per block: content, structure (parent/position/depth), page refs,
-/// block refs, tags, properties, TODO/DONE state, and the containing page's
+/// block refs, tags, properties, task state, and the containing page's
 /// name and journal date — the §17 index-completeness commitment. Deleting the
 /// file loses nothing but recents.
 /// Running top-N by score, so a scan of every stored vector keeps only the few
@@ -152,6 +160,7 @@ public final class CacheDB: @unchecked Sendable {
         /// rewriting them dirties three times the pages the text itself does.
         var facetDigest: Data
         var ftsRowID: Int64
+        var numbered: Bool
     }
 
     /// What a page's rows were last built from, so indexing it again can touch
@@ -179,6 +188,36 @@ public final class CacheDB: @unchecked Sendable {
     private var skeletons: [String: PageSkeleton] = [:]
     private var skeletonOrder: [String] = []
     private let skeletonLimit = 8
+    private let numberingLock = NSLock()
+    private var numberingSnapshots: [String: OutlineNumbering.Snapshot] = [:]
+    private var numberingOrder: [String] = []
+    private var numberingReads = 0
+
+    public var numberingReadCount: Int {
+        numberingLock.lock()
+        defer { numberingLock.unlock() }
+        return numberingReads
+    }
+
+    private func invalidateNumbering(_ key: String) {
+        numberingLock.lock()
+        defer { numberingLock.unlock() }
+        numberingSnapshots[key] = nil
+        numberingOrder.removeAll { $0 == key }
+    }
+
+    public func numberingSnapshot(onPageNamed name: String) throws -> OutlineNumbering.Snapshot {
+        let key = PageName.key(name)
+        numberingLock.lock()
+        defer { numberingLock.unlock() }
+        if let snapshot = numberingSnapshots[key] { return snapshot }
+        let snapshot = OutlineNumbering.Snapshot(blocks: try numberingOutline(onPageNamed: name))
+        numberingReads += 1
+        numberingSnapshots[key] = snapshot
+        numberingOrder.append(key)
+        if numberingOrder.count > 128 { numberingSnapshots[numberingOrder.removeFirst()] = nil }
+        return snapshot
+    }
 
     /// How each page index resolved, so the cheap path can be asserted on and
     /// measured rather than assumed.
@@ -207,12 +246,15 @@ public final class CacheDB: @unchecked Sendable {
     private let refCacheLimit = 10_000
 
     /// Bumped whenever the *indexing logic* changes (not the schema) so an
-    /// existing cache, whose rows were derived by older code, is force-rebuilt
-    /// on next open. v2: recognize Logseq `yyyy_MM_dd` journal filenames.
+    /// existing cache is repaired on next open.
+    /// v2: recognize Logseq `yyyy_MM_dd` journal filenames.
     /// v3: canonicalize date page keys to ISO (cross-spelling journal refs).
     /// v6: recognize the friendly date form `Jun 10th, 2026` as a journal day.
-    /// v7: record stable block-content hashes for incremental embeddings.
-    public static let indexVersion: Int = 7
+    /// v7: parse CRLF files into individual lines and blocks.
+    /// v8: recognize dash-less headings as outline blocks.
+    /// v9: index bracket tasks and respect Markdown code and link delimiters.
+    /// v10: index references and tags inside underscore emphasis.
+    public static let indexVersion: Int = 10
 
     /// The index version this cache was last built with (PRAGMA user_version,
     /// independent of the schema migrator). 0 on a fresh/old database.
@@ -228,6 +270,16 @@ public final class CacheDB: @unchecked Sendable {
         // wraps one), or the change is discarded.
         try dbQueue.writeWithoutTransaction { db in
             try db.execute(sql: "PRAGMA user_version = \(version)")
+        }
+    }
+
+    /// Page-count based size of the logical SQLite database. This includes
+    /// committed WAL contents without depending on volatile sidecar allocation.
+    public func logicalSize() -> Int64? {
+        try? dbQueue.read { db in
+            let pageCount = try Int64.fetchOne(db, sql: "PRAGMA page_count") ?? 0
+            let pageSize = try Int64.fetchOne(db, sql: "PRAGMA page_size") ?? 0
+            return pageCount * pageSize
         }
     }
 
@@ -373,6 +425,14 @@ public final class CacheDB: @unchecked Sendable {
                 CREATE INDEX block_embeddings_page ON block_embeddings(page_key);
                 CREATE INDEX block_embeddings_model ON block_embeddings(model_id, dimension);
                 """)
+            // Existing graphs have the exact block text. Hash it here so
+            // starting semantic search doesn't force a full Markdown reparse.
+            let hash = DatabaseFunction("knopo_content_hash", argumentCount: 1, pure: true) { values in
+                embeddingContentHash(String.fromDatabaseValue(values[0]) ?? "")
+            }
+            db.add(function: hash)
+            defer { db.remove(function: hash) }
+            try db.execute(sql: "UPDATE blocks SET content_hash = knopo_content_hash(content)")
         }
         // Incremental reindexing replaces the rows of a single block, so those
         // deletes need to find them by block_id rather than scanning the page.
@@ -384,7 +444,76 @@ public final class CacheDB: @unchecked Sendable {
                 CREATE INDEX IF NOT EXISTS props_block ON props(block_id);
                 """)
         }
+        migrator.registerMigration("v8-page-tags") { db in
+            try db.execute(sql: """
+                CREATE TABLE page_tags (
+                    page_key TEXT NOT NULL,
+                    tag TEXT NOT NULL,
+                    PRIMARY KEY (page_key, tag)
+                );
+                CREATE INDEX page_tags_tag ON page_tags(tag);
+                """)
+            // Existing property rows contain everything needed for this upgrade.
+            for row in try Row.fetchAll(db, sql: "SELECT page_key, value FROM page_props WHERE lower(key) = 'tags'") {
+                let value: String = row["value"]
+                for token in PageTagValue.tokens(in: value) {
+                    try db.execute(sql: "INSERT OR IGNORE INTO page_tags VALUES (?, ?)",
+                                   arguments: [row["page_key"] as String, token.name])
+                }
+            }
+        }
+        migrator.registerMigration("v8-page-aliases") { db in
+            try db.execute(sql: """
+                CREATE TABLE page_aliases (
+                    page_key TEXT NOT NULL,
+                    alias_name_lc TEXT NOT NULL,
+                    alias_name TEXT NOT NULL,
+                    PRIMARY KEY (page_key, alias_name_lc)
+                );
+                CREATE INDEX page_aliases_key ON page_aliases(alias_name_lc);
+                CREATE VIEW effective_page_aliases AS
+                    SELECT a.* FROM page_aliases a
+                    JOIN pages p ON p.name_key = a.page_key
+                    WHERE NOT EXISTS (SELECT 1 FROM pages WHERE name_key = a.alias_name_lc)
+                      AND NOT EXISTS (
+                        SELECT 1 FROM page_aliases other
+                        JOIN pages owner ON owner.name_key = other.page_key
+                        WHERE other.alias_name_lc = a.alias_name_lc AND other.page_key <> a.page_key
+                      );
+                """)
+            // Existing property rows contain everything needed to add aliases.
+            // Keep block IDs and file stamps intact during the upgrade.
+            for alias in try Self.storedAliases(db) {
+                try db.execute(sql: """
+                    INSERT OR IGNORE INTO page_aliases (page_key, alias_name_lc, alias_name)
+                    VALUES (?, ?, ?)
+                    """, arguments: [alias.pageKey, PageName.key(alias.name), alias.name])
+            }
+        }
+        migrator.registerMigration("v9-cancelled-tasks") { db in
+            // The cache already contains the block source. Keep its IDs and file stamps.
+            let candidates = try Row.fetchAll(db, sql: "SELECT id, content FROM blocks WHERE content GLOB 'CANCELLED*'")
+            for block in candidates where TodoState(content: block["content"]) == .cancelled {
+                try db.execute(sql: "UPDATE blocks SET todo = 'CANCELLED' WHERE id = ?",
+                               arguments: [block["id"] as String])
+            }
+        }
         try migrator.migrate(dbQueue)
+    }
+
+    private static func storedAliases(_ db: Database) throws -> [(pageKey: String, name: String)] {
+        let rows = try Row.fetchAll(db, sql: """
+            SELECT page_key, key, value FROM page_props WHERE LOWER(key) = 'alias'
+            UNION ALL
+            SELECT p.page_key, p.key, p.value FROM props p
+            JOIN blocks b ON b.id = p.block_id
+            WHERE b.position = 0 AND LOWER(p.key) = 'alias'
+            """)
+        return rows.flatMap { row in
+            let key: String = row["page_key"]
+            let property = BlockProperty(key: row["key"], value: row["value"])
+            return PageDocument.aliases(in: [property], pageName: key).map { (key, $0) }
+        }
     }
 
     // MARK: - Page indexing
@@ -407,7 +536,7 @@ public final class CacheDB: @unchecked Sendable {
     /// The full rebuild is a delete-and-reinsert of every row for the page: about
     /// 1.6 MB of database writes for a 3000-block page, per keystroke at a typing
     /// cadence that outruns the save debounce.
-    public func indexPage(_ page: PageDocument, stamp: FileStamp?) throws {
+    public func indexPage(_ page: PageDocument, stamp: FileStamp?, force: Bool = false) throws {
         let key = page.nameKey
         let plan = Self.flatten(page)
         let preambleDigest = Self.digest(properties: page.preambleProperties)
@@ -416,7 +545,7 @@ public final class CacheDB: @unchecked Sendable {
         var rewritten = 0
         do {
             try dbQueue.write { db in
-                if let previous, previous.matches(plan) {
+                if !force, let previous, previous.matches(plan) {
                     let changed = zip(previous.entries, plan).reduce(into: 0) {
                         if $1.0.digest != $1.1.digest { $0 += 1 }
                     }
@@ -438,6 +567,9 @@ public final class CacheDB: @unchecked Sendable {
             throw error
         }
         setSkeleton(built, forPageKey: key)
+        if previous?.matches(plan) != true || zip(previous?.entries ?? [], plan).contains(where: {
+            $0.numbered != Block(properties: $1.properties).isNumbered
+        }) { invalidateNumbering(key) }
     }
 
     /// Preorder walk — parent, then its subtree, then the next sibling — which is
@@ -551,19 +683,18 @@ public final class CacheDB: @unchecked Sendable {
             UPDATE blocks SET content = ?, content_hash = ?, todo = ?, collapsed = ?
             WHERE id = ?
             """)
+        let deleteStale = try db.cachedStatement(sql: """
+            DELETE FROM block_embeddings WHERE block_id = ? AND content_hash <> ?
+            """)
         let deleteFTS = try db.cachedStatement(sql: "DELETE FROM blocks_fts WHERE rowid = ?")
         let statements = try FacetStatements(db)
 
         for (index, flat) in plan.enumerated()
         where flat.digest != skeleton.entries[index].digest {
             let bid = flat.id.uuidString.lowercased()
-            // The hash is what tells the embedding queue this block's vector is
-            // stale; the incremental path keeps the block's id, so nothing else
-            // would mark it for re-embedding.
-            try updateBlock.execute(arguments: [
-                flat.content, embeddingContentHash(flat.content),
-                flat.todo, flat.collapsed, bid,
-            ])
+            let hash = embeddingContentHash(flat.content)
+            try updateBlock.execute(arguments: [flat.content, hash, flat.todo, flat.collapsed, bid])
+            try deleteStale.execute(arguments: [bid, hash])
             try deleteFTS.execute(arguments: [skeleton.entries[index].ftsRowID])
             try statements.insertFTS.execute(arguments: [flat.content, bid, key])
             let ftsRowID = db.lastInsertedRowID
@@ -579,13 +710,27 @@ public final class CacheDB: @unchecked Sendable {
             }
             updated.entries[index].digest = flat.digest
             updated.entries[index].ftsRowID = ftsRowID
+            updated.entries[index].numbered = Block(properties: flat.properties).isNumbered
         }
         if updated.preambleDigest != preambleDigest {
             try db.execute(sql: "DELETE FROM page_props WHERE page_key = ?", arguments: [key])
             try Self.insertPageProps(db, page: page, key: key)
             updated.preambleDigest = preambleDigest
         }
+        if skeleton.preambleDigest != preambleDigest
+            || skeleton.entries.first?.digest != plan.first?.digest {
+            try Self.replaceAliases(db, page: page)
+        }
         return updated
+    }
+
+    private static func replaceAliases(_ db: Database, page: PageDocument) throws {
+        try db.execute(sql: "DELETE FROM page_aliases WHERE page_key = ?", arguments: [page.nameKey])
+        for alias in page.aliases {
+            try db.execute(sql: """
+                INSERT INTO page_aliases (page_key, alias_name_lc, alias_name) VALUES (?, ?, ?)
+                """, arguments: [page.nameKey, PageName.key(alias), alias])
+        }
     }
 
     /// The prepared statements a block's facet rows need. `db.execute(sql:)`
@@ -647,7 +792,13 @@ public final class CacheDB: @unchecked Sendable {
     private static func insertPageProps(
         _ db: Database, page: PageDocument, key: String
     ) throws {
+        try db.execute(sql: "DELETE FROM page_tags WHERE page_key = ?", arguments: [key])
         for property in page.preambleProperties {
+            if property.key.lowercased() == "tags" {
+                for token in PageTagValue.tokens(in: property.value) {
+                    try db.execute(sql: "INSERT OR IGNORE INTO page_tags VALUES (?, ?)", arguments: [key, token.name])
+                }
+            }
             try db.execute(
                 sql: "INSERT INTO page_props (page_key, key, value) VALUES (?, ?, ?)",
                 arguments: [key, property.key, property.value])
@@ -670,6 +821,7 @@ public final class CacheDB: @unchecked Sendable {
             FROM block_embeddings WHERE page_key = ?
             """, arguments: [key])
         try Self.deletePageRows(db, key: key)
+        try Self.replaceAliases(db, page: page)
         let journalDate = JournalDate(pageName: page.name)
         try db.execute(
             sql: """
@@ -730,7 +882,7 @@ public final class CacheDB: @unchecked Sendable {
                 id: flat.id, parent: flat.parent, depth: flat.depth,
                 digest: flat.digest,
                 facetDigest: Self.facetDigest(refs: refs, properties: flat.properties),
-                ftsRowID: db.lastInsertedRowID))
+                ftsRowID: db.lastInsertedRowID, numbered: Block(properties: flat.properties).isNumbered))
             try statements.insertFacets(
                 refs: refs, properties: flat.properties, blockID: bid, pageKey: key)
         }
@@ -803,19 +955,12 @@ public final class CacheDB: @unchecked Sendable {
                     ])
             }
         }
-        // Deleted blocks, and blocks that changed into something not worth
-        // embedding. Rows for surviving ids need no re-embedding.
         try db.execute(sql: """
-            DELETE FROM block_embeddings
-            WHERE page_key = ? AND block_id NOT IN
-                (SELECT id FROM blocks WHERE page_key = ?)
-            """, arguments: [key, key])
-        try db.execute(sql: """
-            DELETE FROM block_embeddings
-            WHERE page_key = ? AND block_id IN
-                (SELECT id FROM blocks b WHERE b.page_key = ?
-                 AND NOT (\(embeddingEligibleSQL(alias: "b"))))
-            """, arguments: [key, key])
+            DELETE FROM block_embeddings WHERE page_key = ? AND NOT EXISTS (
+                SELECT 1 FROM blocks b WHERE b.id = block_embeddings.block_id
+                AND b.page_key = block_embeddings.page_key
+                AND b.content_hash = block_embeddings.content_hash)
+            """, arguments: [key])
     }
 
     public func removePage(key: String) throws {
@@ -824,6 +969,8 @@ public final class CacheDB: @unchecked Sendable {
             try Self.deletePageRows(db, key: key)
             try db.execute(sql: "DELETE FROM recents WHERE page_key = ?", arguments: [key])
         }
+        setSkeleton(nil, forPageKey: key)
+        invalidateNumbering(key)
     }
 
     private static func deletePageRows(_ db: Database, key: String) throws {
@@ -835,6 +982,8 @@ public final class CacheDB: @unchecked Sendable {
         try db.execute(sql: "DELETE FROM tags WHERE page_key = ?", arguments: [key])
         try db.execute(sql: "DELETE FROM props WHERE page_key = ?", arguments: [key])
         try db.execute(sql: "DELETE FROM page_props WHERE page_key = ?", arguments: [key])
+        try db.execute(sql: "DELETE FROM page_tags WHERE page_key = ?", arguments: [key])
+        try db.execute(sql: "DELETE FROM page_aliases WHERE page_key = ?", arguments: [key])
     }
 
     public func fileStamp(forPageKey key: String) throws -> FileStamp? {
@@ -869,13 +1018,78 @@ public final class CacheDB: @unchecked Sendable {
 
     public func clearAll() throws {
         try dbQueue.write { db in
-            for table in ["pages", "blocks", "blocks_fts", "page_refs", "block_refs", "tags", "props", "page_props", "block_embeddings"] {
+            for table in ["pages", "blocks", "blocks_fts", "page_refs", "block_refs", "tags", "props", "page_props", "page_tags", "page_aliases", "block_embeddings"] {
                 try db.execute(sql: "DELETE FROM \(table)")
+            }
+        }
+        skeletonLock.lock()
+        skeletons.removeAll()
+        skeletonOrder.removeAll()
+        skeletonLock.unlock()
+        numberingLock.lock()
+        numberingSnapshots.removeAll()
+        numberingOrder.removeAll()
+        numberingLock.unlock()
+    }
+
+    /// A forced rebuild must also remove rows whose owning page is missing.
+    func removeOrphanedRows() throws {
+        try dbQueue.write { db in
+            for table in ["blocks", "blocks_fts", "page_refs", "block_refs", "tags", "props", "page_props", "page_tags", "page_aliases", "block_embeddings"] {
+                try db.execute(sql: "DELETE FROM \(table) WHERE page_key NOT IN (SELECT name_key FROM pages)")
             }
         }
     }
 
     // MARK: - Pages
+
+    /// Resolves one unambiguous alias. Real page names always take precedence.
+    public func canonicalPageKey(for name: String) throws -> String {
+        try dbQueue.read { try Self.canonicalPageKey($0, key: PageName.key(name)) }
+    }
+
+    /// Resolves a name without fetching block counts or other listing metadata.
+    func pageIdentity(named name: String) throws -> (key: String, name: String)? {
+        let key = PageName.key(name)
+        return try dbQueue.read { db in
+            guard let row = try Row.fetchOne(db, sql: """
+                SELECT name_key, display_name FROM pages WHERE name_key = COALESCE(
+                    (SELECT page_key FROM effective_page_aliases WHERE alias_name_lc = ?), ?)
+                """, arguments: [key, key]) else { return nil }
+            return (row["name_key"], row["display_name"])
+        }
+    }
+
+    /// Includes referenced stubs and aliases, regardless of their display spelling.
+    public func hasPage(named name: String) throws -> Bool {
+        let key = PageName.key(name)
+        return try dbQueue.read { db in
+            try Bool.fetchOne(db, sql: """
+                SELECT EXISTS (
+                    SELECT 1 FROM pages WHERE name_key = ?
+                    UNION ALL SELECT 1 FROM effective_page_aliases WHERE alias_name_lc = ?
+                    UNION ALL SELECT 1 FROM page_refs WHERE target_key = ?
+                )
+                """, arguments: [key, key, key]) ?? false
+        }
+    }
+
+    private static func canonicalPageKey(_ db: Database, key: String) throws -> String {
+        try String.fetchOne(db, sql: "SELECT page_key FROM effective_page_aliases WHERE alias_name_lc = ?",
+                            arguments: [key]) ?? key
+    }
+
+    /// Alias names for autocomplete, carrying their target's identity and recency.
+    public func aliasListings() throws -> [PageListing] {
+        try dbQueue.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT p.name_key, a.alias_name AS display_name, p.is_journal, p.journal_date,
+                       p.file_exists, 0 AS block_count
+                FROM effective_page_aliases a JOIN pages p ON p.name_key = a.page_key
+                ORDER BY a.alias_name COLLATE NOCASE
+                """).map(Self.listing(from:))
+        }
+    }
 
     public func allPages() throws -> [PageListing] {
         try dbQueue.read { db in
@@ -899,21 +1113,17 @@ public final class CacheDB: @unchecked Sendable {
         }
     }
 
-    /// Journal pages, most recent day first.
-    /// What makes a journal day count as having something in it: a block with
-    /// actual text. Deliberately *not* `PageDocument.isEffectivelyEmpty`, which
-    /// also counts a blank block carrying properties — for persistence, keeping a
-    /// block that owns an `id::` matters; for the feed, a day holding one blank
-    /// bullet is a day with nothing to read.
-    private static let hasContentBlock = """
-        EXISTS (
+    /// Page properties and block text are visible content in the feed.
+    /// A blank block with only an ID still has nothing to read.
+    private static let hasJournalContent = """
+        (EXISTS (
             SELECT 1 FROM blocks b WHERE b.page_key = p.name_key
               AND TRIM(b.content, ' ' || char(9) || char(10) || char(13)) <> ''
-        )
+        ) OR EXISTS (SELECT 1 FROM page_props pp WHERE pp.page_key = p.name_key))
         """
 
     /// Journal day keys that have something in them, newest first — what the
-    /// journal home lists below today (SPEC §10). A day whose text you delete
+    /// journal home lists alongside today (SPEC §10). A day whose text you delete
     /// leaves a file holding one blank block; counting blocks rather than content
     /// kept such a day in the feed for good, showing the empty-page hint on it.
     public func journalDaysWithContent() throws -> [String] {
@@ -921,7 +1131,7 @@ public final class CacheDB: @unchecked Sendable {
             try String.fetchAll(db, sql: """
                 SELECT p.name_key FROM pages p
                 WHERE p.is_journal = 1 AND p.journal_date IS NOT NULL
-                  AND \(Self.hasContentBlock)
+                  AND \(Self.hasJournalContent)
                 ORDER BY p.journal_date DESC
                 """)
         }
@@ -951,7 +1161,7 @@ public final class CacheDB: @unchecked Sendable {
                 SELECT GROUP_CONCAT(name_key) FROM (
                     SELECT p.name_key AS name_key FROM pages p
                     WHERE p.is_journal = 1 AND p.journal_date IS NOT NULL
-                      AND \(Self.hasContentBlock)
+                      AND \(Self.hasJournalContent)
                     ORDER BY p.name_key
                 )
                 """) ?? ""
@@ -966,6 +1176,7 @@ public final class CacheDB: @unchecked Sendable {
             try String.fetchAll(db, sql: """
                 SELECT target_display, MIN(rowid) FROM page_refs
                 WHERE target_key NOT IN (SELECT name_key FROM pages)
+                  AND target_key NOT IN (SELECT alias_name_lc FROM effective_page_aliases)
                 GROUP BY target_key
                 ORDER BY target_key
                 """)
@@ -990,21 +1201,25 @@ public final class CacheDB: @unchecked Sendable {
     /// Self-references are excluded. O(incoming refs).
     public func backlinks(of pageKey: String) throws -> [BacklinkHit] {
         try dbQueue.read { db in
+            let pageKey = try Self.canonicalPageKey(db, key: PageName.key(pageKey))
             let direct = try Row.fetchAll(
                 db,
                 sql: """
-                    SELECT DISTINCT b.id, b.page_key, b.content, p.display_name
+                    SELECT DISTINCT b.id, b.page_key, b.content, b.position, p.display_name
                     FROM page_refs r
                     JOIN blocks b ON b.id = r.block_id
                     JOIN pages p ON p.name_key = b.page_key
-                    WHERE r.target_key = ? AND r.page_key <> ?
+                    WHERE r.target_key IN (
+                        SELECT ? UNION ALL
+                        SELECT alias_name_lc FROM effective_page_aliases WHERE page_key = ?
+                    ) AND r.page_key <> ?
                     """,
-                arguments: [pageKey, pageKey]
+                arguments: [pageKey, pageKey, pageKey]
             )
             let viaBlockRefs = try Row.fetchAll(
                 db,
                 sql: """
-                    SELECT DISTINCT src.id, src.page_key, src.content, p.display_name
+                    SELECT DISTINCT src.id, src.page_key, src.content, src.position, p.display_name
                     FROM block_refs br
                     JOIN blocks tgt ON tgt.id = br.target_id
                     JOIN blocks src ON src.id = br.block_id
@@ -1014,19 +1229,22 @@ public final class CacheDB: @unchecked Sendable {
                 arguments: [pageKey, pageKey]
             )
             var seen = Set<String>()
-            var hits: [BacklinkHit] = []
+            var hits: [(hit: BacklinkHit, position: Int)] = []
             for row in direct + viaBlockRefs {
                 let idString: String = row["id"]
                 guard !seen.contains(idString), let uuid = UUID(uuidString: idString) else { continue }
                 seen.insert(idString)
-                hits.append(BacklinkHit(
+                hits.append((BacklinkHit(
                     blockID: uuid,
                     pageKey: row["page_key"],
                     pageDisplayName: row["display_name"],
                     content: row["content"]
-                ))
+                ), row["position"]))
             }
-            return hits.sorted { ($0.pageDisplayName, $0.content) < ($1.pageDisplayName, $1.content) }
+            // Document order within a page, so a parent comes before its children.
+            return hits.sorted {
+                ($0.hit.pageDisplayName, $0.position) < ($1.hit.pageDisplayName, $1.position)
+            }.map(\.hit)
         }
     }
 
@@ -1057,6 +1275,43 @@ public final class CacheDB: @unchecked Sendable {
         }
     }
 
+    /// Ancestors of many blocks in one query, outermost first. Blocks without
+    /// ancestors are absent from the result.
+    public func breadcrumbs(ofBlocks ids: [UUID]) throws -> [UUID: [BreadcrumbItem]] {
+        guard !ids.isEmpty else { return [:] }
+        return try dbQueue.read { db in
+            var result: [UUID: [(depth: Int, item: BreadcrumbItem)]] = [:]
+            // Chunked to stay under SQLite's bound-variable limit.
+            for start in stride(from: 0, to: ids.count, by: 500) {
+                let chunk = ids[start..<min(start + 500, ids.count)].map { $0.uuidString.lowercased() }
+                let marks = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                let rows = try Row.fetchAll(
+                    db,
+                    sql: """
+                        WITH RECURSIVE up(hit, id, hops) AS (
+                            SELECT b.id, b.parent_id, 1 FROM blocks b
+                            WHERE b.id IN (\(marks)) AND b.parent_id IS NOT NULL
+                            UNION ALL
+                            SELECT up.hit, b.parent_id, up.hops + 1
+                            FROM up JOIN blocks b ON b.id = up.id
+                            WHERE b.parent_id IS NOT NULL AND up.hops < 64
+                        )
+                        SELECT up.hit, up.id, up.hops, b.content
+                        FROM up JOIN blocks b ON b.id = up.id
+                        """,
+                    arguments: StatementArguments(chunk)
+                )
+                for row in rows {
+                    guard let hit = UUID(uuidString: row["hit"]),
+                          let id = UUID(uuidString: row["id"]) else { continue }
+                    result[hit, default: []].append(
+                        (row["hops"], BreadcrumbItem(id: id, content: row["content"])))
+                }
+            }
+            return result.mapValues { $0.sorted { $0.depth > $1.depth }.map(\.item) }
+        }
+    }
+
     /// Blocks containing the page's name as plain text without brackets
     /// (case-insensitive, word-boundary). SPEC §9.2.
     public func unlinkedReferences(toPageNamed name: String) throws -> [SearchHit] {
@@ -1074,14 +1329,10 @@ public final class CacheDB: @unchecked Sendable {
                 arguments: [ftsPhrase(name), PageName.key(name)]
             )
         }
-        let pattern = "(?<![\\[\\w#])\(NSRegularExpression.escapedPattern(for: name))(?![\\]\\w])"
-        guard let regex = try? NSRegularExpression(
-            pattern: pattern, options: [.caseInsensitive]
-        ) else { return [] }
+        let match = InlineReferenceEditing.unlinkedMention(of: name)
         return candidates.compactMap { row in
             let content: String = row["content"]
-            let range = NSRange(content.startIndex..., in: content)
-            guard regex.firstMatch(in: content, range: range) != nil,
+            guard match(content) != nil,
                   let uuid = UUID(uuidString: row["block_id"]) else { return nil }
             return SearchHit(
                 blockID: uuid,
@@ -1114,12 +1365,15 @@ public final class CacheDB: @unchecked Sendable {
 
     public func allTags() throws -> [(tag: String, count: Int)] {
         try dbQueue.read { db in
-            try Row.fetchAll(
-                db,
-                // Most-used first so the sidebar's capped list keeps the
-                // tags that matter; alphabetical breaks ties.
-                sql: "SELECT tag, COUNT(*) AS n FROM tags GROUP BY tag ORDER BY n DESC, tag"
-            ).map { ($0["tag"], $0["n"]) }
+            var counts: [String: Int] = [:]
+            for table in ["tags", "page_tags"] {
+                for row in try Row.fetchAll(db, sql: "SELECT tag, COUNT(*) AS n FROM \(table) GROUP BY tag") {
+                    counts[row["tag"] as String, default: 0] += row["n"] as Int
+                }
+            }
+            return counts.map { (tag: $0.key, count: $0.value) }.sorted {
+                $0.count == $1.count ? $0.tag < $1.tag : $0.count > $1.count
+            }
         }
     }
 
@@ -1129,11 +1383,13 @@ public final class CacheDB: @unchecked Sendable {
             let rows = try Row.fetchAll(
                 db,
                 sql: """
-                    SELECT DISTINCT b.id, b.page_key, b.content, p.display_name
+                    SELECT DISTINCT b.id, b.page_key, b.content, b.position, p.display_name
                     FROM tags t
                     JOIN blocks b ON b.id = t.block_id
                     JOIN pages p ON p.name_key = b.page_key
                     WHERE t.tag = ?
+                    -- Document order within a page, so a parent comes before its children.
+                    ORDER BY p.display_name COLLATE NOCASE, b.position
                     """,
                 arguments: [tag.lowercased()]
             )
@@ -1145,7 +1401,22 @@ public final class CacheDB: @unchecked Sendable {
                     pageDisplayName: row["display_name"],
                     content: row["content"]
                 )
-            }.sorted { ($0.pageDisplayName, $0.content) < ($1.pageDisplayName, $1.content) }
+            }
+        }
+    }
+
+    /// Page-scoped tags produce page results, including pages with no blocks.
+    public func pages(taggedWith tag: String) throws -> [BacklinkHit] {
+        try dbQueue.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT p.name_key, p.display_name FROM page_tags t
+                JOIN pages p ON p.name_key = t.page_key
+                WHERE t.tag = ? AND p.file_exists = 1
+                ORDER BY p.journal_date DESC, p.display_name COLLATE NOCASE
+                """, arguments: [tag.lowercased()]).map { row in
+                    BacklinkHit(blockID: Self.pageHitBlockID, pageKey: row["name_key"],
+                                pageDisplayName: row["display_name"], content: "")
+                }
         }
     }
 
@@ -1241,8 +1512,14 @@ public final class CacheDB: @unchecked Sendable {
             return ("EXISTS (SELECT 1 FROM tags x WHERE x.block_id = b.id AND x.tag = ?)",
                     [tag.lowercased()])
         case .pageRef(let name):
-            return ("EXISTS (SELECT 1 FROM page_refs x WHERE x.block_id = b.id AND x.target_key = ?)",
-                    [PageName.key(name)])
+            let canonical = "COALESCE((SELECT page_key FROM effective_page_aliases WHERE alias_name_lc = ?), ?)"
+            let key = PageName.key(name)
+            return ("""
+                EXISTS (SELECT 1 FROM page_refs x WHERE x.block_id = b.id AND x.target_key IN (
+                    SELECT \(canonical) UNION ALL
+                    SELECT alias_name_lc FROM effective_page_aliases WHERE page_key = \(canonical)
+                ))
+                """, [key, key, key, key])
         case .task(let states):
             guard !states.isEmpty else { return ("0", []) }
             let marks = databaseQuestionMarks(count: states.count)
@@ -1268,8 +1545,8 @@ public final class CacheDB: @unchecked Sendable {
 
     /// Compiles the *page-level* reading of a query: which pages match purely by
     /// their page properties (preamble `key:: value` lines). Returns nil unless
-    /// the query is built solely from property terms (with `and`/`or`) — anything
-    /// block-specific (tags, refs, tasks, `not`) can't be decided from page
+    /// the query is built solely from property or tag terms (with `and`/`or`).
+    /// Block-specific refs, tasks, and `not` cannot be decided from page
     /// properties alone, so those queries yield block matches only.
     private static func compilePage(_ expr: QueryExpr) -> (sql: String, args: [DatabaseValueConvertible])? {
         switch expr {
@@ -1289,7 +1566,10 @@ public final class CacheDB: @unchecked Sendable {
             guard !parts.isEmpty, parts.allSatisfy({ $0 != nil }) else { return nil }
             let ps = parts.compactMap { $0 }
             return ("(" + ps.map(\.sql).joined(separator: " OR ") + ")", ps.flatMap(\.args))
-        case .not, .tag, .pageRef, .task:
+        case .tag(let tag):
+            return ("EXISTS (SELECT 1 FROM page_tags pt WHERE pt.page_key = p.name_key AND pt.tag = ?)",
+                    [tag.lowercased()])
+        case .not, .pageRef, .task:
             return nil
         }
     }
@@ -1297,11 +1577,15 @@ public final class CacheDB: @unchecked Sendable {
     /// Existing tags matching a prefix, for `#` autocomplete.
     public func tags(withPrefix prefix: String) throws -> [String] {
         try dbQueue.read { db in
-            try String.fetchAll(
-                db,
-                sql: "SELECT DISTINCT tag FROM tags WHERE tag LIKE ? ESCAPE '\\' ORDER BY tag LIMIT 50",
-                arguments: [likePrefix(prefix.lowercased())]
-            )
+            var tags = Set<String>()
+            // Limit each indexed scan before merging, even for an empty prefix.
+            for table in ["tags", "page_tags"] {
+                let matches = try String.fetchAll(db,
+                    sql: "SELECT DISTINCT tag FROM \(table) WHERE tag LIKE ? ESCAPE '\\' ORDER BY tag LIMIT 50",
+                    arguments: [likePrefix(prefix.lowercased())])
+                tags.formUnion(matches)
+            }
+            return Array(tags.sorted().prefix(50))
         }
     }
 
@@ -1331,6 +1615,72 @@ public final class CacheDB: @unchecked Sendable {
         }
     }
 
+    /// Reuses volatile IDs only while the file and parsed block sequence match the index.
+    /// Called when loading or reindexing a file, before any live structural edits.
+    func reuseIndexedIDs(in page: inout PageDocument, stamp: FileStamp?) throws {
+        guard let stamp else { return }
+        let rows: [Row] = try dbQueue.read { db in
+            guard let row = try Row.fetchOne(db,
+                sql: "SELECT file_mtime, file_size FROM pages WHERE name_key = ?",
+                arguments: [page.nameKey]),
+                let mtime: Double = row["file_mtime"], let size: Int = row["file_size"],
+                stamp == FileStamp(mtime: mtime, size: size) else { return [] }
+            return try Row.fetchAll(db,
+                sql: "SELECT id, content, depth FROM blocks WHERE page_key = ? ORDER BY position",
+                arguments: [page.nameKey])
+        }
+        let flat = page.blocks.flattened
+        guard flat.count == rows.count, zip(flat, rows).allSatisfy({
+            $0.content == $1["content"] && $0.raw?.depth == $1["depth"]
+        }) else { return }
+        var position = 0
+        func restore(_ blocks: inout [Block]) {
+            for i in blocks.indices {
+                let block = blocks[i]
+                let id = UUID(uuidString: rows[position]["id"])
+                position += 1
+                if !block.idPersisted, let id {
+                    blocks[i] = Block(id: id, content: block.content, children: block.children,
+                        collapsed: block.collapsed, idPersisted: false,
+                        properties: block.properties, raw: block.raw)
+                }
+                restore(&blocks[i].children)
+            }
+        }
+        restore(&page.blocks)
+    }
+
+    /// Only structure and numbering metadata. Result views need no file reads.
+    public func numberingOutline(onPageNamed name: String) throws -> [Block] {
+        try dbQueue.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT b.id, b.parent_id, p.key, p.value FROM blocks b
+                LEFT JOIN props p ON p.block_id = b.id
+                    AND p.key IN ('knopo.list-type', 'logseq.order-list-type')
+                WHERE b.page_key = ? ORDER BY b.position
+                """, arguments: [PageName.key(name)])
+            var roots: [UUID] = []
+            var children: [UUID: [UUID]] = [:]
+            var properties: [UUID: [BlockProperty]] = [:]
+            for row in rows {
+                guard let id = UUID(uuidString: row["id"]) else { continue }
+                if properties[id] == nil {
+                    properties[id] = []
+                    if let parent: String = row["parent_id"], let parentID = UUID(uuidString: parent) {
+                        children[parentID, default: []].append(id)
+                    } else { roots.append(id) }
+                }
+                if let key: String = row["key"], let value: String = row["value"] {
+                    properties[id, default: []].append(BlockProperty(key: key, value: value))
+                }
+            }
+            func build(_ id: UUID) -> Block {
+                Block(id: id, children: (children[id] ?? []).map(build), properties: properties[id] ?? [])
+            }
+            return roots.map(build)
+        }
+    }
+
     /// How many blocks reference each of the given block ids (SPEC §7.4).
     public func incomingRefCount(forBlockIDs ids: [UUID]) throws -> Int {
         guard !ids.isEmpty else { return 0 }
@@ -1353,28 +1703,35 @@ public final class CacheDB: @unchecked Sendable {
 
     /// Exact phrase search used by Ask's planned lexical queries. This remains
     /// separate from Cmd+K's token-prefix behavior.
-    public func searchBlocks(exactPhrase phrase: String, limit: Int = 50) throws -> [SearchHit] {
+    public func searchBlocks(
+        exactPhrase phrase: String, limit: Int = 50, journalRange: ClosedRange<JournalDate>? = nil
+    ) throws -> [SearchHit] {
         let phrase = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !phrase.isEmpty else { return [] }
-        return try searchBlocks(matching: ftsPhrase(phrase), limit: limit, eligibleOnly: true)
+        return try searchBlocks(matching: ftsPhrase(phrase), limit: limit, eligibleOnly: true,
+                                journalRange: journalRange)
     }
 
-    /// Broad recall channel for Ask. The terms have already been selected by
-    /// local query analysis; unlike the normal multiword FTS query, any one
-    /// of them may match. Multiword values remain exact phrases.
+    /// Match any term. Multiword values remain exact phrases.
     public func searchBlocks(anyOf terms: [String], limit: Int = 50) throws -> [SearchHit] {
-        let query = ftsAnyQuery(terms)
+        let query = ftsTermQuery(terms)
         guard !query.isEmpty else { return [] }
         return try searchBlocks(matching: query, limit: limit, eligibleOnly: true)
     }
 
     private func searchBlocks(
-        matching query: String, limit: Int, eligibleOnly: Bool = false
+        matching query: String, limit: Int, eligibleOnly: Bool = false,
+        journalRange: ClosedRange<JournalDate>? = nil
     ) throws -> [SearchHit] {
         guard limit > 0 else { return [] }
         let eligibility = eligibleOnly ? "AND (\(embeddingEligibleSQL(alias: "b")))" : ""
         return try dbQueue.read { db in
-            try Row.fetchAll(
+            var args: StatementArguments = [query]
+            if let journalRange {
+                args += [journalRange.lowerBound.pageName, journalRange.upperBound.pageName]
+            }
+            args += [limit]
+            return try Row.fetchAll(
                 db,
                 sql: """
                     SELECT f.block_id, f.page_key, b.content, p.display_name
@@ -1383,9 +1740,10 @@ public final class CacheDB: @unchecked Sendable {
                     JOIN pages p ON p.name_key = f.page_key
                     WHERE blocks_fts MATCH ?
                     \(eligibility)
+                    \(journalRange == nil ? "" : "AND p.journal_date BETWEEN ? AND ?")
                     ORDER BY rank LIMIT ?
                     """,
-                arguments: [query, limit]
+                arguments: args
             ).compactMap { row in
                 guard let uuid = UUID(uuidString: row["block_id"]) else { return nil }
                 return SearchHit(
@@ -1414,15 +1772,16 @@ public final class CacheDB: @unchecked Sendable {
             var rows: [Row] = []
             if let parentID: String = focus["parent_id"],
                let parent = try Row.fetchOne(db, sql: """
-                   SELECT id, content FROM blocks WHERE id = ?
+                   SELECT id, content FROM blocks b WHERE id = ? AND (\(embeddingEligibleSQL(alias: "b")))
                    """, arguments: [parentID]) {
                 rows.append(parent)
             }
             if childLimit > 0 {
                 rows += try Row.fetchAll(db, sql: """
-                    SELECT id, content FROM blocks
-                    WHERE parent_id = ? ORDER BY position LIMIT ?
-                    """, arguments: [blockID.uuidString.lowercased(), childLimit])
+                    SELECT id, content FROM blocks b
+                    WHERE page_key = ? AND parent_id = ? AND (\(embeddingEligibleSQL(alias: "b")))
+                    ORDER BY position LIMIT ?
+                    """, arguments: [pageKey, blockID.uuidString.lowercased(), childLimit])
             }
             return rows.compactMap { row in
                 guard let id = UUID(uuidString: row["id"]) else { return nil }
@@ -1435,12 +1794,10 @@ public final class CacheDB: @unchecked Sendable {
 
     // MARK: - On-device semantic index
 
-    /// Missing or stale prose embeddings, in stable graph order. Fenced code,
-    /// horizontal rules, empty blocks, and property-only blocks are excluded as
-    /// retrieval noise. `modelID` invalidates vectors when Apple replaces the
-    /// selected on-device embedding model.
+    /// Resume after the last block so each batch skips the part already indexed.
+    /// If that block was deleted, resume from the beginning.
     public func pendingEmbeddingInputs(
-        modelID: String, limit: Int = 32
+        modelID: String, limit: Int = 32, after blockID: UUID? = nil
     ) throws -> [EmbeddingInput] {
         guard limit > 0 else { return [] }
         return try dbQueue.read { db in
@@ -1448,11 +1805,12 @@ public final class CacheDB: @unchecked Sendable {
                 SELECT b.id, b.content, b.content_hash
                 FROM blocks b
                 LEFT JOIN block_embeddings e ON e.block_id = b.id
-                WHERE (\(embeddingEligibleSQL(alias: "b")))
+                WHERE b.rowid > COALESCE((SELECT rowid FROM blocks WHERE id = ?), 0)
+                  AND (\(embeddingEligibleSQL(alias: "b")))
                   AND (e.block_id IS NULL OR e.content_hash <> b.content_hash OR e.model_id <> ?)
-                ORDER BY b.page_key, b.position
+                ORDER BY b.rowid
                 LIMIT ?
-                """, arguments: [modelID, limit]).compactMap { row in
+                """, arguments: [blockID?.uuidString.lowercased(), modelID, limit]).compactMap { row in
                     guard let id = UUID(uuidString: row["id"]) else { return nil }
                     return EmbeddingInput(
                         blockID: id, content: row["content"], contentHash: row["content_hash"])
@@ -1462,46 +1820,17 @@ public final class CacheDB: @unchecked Sendable {
 
     public func embeddingIndexStatus(modelID: String) throws -> EmbeddingIndexStatus {
         try dbQueue.read { db in
-            let total = try Int.fetchOne(db, sql: """
-                SELECT COUNT(*) FROM blocks b WHERE \(embeddingEligibleSQL(alias: "b"))
-                """) ?? 0
-            let completed = try Int.fetchOne(db, sql: """
-                SELECT COUNT(*)
-                FROM blocks b JOIN block_embeddings e ON e.block_id = b.id
-                WHERE (\(embeddingEligibleSQL(alias: "b")))
-                  AND e.content_hash = b.content_hash AND e.model_id = ?
-                """, arguments: [modelID]) ?? 0
-            return EmbeddingIndexStatus(completed: completed, total: total)
+            let counts = try Row.fetchOne(db, sql: """
+                SELECT COUNT(*) AS total, COUNT(e.block_id) AS completed
+                FROM blocks b LEFT JOIN block_embeddings e
+                  ON e.block_id = b.id AND e.content_hash = b.content_hash AND e.model_id = ?
+                WHERE \(embeddingEligibleSQL(alias: "b"))
+                """, arguments: [modelID])!
+            return EmbeddingIndexStatus(completed: counts["completed"], total: counts["total"])
         }
     }
 
-    /// Tight page-sized query text for the Related surface. It uses the same
-    /// prose filter as backfill and caps input before NaturalLanguage's own
-    /// token truncation.
-    /// A spread-out sample of the graph's prose, for deciding which language's
-    /// embedding model to load. Sampled across pages rather than taken from the
-    /// first rows, so one long English page in a Russian graph cannot decide it.
-    public func languageSampleText(characterLimit: Int = 4_000) throws -> String {
-        guard characterLimit > 0 else { return "" }
-        return try dbQueue.read { db in
-            let contents = try String.fetchAll(db, sql: """
-                SELECT b.content FROM blocks b
-                WHERE (\(embeddingEligibleSQL(alias: "b"))) AND LENGTH(b.content) >= 24
-                ORDER BY b.page_key, b.position
-                """)
-            guard !contents.isEmpty else { return "" }
-            let stride = max(1, contents.count / 200)
-            var result = ""
-            for index in Swift.stride(from: 0, to: contents.count, by: stride) {
-                let separator = result.isEmpty ? "" : "\n"
-                let room = characterLimit - result.count - separator.count
-                guard room > 0 else { break }
-                result += separator + String(contents[index].prefix(room))
-            }
-            return result
-        }
-    }
-
+    /// Keep the Related query bounded and use the same prose filter as backfill.
     public func embeddingText(forPageKey pageKey: String, characterLimit: Int = 4_000) throws -> String {
         guard characterLimit > 0 else { return "" }
         return try dbQueue.read { db in
@@ -1555,40 +1884,61 @@ public final class CacheDB: @unchecked Sendable {
         }
     }
 
-    /// Brute-force cosine kNN over a capped number of on-device vectors. Typical
-    /// graphs are tens of thousands of blocks; revisit the 100k cap only if real
-    /// graph sizes make a SQLite vector extension worthwhile.
-    /// Nearest stored vectors by cosine similarity.
-    ///
-    /// The scan reads only `(block_id, vector)` and scores each candidate straight
-    /// from its stored bytes, keeping just the running top `limit`. Fetching the
-    /// block text and page name for every embedded block, and decoding every BLOB
-    /// into its own `[Float]`, cost 3.6x as much at 50k blocks (305 ms against
-    /// 85 ms) — and this runs on every settled keystroke in Cmd+K.
     public func semanticSearch(
         vector query: [Float], modelID: String, limit: Int = 50,
         excludingPageKey: String? = nil, excludingBlockID: UUID? = nil,
-        minimumScore: Float? = nil, performanceRequestID: String? = nil,
-        performanceQueryIndex: Int? = nil
+        excludingContent: String? = nil, minimumScore: Float? = nil
     ) throws -> [SemanticHit] {
-        guard !query.isEmpty, limit > 0 else { return [] }
+        try scanEmbeddings(
+            vector: query, modelID: modelID, limit: limit,
+            excludingPageKey: excludingPageKey, excludingBlockID: excludingBlockID,
+            excludingContent: excludingContent, minimumScore: minimumScore).hits
+    }
+
+    /// Keep the candidate count from the scan so Cmd+K can judge weak
+    /// matches against the size of the index without another database read.
+    func scanEmbeddings(
+        vector query: [Float], modelID: String, limit: Int = 50,
+        excludingPageKey: String? = nil, excludingBlockID: UUID? = nil,
+        excludingContent: String? = nil, minimumScore: Float? = nil,
+        excludingTextQuery: String? = nil, forEvidence: Bool = false,
+        journalRange: ClosedRange<JournalDate>? = nil,
+        performanceRequestID: String? = nil,
+        performanceQueryIndex: Int? = nil
+    ) throws -> (hits: [SemanticHit], scanned: Int) {
+        guard !query.isEmpty, limit > 0 else { return ([], 0) }
         let totalStarted = CacheAIPerformanceLog.now()
         var fields = ["dimension=\(query.count)"]
         if let performanceQueryIndex { fields.append("query_index=\(performanceQueryIndex)") }
         CacheAIPerformanceLog.emit(
             requestID: performanceRequestID, event: "semantic.started", fields: fields)
 
-        let queryNorm = query.withUnsafeBufferPointer { vDSP.sumOfSquares($0) }.squareRoot()
-        guard queryNorm.isFinite, queryNorm > 0 else { return [] }
-        let scanStarted = CacheAIPerformanceLog.now()
         var top = TopScores(limit: limit)
         var scanned = 0
         var truncated = false
-        try dbQueue.read { db in
+        let result = try dbQueue.read { db -> [SemanticHit] in
+            let axis = forEvidence
+                ? try Self.sharedDirection(db, modelID: modelID, dimension: query.count) : nil
+            var focus = query
+            var cutoff = minimumScore ?? -1
+            if let axis {
+                focus = vDSP.subtract(query, vDSP.multiply(vDSP.dot(query, axis), axis))
+                cutoff = max(cutoff, 0.25)
+            } else if forEvidence {
+                // Without a baseline only trust near-identical matches.
+                cutoff = max(cutoff, 0.95)
+            }
+            let norm = vDSP.sumOfSquares(focus).squareRoot()
+            guard norm.isFinite, norm > 0 else { return [] }
+            if axis != nil, norm * norm <= Float.ulpOfOne * vDSP.sumOfSquares(query) { return [] }
             // `block_embeddings` carries its own page_key, so exclusions need no
             // join and the scan never touches the blocks table.
             var predicate = "model_id = ? AND dimension = ?"
             var args: [DatabaseValueConvertible] = [modelID, query.count]
+            if let journalRange {
+                predicate += " AND page_key IN (SELECT name_key FROM pages WHERE journal_date BETWEEN ? AND ?)"
+                args += [journalRange.lowerBound.pageName, journalRange.upperBound.pageName]
+            }
             if let excludingPageKey {
                 predicate += " AND page_key <> ?"
                 args.append(excludingPageKey)
@@ -1596,6 +1946,14 @@ public final class CacheDB: @unchecked Sendable {
             if let excludingBlockID {
                 predicate += " AND block_id <> ?"
                 args.append(excludingBlockID.uuidString.lowercased())
+            }
+            if let excludingContent {
+                predicate += " AND content_hash <> ?"
+                args.append(embeddingContentHash(excludingContent))
+            }
+            if let excludingTextQuery {
+                predicate += " AND block_id NOT IN (SELECT block_id FROM blocks_fts WHERE blocks_fts MATCH ?)"
+                args.append(ftsPrefixQuery(excludingTextQuery))
             }
             let cursor = try Row.fetchCursor(db, sql: """
                 SELECT block_id, vector FROM block_embeddings
@@ -1606,37 +1964,65 @@ public final class CacheDB: @unchecked Sendable {
                 if scanned > Self.semanticScanLimit { truncated = true; break }
                 let data: Data = row["vector"]
                 guard let score = Self.cosine(
-                    query: query, queryNorm: queryNorm, candidate: data) else { continue }
-                if let minimumScore, score < minimumScore { continue }
+                    query: focus, queryNorm: norm, candidate: data, axis: axis) else { continue }
+                if score < cutoff { continue }
                 top.offer(id: row["block_id"], score: score)
             }
+            CacheAIPerformanceLog.emit(
+                requestID: performanceRequestID, event: "semantic.scan_complete",
+                startedAt: totalStarted, fields: fields + ["scanned=\(scanned)", "kept=\(top.count)"])
+            var ranked = top.sorted()
+            // More candidates raise the best score expected by chance.
+            if axis != nil, scanned > 1 {
+                let threshold = 0.145 * sqrt(log(Float(scanned)))
+                ranked.removeAll { $0.score < threshold }
+            }
+            return try Self.materialize(db, ranked)
         }
         if truncated {
             Self.logger.notice(
                 "Semantic scan hit its \(Self.semanticScanLimit) vector cap; results are partial")
         }
         CacheAIPerformanceLog.emit(
-            requestID: performanceRequestID, event: "semantic.scan_complete",
-            startedAt: scanStarted,
-            fields: fields + ["scanned=\(scanned)", "kept=\(top.count)"])
-
-        let materializeStarted = CacheAIPerformanceLog.now()
-        let result = try materialize(top.sorted())
-        CacheAIPerformanceLog.emit(
-            requestID: performanceRequestID, event: "semantic.materialize_complete",
-            startedAt: materializeStarted, fields: fields + ["results=\(result.count)"])
-        CacheAIPerformanceLog.emit(
             requestID: performanceRequestID, event: "semantic.complete",
             startedAt: totalStarted, fields: fields + ["results=\(result.count)"])
-        return result
+        return (result, min(scanned, Self.semanticScanLimit))
     }
 
     /// Cap on one scan, so a pathological graph degrades to partial results
     /// rather than unbounded work. Logged when reached.
     static let semanticScanLimit = 100_000
 
+    /// Estimate the direction shared across unrelated notes.
+    /// Sample by UUID to avoid taking all the examples from the first page.
+    private static func sharedDirection(
+        _ db: Database, modelID: String, dimension: Int
+    ) throws -> [Float]? {
+        // Unary plus keeps SQLite on the UUID index. Otherwise it sorts
+        // all vectors for this model to find the first 256.
+        // Deduplicate only the bounded sample so repeated templates
+        // cannot dominate the average.
+        let rows = try Data.fetchCursor(db, sql: """
+            SELECT DISTINCT vector FROM (
+                SELECT vector FROM block_embeddings
+                WHERE +model_id = ? AND +dimension = ?
+                ORDER BY block_id LIMIT 256
+            )
+            """, arguments: [modelID, dimension])
+        var sum = [Float](repeating: 0, count: dimension)
+        var count = 0
+        while let data = try rows.next() {
+            guard let vector = decodeVector(data), vector.count == dimension else { continue }
+            vDSP.add(sum, vector, result: &sum)
+            count += 1
+        }
+        let length = vDSP.sumOfSquares(sum).squareRoot()
+        guard count > 1, length.isFinite, length > 0 else { return nil }
+        return vDSP.divide(sum, length)
+    }
+
     private static func cosine(
-        query: [Float], queryNorm: Float, candidate: Data
+        query: [Float], queryNorm: Float, candidate: Data, axis: [Float]?
     ) -> Float? {
         candidate.withUnsafeBytes { raw -> Float? in
             let floats = raw.bindMemory(to: Float.self)
@@ -1646,56 +2032,76 @@ public final class CacheDB: @unchecked Sendable {
             query.withUnsafeBufferPointer { queryBuffer in
                 dot = vDSP.dot(queryBuffer, floats)
                 candidateNorm = vDSP.sumOfSquares(floats)
+                // The query is already perpendicular to the shared direction.
+                // Only the candidate's length still needs adjusting.
+                if let axis {
+                    let projection = vDSP.dot(axis, floats)
+                    candidateNorm -= projection * projection
+                    if candidateNorm <= Float.ulpOfOne * projection * projection { candidateNorm = 0 }
+                }
             }
             guard dot.isFinite, candidateNorm.isFinite, candidateNorm > 0 else { return nil }
-            return dot / (queryNorm * candidateNorm.squareRoot())
+            return min(1, max(-1, dot / (queryNorm * candidateNorm.squareRoot())))
         }
     }
 
     /// Reads block text and page name for the winners alone.
-    private func materialize(_ ranked: [(id: String, score: Float)]) throws -> [SemanticHit] {
+    private static func materialize(
+        _ db: Database, _ ranked: [(id: String, score: Float)]
+    ) throws -> [SemanticHit] {
         guard !ranked.isEmpty else { return [] }
         let placeholders = ranked.map { _ in "?" }.joined(separator: ",")
-        let rows = try dbQueue.read { db in
-            try Row.fetchAll(db, sql: """
-                SELECT b.id, b.page_key, b.content, p.display_name
-                FROM blocks b JOIN pages p ON p.name_key = b.page_key
-                WHERE b.id IN (\(placeholders))
-                """, arguments: StatementArguments(ranked.map(\.id)))
-        }
-        var byID: [String: SearchHit] = [:]
-        byID.reserveCapacity(rows.count)
-        for row in rows {
-            guard let id = UUID(uuidString: row["id"]) else { continue }
-            byID[row["id"]] = SearchHit(
+        let rows = try Row.fetchAll(db, sql: """
+            SELECT b.id, b.page_key, b.content, b.position, p.display_name
+            FROM blocks b JOIN pages p ON p.name_key = b.page_key
+            WHERE b.id IN (\(placeholders))
+            """, arguments: StatementArguments(ranked.map(\.id)))
+        let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0["id"] as String, $0) })
+        return ranked.compactMap { entry in
+            guard let row = byID[entry.id], let id = UUID(uuidString: entry.id) else { return nil }
+            let hit = SearchHit(
                 blockID: id, pageKey: row["page_key"],
                 pageDisplayName: row["display_name"], content: row["content"])
-        }
-        return ranked.compactMap { entry in
-            byID[entry.id].map { SemanticHit(hit: $0, score: entry.score) }
+            return SemanticHit(hit: hit, score: entry.score, position: row["position"])
         }
     }
 
-    /// Fuses one raw FTS query and one semantic query for Cmd+K. Ask uses the
-    /// separately focused retrieval path below.
+    public static let textMatchLimit = 20
+    public static let similarMatchLimit = 5
+
+    /// Return text matches in FTS order and reserve a separate allowance
+    /// for semantic matches even when the full-text list is full.
     public func retrieve(
-        _ query: String, semanticVector: [Float]?, modelID: String?, limit: Int = 20
+        _ query: String, semanticVector: [Float]?, modelID: String?,
+        limit: Int = textMatchLimit + similarMatchLimit
     ) throws -> [SearchHit] {
         guard limit > 0 else { return [] }
-        let lexical = (try? searchBlocks(query, limit: max(50, limit * 4))) ?? []
-        let semantic: [SemanticHit]
-        if let semanticVector, let modelID {
-            semantic = try semanticSearch(
-                vector: semanticVector, modelID: modelID, limit: max(50, limit * 4))
-        } else {
-            semantic = []
+        var hits = try searchBlocks(query, limit: min(limit, Self.textMatchLimit))
+        guard hits.count < limit, let semanticVector, let modelID else { return hits }
+        let floor: Float = 0.795
+        let window: Float = 0.025
+        // A full list may have more literal matches beyond the display limit.
+        // Exclude them before ranking so they cannot fill the semantic slots.
+        let (neighbors, scanned) = try scanEmbeddings(
+            vector: semanticVector, modelID: modelID, limit: Self.textMatchLimit + Self.similarMatchLimit,
+            minimumScore: floor - window, excludingTextQuery: hits.count == Self.textMatchLimit ? query : nil)
+        var seen = Set(hits.map(\.content))
+        let distinct = neighbors.filter { seen.insert($0.hit.content).inserted }
+        guard let best = distinct.first?.score else { return hits }
+
+        // A tight cluster of weak E5 scores often means the topic is absent.
+        // Strong matches can legitimately tie, especially on repeated topics.
+        if best < 0.84, distinct.count >= Self.similarMatchLimit {
+            let gap = min(0.025, max(0.015, 0.002 * sqrt(Float(scanned))))
+            if best - distinct[Self.similarMatchLimit - 1].score < gap { return hits }
         }
-        let byID = Dictionary(
-            (lexical + semantic.map(\.hit)).map { ($0.blockID, $0) },
-            uniquingKeysWith: { first, _ in first })
-        return SemanticRanker.fuse(
-            lexical: lexical.map(\.blockID), semantic: semantic.map(\.hit.blockID), limit: limit
-        ).compactMap { byID[$0] }
+        for neighbor in distinct.prefix(min(limit - hits.count, Self.similarMatchLimit)) {
+            if neighbor.score < max(floor, best - window) { break }
+            var hit = neighbor.hit
+            hit.isSemantic = true
+            hits.append(hit)
+        }
+        return hits
     }
 
     /// Ask-specific candidate generation from an already focused local query.
@@ -1703,7 +2109,8 @@ public final class CacheDB: @unchecked Sendable {
     /// conversational framing cannot accidentally leak back into retrieval.
     public func retrieveFocused(
         phrases: [String], lexicalTerms: [String], semanticVector: [Float]?,
-        modelID: String?, limit: Int = 80, performanceRequestID: String? = nil
+        modelID: String?, limit: Int = 80, journalRange: ClosedRange<JournalDate>? = nil,
+        performanceRequestID: String? = nil
     ) throws -> [SearchHit] {
         guard limit > 0 else { return [] }
         let totalStarted = CacheAIPerformanceLog.now()
@@ -1723,7 +2130,7 @@ public final class CacheDB: @unchecked Sendable {
         }
         for (index, phrase) in phrases.enumerated() {
             let exactStarted = CacheAIPerformanceLog.now()
-            let exact = try searchBlocks(exactPhrase: phrase, limit: 40)
+            let exact = try searchBlocks(exactPhrase: phrase, limit: 40, journalRange: journalRange)
             CacheAIPerformanceLog.emit(
                 requestID: performanceRequestID, event: "retrieval.fts_exact",
                 startedAt: exactStarted,
@@ -1734,7 +2141,7 @@ public final class CacheDB: @unchecked Sendable {
             add(exact, weight: 1.8)
             let prefixStarted = CacheAIPerformanceLog.now()
             let prefix = try searchBlocks(
-                matching: ftsPrefixQuery(phrase), limit: 40, eligibleOnly: true)
+                matching: ftsPrefixQuery(phrase), limit: 40, eligibleOnly: true, journalRange: journalRange)
             CacheAIPerformanceLog.emit(
                 requestID: performanceRequestID, event: "retrieval.fts_prefix",
                 startedAt: prefixStarted,
@@ -1745,18 +2152,20 @@ public final class CacheDB: @unchecked Sendable {
             add(prefix, weight: 1.25)
         }
         let termsStarted = CacheAIPerformanceLog.now()
-        let termHits = try searchBlocks(anyOf: lexicalTerms, limit: 60)
+        let terms = ftsTermQuery(lexicalTerms, requirePair: true)
+        let termHits = terms.isEmpty ? [] : try searchBlocks(
+            matching: terms, limit: 60, eligibleOnly: true, journalRange: journalRange)
         CacheAIPerformanceLog.emit(
             requestID: performanceRequestID, event: "retrieval.fts_terms",
             startedAt: termsStarted,
             fields: ["terms=\(lexicalTerms.count)", "results=\(termHits.count)"])
         add(termHits, weight: 0.7)
         if let modelID, let semanticVector {
-            add(try semanticSearch(
-                vector: semanticVector, modelID: modelID, limit: 60, minimumScore: 0.15,
+            add(try scanEmbeddings(
+                vector: semanticVector, modelID: modelID, limit: 60, forEvidence: true, journalRange: journalRange,
                 performanceRequestID: performanceRequestID,
                 performanceQueryIndex: 0)
-                .map(\.hit), weight: 1.25)
+                .hits.map(\.hit), weight: 1.25)
         }
         let fusionStarted = CacheAIPerformanceLog.now()
         let fused = SemanticRanker.fuse(rankedLists: rankedLists, limit: limit)
@@ -1800,6 +2209,8 @@ public final class CacheDB: @unchecked Sendable {
     }
 
     public func clearRecents() throws {
+        // TODO: expose this from the Recents list itself when that UI is
+        // designed; it deliberately does not belong in Graph Settings.
         try dbQueue.write { db in
             try db.execute(sql: "DELETE FROM recents")
         }
@@ -1832,7 +2243,7 @@ public final class CacheDB: @unchecked Sendable {
         try dbQueue.read { db in
             try String.fetchAll(
                 db,
-                sql: "SELECT DISTINCT page_key FROM tags WHERE tag = ?",
+                sql: "SELECT DISTINCT page_key FROM (SELECT page_key, tag FROM tags UNION ALL SELECT page_key, tag FROM page_tags) WHERE tag = ?",
                 arguments: [tag.lowercased()]
             )
         }
@@ -1882,10 +2293,8 @@ func ftsPhrase(_ input: String) -> String {
     "\"" + input.replacingOccurrences(of: "\"", with: "\"\"") + "\""
 }
 
-/// OR query over locally selected terms. Values are quoted as phrases so
-/// punctuation is data rather than FTS syntax; duplicates are removed without
-/// disturbing the analyzer's priority order.
-func ftsAnyQuery(_ inputs: [String]) -> String {
+/// Quote and deduplicate the terms before requiring one or two matches.
+func ftsTermQuery(_ inputs: [String], requirePair: Bool = false) -> String {
     var seen = Set<String>()
     var phrases: [String] = []
     for input in inputs {
@@ -1895,6 +2304,14 @@ func ftsAnyQuery(_ inputs: [String]) -> String {
             options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
         guard seen.insert(key).inserted else { continue }
         phrases.append(ftsPhrase(trimmed))
+    }
+    // For multiple keywords a single shared word is weak evidence. Accept
+    // any two terms even when the remaining words are missing.
+    if requirePair, phrases.count > 1 {
+        return phrases.indices.dropLast().map { i in
+            let rest = phrases.dropFirst(i + 1).joined(separator: " OR ")
+            return "\(phrases[i]) AND (\(rest))"
+        }.joined(separator: " OR ")
     }
     return phrases.joined(separator: " OR ")
 }

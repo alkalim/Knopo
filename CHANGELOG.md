@@ -1,6 +1,177 @@
 # Changelog
 
-Notable changes per release, newest first. Dates are release dates.
+Notable changes per release, newest first.
+
+## v0.10.1 (2026-12-09)
+
+Better undo and task cancellation.
+
+**Improved**
+
+- `⌘Z` now undoes typing one word at a time. Pasting or typing over a selection takes one undo step.
+- Right-click a `TODO` bullet and choose **Cancel Task**. Click × to reopen it. Find cancelled tasks with `{{query CANCELLED}}`.
+- Rename a page to match another, then confirm to append its blocks to that page. Undo restores both pages and their links.
+- Wrapped lines are spaced a little farther apart by default.
+- Removed the “Tag view” label beneath the tag heading.
+
+**Fixes**
+
+- Separate page and tag windows can now shrink below the main window’s minimum width.
+
+## v0.10.0 (2026-11-23)
+
+Pages get aliases, editable properties, and tags.
+
+**New**
+
+- Give a page one or more aliases with alias::. Use them in links, search (⌘K) and autocomplete. Linked References includes links to the page name and all its aliases.
+- Choose **Add Page Property** from the page menu, or click a property above the outline to edit it.
+- Tag a whole page with `tags::` to find it in tag views and queries.
+- Markdown headings without a bullet are now editable outline blocks.
+- Drag to reorder pages and tags together in Favourites.
+- Choose **Open in New Window** to open a page or tag with both sidebars hidden.
+- Click a task checkbox in an inline block reference to mark the source task done or reopen it.
+
+**Improved**
+
+- Back and Forward restore scroll position.
+- A `title::` above the outline sets the page heading, breadcrumb, tab title and right-sidebar card header.
+- Long journal feeds open faster.
+- Blocks with many links or Markdown formatting markers are faster to display and edit.
+
+**Fixes**
+
+- Future journal entries appear above today, newest first.
+- Find in Page clears stale matches as you scroll through the journal.
+- The left sidebar highlights the selected row immediately.
+- Search no longer crashes when recent page names have equivalent Unicode spellings.
+
+## v0.9.0 (2026-11-06)
+
+Numbered lists, smoother editing and scrolling, and native macOS controls.
+
+**New**
+
+- Numbered lists: type `1. ` in an empty block, use `/numbered-list`, or choose **Numbered List** from the block menu. Nested lists, pasted numbered Markdown lists, and numbered lists from Logseq are supported.
+- Animations for block edits, expanding or collapsing blocks, sidebar cards and result groups.
+- An Animations setting follows macOS Reduce Motion by default, with On and Off overrides.
+- **Help > Knopo Help** (`⌘?`) opens the user guide.
+
+**Improved**
+
+- Sidebars open and close more smoothly while keeping editor focus.
+- Long journal feeds scroll and resize more smoothly. Resizing the window or sidebar keeps your reading position stable.
+- Back and forward buttons, find controls, and the All Pages filter use native macOS styling.
+- On macOS 26 and later, the toolbar uses the system background above the main view and right sidebar.
+- The graph name appears as the native window title. The settings gear beside it has been removed.
+- Tag cards in the right sidebar grow to fit their results and scroll with the sidebar.
+- Reference hover hints appear sooner and explain how to edit a result or open its source.
+
+**Fixes**
+
+- Pasting mixed Markdown preserves paragraphs before, between, and after lists, while keeping nested lists and fenced code blocks intact.
+- Completing a reference or tag no longer leaves an extra space before a closing parenthesis.
+- Table header backgrounds now cover the full padding.
+- On macOS 15, `⌘T` opens a tab instead of a separate window.
+- Toolbar buttons are no longer undersized on macOS 15.
+
+## v0.8.1 (2026-10-12)
+
+A maintenance release for references, block zooming, and the right sidebar.
+
+**Improved**
+- Linked References and tag results follow document order, nest matching child blocks, and omit repeated breadcrumbs. Journal days show newest first, then other pages alphabetically.
+- Text in Linked References and tag views resizes with `⌘+`/`⌘-`.
+- Page names, breadcrumbs, and bullets in Linked References and tag results open their targets. `⌘`/`Shift`-click opens them in the right sidebar.
+- Zooming into a block keeps it visible and editable above its children. Edits, including pastes and moves, stay within that subtree.
+- Inline block references omit heading markers and act as one link to their source. `⌘K` search, autocomplete, and breadcrumb previews omit them too.
+- New or reopened right-sidebar panes scroll into view without taking keyboard focus. `⌘`/`Shift`-clicking a block in `⌘K` search results, query results, Linked References, or a tag view opens its source page in the sidebar and scrolls to that block.
+- Opening Journal in the right sidebar shows today's journal page. The pane stays on that day when the graph reopens.
+
+**Fixes**
+- Right-sidebar panes open and resize faster on large pages.
+- Visible block references refresh after source edits are saved, without moving focus or the caret.
+- Tag headings align with their block counts.
+
+## v0.8.0 (2026-10-01)
+
+PDF imports and Quick Look, with embedded tables and editing refinements.
+
+**New**
+- Drag or paste PDFs from Finder to add them to your notes with a first-page preview.
+- Right-click an image or PDF preview to use Quick Look, open it in its default app, or reveal it in Finder. Pages also have a Reveal in Finder action.
+- Select blocks and press `Space` to preview their images and PDFs in Quick Look.
+- Tables now display properly inside page and block embeds.
+
+**Improved**
+- Images and PDF previews use less memory when the same file appears in several places.
+- Pasting a copied page or block reference into an embed placeholder fills it without doubling the brackets.
+- Links and sidebar text are easier to read in dark mode.
+
+**Fixes**
+- Drag and drop keeps working after the first drop.
+- Importing a symlink copies the file's contents into the graph instead of leaving a link to an outside file.
+- Tabs keep the correct labels when several graphs share a window.
+- Table borders and colored backgrounds have enough padding to avoid clipping.
+
+## v0.7.0 (2026-09-14)
+
+Settings and journal dates, with smoother search, tabs and link previews.
+
+**New**
+- Settings (`⌘,`) brings together the app's theme, body font weight and page-link bracket controls.
+- Journal titles can use abbreviated, long, numeric or ISO dates, or a custom pattern.
+- Graph Settings (`⌥⌘,`) shows the search index's size and can rebuild it from Markdown without clearing recent pages.
+- `⌘1`–`⌘8` switch to a numbered tab, `⌘9` selects the last tab, and `⌃⌘S` toggles the left sidebar.
+- `⌘X` cuts selected blocks. The Edit menu's Cut, Copy, Paste and Select All commands now work on block selections too.
+
+**Improved**
+- New windows and tabs open in the focused window's graph.
+- Page-name search ignores accents, so `cafe` finds Café. Block search results open the full page with the matching block in view, rather than zooming into it.
+- Hovering a tag previews matching blocks. Page previews wait until you pause over a link, and clicking while a preview is open still follows the link.
+
+**Fixes**
+- `⌘J` reaches today's writing block even when you are far back in the journal feed.
+- Links inside query results and embeds follow their own targets instead of opening the surrounding result's source.
+
+**For contributors**
+- The interface can now use added translations; the release remains in English, and a translation guide is included.
+- Building `Knopo.app` from source now needs Xcode for the icon. `swift build` and the test suite still work with the Command Line Tools.
+
+## v0.6.2 (2026-08-14)
+
+A maintenance release: navigation fixes around results, `⌘J`, and page links.
+
+**Fixes**
+- A click in query, backlink or tag results lands on that block, and highlights only it.
+- A page opened from the sidebar or search starts at the top, instead of at a block clicked earlier in results.
+- `⌘J` reaches today's writing block from anywhere.
+- A link to a namespaced page such as `Tests/Page1` opens it, not a stub.
+
+**Improved**
+- Bullets in embeds and query results match the outline's own.
+- A new graph opens on a refreshed welcome page, already favourited.
+
+## v0.6.1 (2026-08-05)
+
+A maintenance release: typing and saving stay quick in large pages, and a round of editing, journal and sidebar fixes.
+
+**Improved**
+- Typing in a large page stays responsive: the indexing that follows each pause is around 40% faster on very large pages, and an edit that only changes text re-indexes just the blocks it touched.
+- A page is written 2 s after the last keystroke, and never later than 10 s after the first unsaved edit.
+- The caret always stays on screen when you move across blocks in edit mode.
+- `⌘J` always goes to the journal. Pressed while the journal is already showing, it puts the caret in today's writing block rather than opening today's own page, so repeated presses no longer cycle between two views.
+- A day's heading is the same size in the journal feed as on its own page, so opening a day no longer resizes its title.
+- A page's only block keeps its bullet, and placeholder text only appears in edit mode.
+- Graphs on filesystems with no shared memory (SMB, NFS) open using a single-connection index instead of refusing to open. Reads wait behind a write there, so it is slower but correct.
+- Knopo no longer mistakes its own save for an outside edit while you type — each mix-up cost a fruitless scan of the whole graph.
+
+**Fixed**
+- Quitting or switching away from Knopo writes pending edits immediately.
+- Deleting a journal day's text removes that day from the feed, instead of leaving it there for good as a blank entry.
+- A journal feed rebuilt around a new day no longer leaves a stale editor behind.
+- The empty-block hint draws on the same baseline as the block's own text.
+- `⇧`/`⌘`+Click on a page already open in the right sidebar brings that card to the top and expands it, instead of stacking a second copy of the same page.
 
 ## v0.6.0 (2026-08-01)
 

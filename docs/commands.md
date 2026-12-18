@@ -4,6 +4,8 @@ This page lists slash commands, autocomplete controls, keyboard shortcuts, and
 the main pointer actions. See the [user guide](features.md) for the concepts and
 [Query syntax](query-syntax.md) for query expressions.
 
+Choose **Help > Knopo Help** (`⌘?`) to open the user guide on GitHub in your browser.
+
 Shortcut symbols follow macOS conventions: `⌘` Command, `⌥` Option, `⇧` Shift,
 and `⌃` Control.
 
@@ -21,6 +23,7 @@ close the menu without running a command.
 | `/yesterday` | Inserts a page reference to yesterday's journal. |
 | `/date` | Opens a calendar and inserts a reference to the chosen day. |
 | `/quote` | Adds `> ` to the start of the block. It does nothing if the prefix is already present. |
+| `/numbered-list` | Enables numbering on the current block. |
 | `/code-block` | Inserts a fenced code block and places the caret after the opening backticks, ready for an optional language name. |
 | `/link` | Opens a label-and-URL panel and inserts `[label](url)`. A URL on the clipboard is prefilled when possible. |
 | `/image` | Opens an image picker, copies the selected images into `assets/`, and inserts image Markdown. Multiple selection is allowed. |
@@ -68,11 +71,11 @@ These commands apply while the text caret is inside a block.
 | `Tab` | Indent the block under the sibling above. Inside a fenced code block, insert a tab. |
 | `⇧Tab` | Outdent the block. Inside a fenced code block, remove one leading tab or up to two spaces from the line. |
 | `⌥↑` / `⌥↓` | Move the block and its subtree among its siblings. |
-| `⌘Enter` | Add `TODO` to a plain block, or toggle an existing `TODO`/`DONE` state. |
+| `⌘Enter` | Add `TODO` to a plain block, complete an open task, or reopen a `DONE` or `CANCELLED` task. |
 | `⌘B` | Wrap the selection in `**` for bold, or insert an empty bold pair. |
 | `⌘I` | Wrap the selection in `*` for italics, or insert an empty italic pair. |
 | `Esc` | Leave text editing and select the block. |
-| `Backspace` at the start | Merge into the previous block. If the block is empty, delete it and focus the previous block. |
+| `Backspace` at the start | Remove numbering from a numbered block. Otherwise merge into the previous block; if empty, delete it and focus the previous block. |
 | `Delete` at the end | Pull the next leaf block's content into this block when it can be merged safely. |
 | `↑` on the first visual line | Focus the previous visible block. |
 | `↓` on the last visual line | Focus the next visible block. |
@@ -83,6 +86,11 @@ selection. Pasting Markdown list structure creates a corresponding block tree;
 plain multiline text creates one block per line. Multiline paste stays inside a
 quote, fenced-code, or table block, and pasting table-shaped text keeps it in
 one block.
+
+Type `1. ` in an empty ordinary block to start a numbered list. New siblings
+continue the numbering. `Enter` on an empty numbered item with no children
+outdents it if its parent is numbered and the move stays within the current zoom;
+otherwise it removes numbering. See [Numbered lists](features.md#numbered-lists).
 
 Typing any of these opening markers over selected text wraps it and keeps the
 inner text selected: `[`, backtick, `*`, `~`, `=`, or `$`. Press the marker a
@@ -101,10 +109,14 @@ whole blocks rather than text.
 | `Enter` | Edit the selected block. |
 | `Tab` / `⇧Tab` | Indent or outdent the selected blocks. |
 | `Delete` | Delete the selection and its selected subtrees. |
+| `⌘X` | Cut selected blocks: copies them as Markdown and removes them, as one undo step. |
 | `⌘C` | Copy selected blocks as Markdown. |
 | `⌘V` | Paste blocks after the selection. |
 | `⌘A` | Select all visible blocks in the outline. |
 | `Esc` | Clear block selection. |
+
+After clearing the selection with `Esc`, press `Enter` to resume editing the
+last active block, or press `↑` or `↓` once to select it again.
 
 A multi-block indent or move requires the top-level selected blocks to be
 contiguous siblings. If a parent and one of its descendants are selected, the
@@ -118,9 +130,11 @@ parent is the moving unit and carries its subtree.
 | `⌘F` | Find text in the current page or visible journal days. Repeating it focuses and selects the find text. |
 | `⌘G` | Go to the next find match. |
 | `⇧⌘G` | Go to the previous find match. |
-| `⌘J` | Open the journal home. Press it again, when the home is already showing, to put the caret in today's last block, ready to type — it never navigates away from the journal. Click a day's heading to open that day's own page. |
+| `⌘J` | Go to today: opens the journal home and puts the caret in today's last block, ready to type — from another page, or from another day in the feed. It never navigates away from the journal, so repeat presses don't bounce between views. Click a day's heading to open that day's own page. |
 | `⌘[` / `⌘]` | Go back or forward in navigation history. |
 | `⌘O` | Choose or create a graph folder for the focused window. |
+| `⌘,` | Open app-wide General settings. |
+| `⌥⌘,` | Open settings for the focused window's graph. |
 | `⌘T` | Open a new native tab using the last-used graph. |
 | `⌘N` | Open a new window using the last-used graph. |
 | `⌘Enter` in Search | Open the highlighted search result in the right sidebar. |
@@ -143,20 +157,21 @@ in the main view.
 | `⌃⌘-` | Decrease line spacing. |
 | `⌃⌘0` | Reset line spacing. |
 
-The View menu also controls page-link brackets, content font weight, and clearing
-recent pages.
+Animations, body font weight and page-link brackets live in General settings.
+Rebuilding the index lives in Graph Settings.
 
 ## Pointer and context-menu actions
 
 | Action | Result |
 |---|---|
-| Click a bullet | Zoom into that block. |
+| Click a bullet or number | Zoom into that block. |
 | Click a disclosure triangle | Collapse or expand the block's children. |
-| Drag a bullet between rows | Move the block or current block selection before the row below the gap. |
-| Drag a bullet onto a row | Make the dragged block or selection that row's first child. |
-| Right-click a bullet | Copy a block reference, copy subtree Markdown, choose a background color, or delete. |
+| Drag a bullet or number between rows | Move the block or current block selection before the row below the gap. |
+| Drag a bullet or number onto a row | Make the dragged block or selection that row's first child. |
+| Right-click a bullet or number | Toggle Numbered List, copy a block reference, copy subtree Markdown, choose a background color, or delete. |
+| Right-click a `TODO` block’s bullet or number | Choose **Cancel Task** to mark it `CANCELLED`. |
 | Click a page reference, block reference, embed row, query result, or tag result | Navigate to its source. |
-| Double-click a linked-reference block | Edit that backlink in place. Use its arrow button to navigate to the source block. |
+| Double-click a linked-reference block | Edit that backlink in place. Click its bullet or number to navigate to the source block. |
 | `⌘`-click or `⇧`-click navigable content | Open it in the right sidebar. |
 | Drag image files from Finder | Import the images and insert blocks at the drop location. |
 | Drag a rendered image's right-edge handle | Resize it while preserving its aspect ratio. |

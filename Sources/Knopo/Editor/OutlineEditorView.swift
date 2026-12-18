@@ -3,30 +3,33 @@ import AppKit
 import KnopoCore
 import UniformTypeIdentifiers
 
-/// The outline editor (SPEC §5.4, §15): an AppKit NSTableView whose rows are
-/// the visible blocks. The focused block edits raw Markdown in one shared
-/// NSTextView; unfocused blocks render via BlockRenderer.
-///
-/// Public interface is stable: `OutlineEditorView(pageName:)` and
-/// `OutlineEditorView(pageName:zoom:)`.
+
+
+
+/// Each visible block occupies a table row (SPEC §5.4, §15). The focused row uses
+/// one shared NSTextView for raw Markdown. BlockRenderer draws the other rows.
 struct OutlineEditorView: View {
     @EnvironmentObject var app: AppState
     @EnvironmentObject var nav: Navigator
     let pageName: String
     var zoom: UUID? = nil
-    /// Whether this outline is a right-sidebar pane (SPEC §5.4): panes are for
-    /// reference, so they never put the caret in a block on their own.
+    /// Right-sidebar panes never request the caret on their own (SPEC §5.4).
     var inPane = false
+    /// Shared scroll views know their width before AppKit measures the rows.
+    var initialWidth: CGFloat? = nil
+    /// Feed outlines can coexist with an incoming day page during navigation.
+    var inJournalFeed = false
+    var pagePropertySession: PagePropertyEditSession?
 
     var body: some View {
         OutlineEditorRepresentable(
             app: app, nav: nav, pageName: pageName, zoom: zoom,
-            inPane: inPane, dataVersion: app.dataVersion,
-            // Reading these here makes the view (and updateNSView) react to find.
+            inPane: inPane, inJournalFeed: inJournalFeed, pagePropertySession: pagePropertySession, initialWidth: initialWidth, dataVersion: app.dataVersion,
+            // Pass these values into the representable so SwiftUI calls `updateNSView` on changes.
             findActive: nav.findActive, findQuery: nav.findQuery,
             findStepToken: nav.findStepToken, findForward: nav.findStepForward,
-            // Reacts to a result-click's scroll-to/flash request.
-            highlightToken: nav.highlightToken
+            highlightToken: nav.highlightToken,
+            focusWritingToken: nav.focusWritingToken
         )
     }
 }
@@ -37,6 +40,9 @@ private struct OutlineEditorRepresentable: NSViewRepresentable {
     let pageName: String
     let zoom: UUID?
     let inPane: Bool
+    let inJournalFeed: Bool
+    let pagePropertySession: PagePropertyEditSession?
+    let initialWidth: CGFloat?
     /// @Published on AppState; bumps on external/index changes so
     /// `updateNSView` runs and the controller can diff and reload.
     let dataVersion: Int
@@ -45,33 +51,63 @@ private struct OutlineEditorRepresentable: NSViewRepresentable {
     let findStepToken: Int
     let findForward: Bool
     let highlightToken: Int
+    /// A new token delivers each ⌘J request even when the page stays the same.
+    let focusWritingToken: Int
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeNSView(context: Context) -> OutlineTableView {
+    func makeNSView(context: Context) -> OutlineContainerView {
         let controller = OutlineEditorController(app: app, nav: nav)
+        let container = OutlineContainerView(tableView: controller.tableView)
         controller.inPane = inPane
+        controller.inJournalFeed = inJournalFeed
+        controller.pagePropertySession = pagePropertySession
+        pagePropertySession?.outline = controller
         controller.applyPaneRole()
         context.coordinator.controller = controller
         context.coordinator.find = nav.find
-        nav.find.register(controller)
+        container.onWindowChange = { [weak controller, weak find = nav.find] attached in
+            guard let controller else { return }
+            if attached { find?.register(controller) }
+            else {
+                controller.endEditing()
+                find?.unregister(controller)
+            }
+        }
+        controller.initialLayoutWidth = initialWidth
+        if let initialWidth {
+            // Avoid a full text-layout pass at the table's zero-width default.
+            controller.tableView.setFrameSize(NSSize(width: initialWidth, height: 0))
+        }
         controller.present(pageName: pageName, zoom: zoom)
-        return controller.tableView
+        return container
     }
 
-    func updateNSView(_ nsView: OutlineTableView, context: Context) {
-        context.coordinator.controller?.present(pageName: pageName, zoom: zoom)
-        // Any registered outline driving this is fine; the coordinator dedupes.
+    func updateNSView(_ nsView: OutlineContainerView, context: Context) {
+        guard let controller = context.coordinator.controller else { return }
+        controller.pagePropertySession = pagePropertySession
+        pagePropertySession?.outline = controller
+        // Width changes use the table's layout path. Do not refresh queries
+        // and embeds on every resize frame unless the data also changed.
+        let refreshContent = controller.initialLayoutWidth == initialWidth
+            || context.coordinator.dataVersion != dataVersion
+        let widthChanged = controller.initialLayoutWidth != initialWidth
+        if widthChanged {
+            // SwiftUI can update this input before it resizes the scroll view.
+            OutlineScrollAnchor.preserve(beforeResizing: nsView, widthChanged: true)
+        }
+        context.coordinator.dataVersion = dataVersion
+        controller.initialLayoutWidth = initialWidth
+        controller.present(pageName: pageName, zoom: zoom, refreshContent: refreshContent)
+        // The find coordinator ignores duplicate updates from other outlines.
         nav.find.sync(active: findActive, query: findQuery,
                       stepToken: findStepToken, forward: findForward)
     }
 
-    static func dismantleNSView(_ nsView: OutlineTableView, coordinator: Coordinator) {
+    static func dismantleNSView(_ nsView: OutlineContainerView, coordinator: Coordinator) {
         if let controller = coordinator.controller {
-            // Navigating away (this representable is replaced) must close any
-            // open autocomplete: its panel is a child window retained by the
-            // main window, so without this it lingers until the window closes.
-            // `endEditing` also flushes the in-progress edit session.
+            // End the edit session and close autocomplete on navigation. Its panel is a
+            // child window that the main window would otherwise retain.
             controller.endEditing()
             coordinator.find?.unregister(controller)
         }
@@ -81,28 +117,150 @@ private struct OutlineEditorRepresentable: NSViewRepresentable {
     final class Coordinator {
         var controller: OutlineEditorController?
         weak var find: FindCoordinator?
+        var dataVersion: Int?
     }
 }
 
 // MARK: - Self-sizing table view
 
+/// Animates the outline's height while AppKit rows keep their final geometry.
+final class OutlineContainerView: NSView {
+    let tableView: OutlineTableView
+    var onWindowChange: ((Bool) -> Void)?
+    private var heightAnimationID: UUID?
+    var isAnimatingHeight: Bool { heightAnimationID != nil }
+    @objc private dynamic var animatedHeight: CGFloat = 0 {
+        didSet { invalidateIntrinsicContentSize() }
+    }
+
+    init(tableView: OutlineTableView) {
+        self.tableView = tableView
+        super.init(frame: .zero)
+        clipsToBounds = true
+        addSubview(tableView)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+    override var isFlipped: Bool { true }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric,
+               height: heightAnimationID == nil ? tableView.intrinsicContentSize.height : animatedHeight)
+    }
+
+    override func layout() {
+        super.layout()
+        tableView.frame = NSRect(x: 0, y: 0, width: bounds.width,
+                                height: max(bounds.height, tableView.intrinsicContentSize.height))
+    }
+
+    override class func defaultAnimation(forKey key: NSAnimatablePropertyKey) -> Any? {
+        if key == #keyPath(animatedHeight) { return CABasicAnimation() }
+        return super.defaultAnimation(forKey: key)
+    }
+
+    func performRowUpdates(animated: Bool, _ updates: () -> Void) {
+        performHeightUpdates(from: intrinsicContentSize.height, animated: animated,
+                             duration: 0.16, updates)
+    }
+
+    func animateEditHeight(from height: CGFloat, duration: CFTimeInterval) {
+        guard abs(height - tableView.intrinsicContentSize.height) > 0.5 else { return }
+        performHeightUpdates(from: height, animated: true, duration: duration) {}
+    }
+
+    private func performHeightUpdates(from startHeight: CGFloat, animated: Bool,
+                                      duration: CFTimeInterval,
+                                      _ updates: () -> Void) {
+        cancelHeightAnimation()
+        let animationID = UUID()
+        if animated {
+            animatedHeight = startHeight
+            heightAnimationID = animationID
+        }
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = animated ? duration : 0
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            updates()
+            if animated { animator().animatedHeight = tableView.intrinsicContentSize.height }
+        }, completionHandler: { [weak self] in
+            guard let self, self.heightAnimationID == animationID else { return }
+            self.heightAnimationID = nil
+            self.invalidateIntrinsicContentSize()
+        })
+    }
+
+    func cancelHeightAnimation() {
+        guard heightAnimationID != nil else { return }
+        heightAnimationID = nil
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            animator().animatedHeight = animatedHeight
+        }
+        invalidateIntrinsicContentSize()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        onWindowChange?(window != nil)
+        if window == nil { cancelHeightAnimation() }
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        if abs(newSize.width - frame.width) > 0.5 {
+            OutlineScrollAnchor.preserve(beforeResizing: self)
+            cancelHeightAnimation()
+        }
+        super.setFrameSize(newSize)
+    }
+}
+
 /// The outline lives inside the page's SwiftUI ScrollView, so the table
 /// reports its full content height as intrinsic size and never scrolls itself.
-final class OutlineTableView: NSTableView {
+final class OutlineTableView: NSTableView, NSMenuItemValidation {
 
+    var blockEditAnimation = BlockEditAnimation() {
+        didSet { oldValue.cancel() }
+    }
     var onWidthChange: (() -> Void)?
+    /// AppKit can remeasure rows without calling the delegate. Check pending scroll requests on each layout pass.
+    var onDidLayout: (() -> Void)?
     var onLiveResizeEnd: (() -> Void)?
+    var usesSharedScrollView = false
+    /// Route the Edit menu's clipboard commands to the block selection so AppKit can enable them.
+    var onCut: (() -> Void)?
+    var onCopy: (() -> Void)?
+    var onPaste: (() -> Void)?
+    var hasBlockSelection: (() -> Bool)?
+    /// Select All uses the outline's block selection. AppKit's built-in row selection is invisible here.
+    var onSelectAllBlocks: (() -> Bool)?
     /// Returns true if the controller consumed the key (node-selection mode).
     var onKeyDown: ((NSEvent) -> Bool)?
     /// A drag left the table (or ended without a drop) — cancels spring-loading.
     var onDragExited: (() -> Void)?
     private var lastLayoutWidth: CGFloat = -1
 
-    /// Tracer for AppKit's "reentrant operation in its NSTableView delegate"
-    /// warning (slated to become an assert): counts nesting into the table's
-    /// own layout/update passes — where AppKit runs the delegate callbacks —
-    /// and prints the offending stack when a mutating call arrives from inside
-    /// one. Silent unless the bug fires.
+    func performRowUpdates(animated: Bool, _ updates: () -> Void) {
+        if let container = superview as? OutlineContainerView {
+            container.performRowUpdates(animated: animated, updates)
+        } else {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                updates()
+            }
+        }
+    }
+
+    func cancelHeightAnimation() {
+        (superview as? OutlineContainerView)?.cancelHeightAnimation()
+    }
+
+    override func invalidateIntrinsicContentSize() {
+        super.invalidateIntrinsicContentSize()
+        (superview as? OutlineContainerView)?.invalidateIntrinsicContentSize()
+    }
+
+    /// Track nested table updates to report the call stack for reentrant delegate mutations.
     private var updateDepth = 0
 
     private func tracedMutation(_ name: String, _ body: () -> Void) {
@@ -116,10 +274,13 @@ final class OutlineTableView: NSTableView {
     }
 
     override func reloadData() {
+        blockEditAnimation.cancel()
+        cancelHeightAnimation()
         tracedMutation("reloadData") { super.reloadData() }
     }
 
     override func reloadData(forRowIndexes rowIndexes: IndexSet, columnIndexes: IndexSet) {
+        blockEditAnimation.cancel()
         tracedMutation("reloadData(forRowIndexes:)") {
             super.reloadData(forRowIndexes: rowIndexes, columnIndexes: columnIndexes)
         }
@@ -140,12 +301,53 @@ final class OutlineTableView: NSTableView {
     }
 
     override func noteHeightOfRows(withIndexesChanged indexSet: IndexSet) {
+        blockEditAnimation.cancel()
+        cancelHeightAnimation()
         tracedMutation("noteHeightOfRows") {
             super.noteHeightOfRows(withIndexesChanged: indexSet)
         }
     }
 
     override var acceptsFirstResponder: Bool { true }
+
+    override func becomeFirstResponder() -> Bool {
+        guard super.becomeFirstResponder() else { return false }
+        redrawBlockSelection()
+        return true
+    }
+
+    override func resignFirstResponder() -> Bool {
+        guard super.resignFirstResponder() else { return false }
+        redrawBlockSelection()
+        return true
+    }
+
+    func redrawBlockSelection() {
+        guard hasBlockSelection?() == true else { return }
+        enumerateAvailableRowViews { row, _ in
+            if let cell = row.view(atColumn: 0) as? OutlineRowCell, cell.isSelectedBlock {
+                cell.needsDisplay = true
+            }
+        }
+    }
+
+    @objc func cut(_ sender: Any?) { onCut?() }
+    @objc func copy(_ sender: Any?) { onCopy?() }
+    @objc func paste(_ sender: Any?) { onPaste?() }
+
+    override func selectAll(_ sender: Any?) {
+        if onSelectAllBlocks?() == true { return }
+        super.selectAll(sender)
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(cut(_:)), #selector(copy(_:)), #selector(paste(_:)):
+            return hasBlockSelection?() ?? false
+        default:
+            return true
+        }
+    }
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
         onDragExited?()
@@ -154,7 +356,8 @@ final class OutlineTableView: NSTableView {
 
     override func draggingEnded(_ sender: NSDraggingInfo) {
         onDragExited?()
-        super.draggingEnded(sender)
+        // NSTableView does not implement this optional callback. Calling super
+        // throws and prevents AppKit from finishing the drag session.
     }
 
     override func keyDown(with event: NSEvent) {
@@ -167,17 +370,115 @@ final class OutlineTableView: NSTableView {
         return NSSize(width: NSView.noIntrinsicMetric, height: max(height, 28))
     }
 
+    override var visibleRect: NSRect {
+        guard (superview as? OutlineContainerView)?.isAnimatingHeight == true,
+              let clip = enclosingScrollView?.contentView else { return super.visibleRect }
+        // Keep moving rows alive beyond the container's temporary clip.
+        // The surrounding scroll view still limits how many rows are prepared.
+        let extent = NSRect(x: bounds.minX, y: bounds.minY, width: bounds.width,
+                            height: max(bounds.height, intrinsicContentSize.height))
+        return extent.intersection(convert(clip.bounds, from: clip))
+    }
+
+    private var preparingVisibleRows = false
+
+    override func tile() {
+        let wasPreparing = preparingVisibleRows
+        preparingVisibleRows = true
+        defer { preparingVisibleRows = wasPreparing }
+        super.tile()
+    }
+
+    @discardableResult
+    override func scrollToVisible(_ rect: NSRect) -> Bool {
+        // NSTableView.tile scrolls its origin into view while resizing columns.
+        // These tables share a scroll view, so an offscreen day must not move it.
+        guard !usesSharedScrollView || (!preparingVisibleRows && updateDepth == 0) else { return false }
+        return super.scrollToVisible(rect)
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        if abs(newSize.width - frame.width) > 0.5 {
+            OutlineScrollAnchor.preserve(beforeResizing: self)
+            blockEditAnimation.cancel()
+            (delegate as? OutlineEditorController)?.invalidateWidthMeasurement()
+        }
+        let wasPreparing = preparingVisibleRows
+        preparingVisibleRows = true
+        super.setFrameSize(newSize)
+        preparingVisibleRows = wasPreparing
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        OutlineScrollAnchor.register(self)
+        if window != nil { (delegate as? OutlineEditorController)?.invalidateWidthMeasurement() }
+        if window == nil { blockEditAnimation.cancel() }
+    }
+
     override func layout() {
+        let wasPreparing = preparingVisibleRows
+        preparingVisibleRows = true
         if let column = tableColumns.first, abs(column.width - bounds.width) > 0.5 {
             column.width = bounds.width
         }
         updateDepth += 1
         super.layout()
+        preparingVisibleRows = wasPreparing
         updateDepth -= 1
         if abs(bounds.width - lastLayoutWidth) > 0.5 {
             lastLayoutWidth = bounds.width
             onWidthChange?()
         }
+        onDidLayout?()
+    }
+
+    override func rows(in rect: NSRect) -> NSRange {
+        // In a shared scroll view, AppKit's preparation rect can extend by the
+        // pane's offset in the document. Later panes then build every row.
+        // Keep a half-viewport prefetch margin during row preparation. AppKit
+        // retains the first responder's row separately from this range.
+        // Explicit geometry queries and standalone outlines stay unrestricted.
+        guard usesSharedScrollView, preparingVisibleRows || updateDepth > 0 else {
+            return super.rows(in: rect)
+        }
+        let viewport = enclosingScrollView.map { convert($0.contentView.bounds, from: $0.contentView) }
+            ?? visibleRect
+        let visible = viewport.intersection(bounds)
+        guard !visible.isEmpty else { return NSRange(location: NSNotFound, length: 0) }
+        let buffered = visible.insetBy(dx: 0, dy: -visible.height / 2)
+        let clipped = rect.intersection(buffered)
+        guard !clipped.isEmpty else { return NSRange(location: NSNotFound, length: 0) }
+        return super.rows(in: clipped)
+    }
+
+    override func viewWillDraw() {
+        (delegate as? OutlineEditorController)?.refreshVisibleWidth()
+        let wasPreparing = preparingVisibleRows
+        preparingVisibleRows = true
+        defer { preparingVisibleRows = wasPreparing }
+        super.viewWillDraw()
+    }
+
+    override func accessibilityChildren() -> [Any]? {
+        guard usesSharedScrollView else { return super.accessibilityChildren() }
+        // Walking offscreen row children makes AppKit construct their cells.
+        // Expose visible rows and the editor's row in the child tree.
+        // accessibilityRows still provides every row for table navigation.
+        // Use the untyped protocol API because AppKit's row proxies do not
+        // conform to NSAccessibilityRow. Compare their identity as AnyObject.
+        let accessibility = self as NSAccessibilityProtocol
+        var children = accessibility.accessibilityVisibleRows() ?? []
+        if let editor = window?.firstResponder as? NSView, editor.isDescendant(of: self) {
+            let index = row(for: editor)
+            if index >= 0, let rows = accessibility.accessibilityRows(), index < rows.count {
+                let focusedRow = rows[index] as AnyObject
+                if !children.contains(where: { ($0 as AnyObject) === focusedRow }) {
+                    children.append(focusedRow)
+                }
+            }
+        }
+        return children
     }
 
     override func viewDidEndLiveResize() {
@@ -188,12 +489,9 @@ final class OutlineTableView: NSTableView {
 
 // MARK: - Controller
 
-/// Drives the outline table: row models, focus and the shared editor, all
-/// structural operations (SPEC §5.4, §13), and commits back into AppState.
-///
-/// Reentrancy rule: after every commit the controller rebuilds rows from
-/// `app.document(for:)` instead of holding stale copies; debounced-save
-/// `dataVersion` bumps are diffed and skipped when nothing changed.
+/// Manages the outline rows, shared editor, and structural edits (SPEC §5.4, §13).
+/// After each commit, rebuild from the current AppState document. A debounced save
+/// can change `dataVersion` even when the displayed rows are current.
 @MainActor
 final class OutlineEditorController: NSObject {
 
@@ -202,7 +500,10 @@ final class OutlineEditorController: NSObject {
         var depth: Int
         var path: [Int]
         var hasChildren: Bool
+        var marker: OutlineNumbering.Marker?
+        var geometry: OutlineMarkerLayout.Geometry
         var rendered: NSAttributedString
+        var renderedWidth: CGFloat
         /// Source represented by `rendered`. The focused row's live block is
         /// updated on every keystroke while its hidden preview intentionally is
         /// not, so `block.content` alone cannot validate preview reuse.
@@ -226,15 +527,66 @@ final class OutlineEditorController: NSObject {
     /// Last `nav.highlightToken` this outline acted on, so a scroll-to/flash
     /// request fires exactly once per click.
     private var lastHighlightToken = 0
+    /// AppKit can measure rows before SwiftUI gives the table its final width.
+    /// Wrapping then changes row heights and moves the scroll target. Keep the
+    /// request through subsequent layout passes until its deadline.
+    private struct Reveal {
+        let blockID: UUID
+        let rightPaneNavigationToken: Int
+        enum Purpose { case result, writing, history }
+        let purpose: Purpose
+        /// Last scroll origin for history restoration, or row top for a reveal.
+        var lastTargetY: CGFloat?
+        let settlingTime: TimeInterval
+        /// Starts when the outline reaches a window and can scroll. After this
+        /// deadline, edits and resizing must not pull the reader back.
+        var until: TimeInterval?
+    }
+
+    /// AppKit's visible rect includes the area behind the toolbar. Exclude that area when checking a row.
+    static func shownRect(visibleRect: NSRect, topOverlap: CGFloat) -> NSRect {
+        var shown = visibleRect
+        shown.origin.y += topOverlap
+        shown.size.height -= topOverlap
+        return shown
+    }
+
+    /// The row's top must stay within one point of the last scroll target.
+    /// Short rows must be fully visible. Taller rows need only intersect the visible area.
+    static func revealHasSettled(
+        rowRect: NSRect, visibleRect: NSRect, topOverlap: CGFloat, scrolledTo: CGFloat?
+    ) -> Bool {
+        guard let scrolledTo, abs(scrolledTo - rowRect.minY) <= 1 else { return false }
+        let shown = shownRect(visibleRect: visibleRect, topOverlap: topOverlap)
+        if shown.contains(rowRect) { return true }
+        return rowRect.height >= shown.height && rowRect.intersects(shown)
+    }
+    private var revealRequest: Reveal?
+    /// Coalesces the deferred reveal: the reload, layout and height passes all ask.
+    private var revealScheduled = false
+    /// Reloads the table, then lets a pending reveal aim at the new geometry.
+    @discardableResult
+    private func reloadAllRows() -> Set<UUID> {
+        tableView.reloadData()
+        revealIfPossible()
+        return Set(rows.map(\.block.id))
+    }
+    /// Track the highlighted block and cell so reuse or a later request can cancel the flash.
+    private weak var flashedCell: OutlineRowCell?
+    private(set) var flashedBlockID: UUID?
     /// Whether this outline is a right-sidebar pane. Panes are for reference: they
     /// never take focus on presentation, and a main outline may take focus from one
     /// (§5.4). Applied to the editor by `applyPaneRole`.
     var inPane = false
+    /// A result opens a standalone page. The feed's own outline for that day
+    /// must leave the highlight request alone.
+    var inJournalFeed = false
 
     /// Lets other outlines recognise this outline's editor as a pane's, when they
     /// decide whether taking focus is allowed.
     func applyPaneRole() {
         editor.isInPane = inPane
+        tableView.usesSharedScrollView = inPane || inJournalFeed
     }
     /// The presentation auto-focus has already fired for (see `presentationKey`).
     private var autoFocusedPresentation: String?
@@ -245,9 +597,42 @@ final class OutlineEditorController: NSObject {
     private var contextMenuBlockID: UUID?
     /// The block currently being rendered, so a `{{query}}` can exclude itself.
     private var renderingBlockID: UUID?
-    /// Snapshot when the edit session started; structural ops batch all
-    /// keystrokes since then into one undo step (SPEC §13).
-    private var editSessionBefore: PageDocument?
+    /// Typing and structural undo share one session and its starting state.
+    private struct EditSession {
+        var before: PageDocument
+        var initial: OutlineEditorSnapshot
+        var current: OutlineEditorSnapshot
+        var previousEdit: BlockTextEdit?
+    }
+    private var editSession: EditSession?
+    weak var pagePropertySession: PagePropertyEditSession?
+
+    private func currentOutlineEditorSnapshot() -> OutlineEditorSnapshot? {
+        guard var state = editSession?.current, state.id == focusedBlockID else { return nil }
+        state.text = editor.string
+        state.selection = editor.selectedRange()
+        return state
+    }
+
+    func restoreEditing(_ state: OutlineEditorSnapshot?, onPage page: String) {
+        guard pageName == page, let state else { return }
+        Self.selectionOwner?.clearSelection()
+        let doc = app.document(for: page)
+        guard doc.blocks.block(id: state.id) != nil else { return }
+        editSession = EditSession(before: doc, initial: state, current: state)
+        reloadAndFocus(state.id, selection: state.selection)
+    }
+
+    func rebaseEditSession() {
+        guard let state = currentOutlineEditorSnapshot() else { return }
+        editSession = EditSession(before: app.document(for: pageName), initial: state, current: state)
+    }
+
+    private func undoEditing(before: OutlineEditorSnapshot?, after: OutlineEditorSnapshot?) -> OutlineEditorUndo {
+        OutlineEditorUndo(owner: self, page: pageName, before: before, after: after,
+                          restore: inJournalFeed ? JournalDayHost.restorer(for: pageName, containing: tableView) : nil)
+    }
+
     /// True while the link panel holds focus; suppresses end-of-edit teardown
     /// when the editor temporarily resigns first responder (§5.5.2).
     private var suppressFocusLoss = false
@@ -257,17 +642,21 @@ final class OutlineEditorController: NSObject {
     private var renderedWithZoom = BlockRenderer.zoom
     private var renderedWithDensity = BlockRenderer.density
     private var renderedWithWeight = BlockRenderer.contentWeight
+    private var renderedWithDateFormat: JournalDateFormat
     private var widthRefreshScheduled = false
-    private var needsWidthRefreshAfterLiveResize = false
+    private var measuredTableWidth: CGFloat?
+    private var needsFullWidthRefresh = false
 
     /// Bullet drag-and-drop (SPEC §5.4). The pasteboard carries only a marker —
     /// the dragged blocks live here, and drops are accepted from this controller
     /// alone (same page), so ids never round-trip through the pasteboard.
     static let blockDragType = NSPasteboard.PasteboardType("com.knopo.block-drag")
     private var draggingIDs: [UUID] = []
-    /// Spring-loading (Finder-style): a drag hovering over a collapsed row for
-    /// a moment expands it, so the drop can land *inside*. The pending target
-    /// is tracked by block id (row indices shift when rows expand).
+    /// Wait until the drop or paste finishes before opening a modal alert.
+    var presentAssetImportAlert: (NSAlert) -> Void = { alert in
+        DispatchQueue.main.async { alert.runModal() }
+    }
+    /// Expand a collapsed row after a drag hovers over it. Track the block ID because expansion shifts row indexes.
     private var springBlockID: UUID?
     private var springWork: DispatchWorkItem?
 
@@ -277,6 +666,7 @@ final class OutlineEditorController: NSObject {
     /// that Shift+↑/↓ moves. Together they let Shift+↑ shrink a downward
     /// selection (and vice versa) instead of always growing.
     private var selectionAnchor: Int?
+    /// Escape keeps the active row for keyboard navigation without selecting it.
     private var selectionActive: Int?
     /// The one controller that currently holds a node-selection. Several outline
     /// editors can be on screen at once (journal home, right-sidebar panes), but
@@ -298,7 +688,11 @@ final class OutlineEditorController: NSObject {
         self.app = app
         self.nav = nav
         self.editor = BlockEditorTextView.create()
+        self.renderedWithDateFormat = app.journalDateFormat
         super.init()
+        tableView.blockEditAnimation = BlockEditAnimation(reducesMotion: { [preferences = app.preferences] in
+            !preferences.animationsEnabled
+        })
         editor.actions = self
         editor.autocomplete = autocomplete
         setUpTable()
@@ -320,16 +714,37 @@ final class OutlineEditorController: NSObject {
         tableView.dataSource = self
         tableView.delegate = self
         tableView.onWidthChange = { [weak self] in self?.widthDidChange() }
-        tableView.onLiveResizeEnd = { [weak self] in self?.liveResizeDidEnd() }
+        tableView.onDidLayout = { [weak self] in
+            self?.revealIfPossible()
+            self?.autocomplete.reposition()
+        }
+        tableView.onLiveResizeEnd = { [weak self] in self?.widthDidChange() }
         tableView.onKeyDown = { [weak self] in self?.handleSelectionKeyDown($0) ?? false }
+        tableView.onCut = { [weak self] in self?.cutSelection() }
+        tableView.onCopy = { [weak self] in self?.copySelection() }
+        tableView.onPaste = { [weak self] in self?.pasteSelection() }
+        tableView.hasBlockSelection = { [weak self] in self?.hasSelection ?? false }
+        tableView.onSelectAllBlocks = { [weak self] in self?.selectAllBlocks() ?? false }
         tableView.onDragExited = { [weak self] in self?.cancelSpringLoad() }
         tableView.registerForDraggedTypes([Self.blockDragType, .fileURL])
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(windowKeyChanged(_:)), name: name, object: nil)
+        }
+    }
+
+    @objc private func windowKeyChanged(_ notification: Notification) {
+        guard hasSelection, notification.object as? NSWindow === tableView.window else { return }
+        tableView.redrawBlockSelection()
     }
 
     private func setUpAutocomplete() {
         // `[[`: fuzzy page list ordered by recency (SPEC §6.1).
         autocomplete.fetchPages = { [weak self] query in
             self?.app.pageNames(matching: query) ?? []
+        }
+        autocomplete.pageExists = { [weak self] name in
+            self?.app.pageExists(named: name) ?? false
         }
         // `((`: full-text block search (SPEC §7.1).
         autocomplete.fetchBlocks = { [weak self] query in
@@ -352,6 +767,9 @@ final class OutlineEditorController: NSObject {
         // `/image`: open the image file picker at the caret (§5.5.5).
         autocomplete.onImageCommand = { [weak self] in self?.presentImagePicker() }
         // `/date`: open the calendar at the caret (§5.5.4).
+        autocomplete.onNumberedListCommand = { [weak self] range in
+            self?.enableNumbering(removing: range)
+        }
         autocomplete.onDateCommand = { [weak self] in self?.presentDatePicker() }
     }
 
@@ -371,7 +789,9 @@ final class OutlineEditorController: NSObject {
             let markdown = "[\(label)](\(url))"
             let loc = min(caret, (self.editor.string as NSString).length)
             self.editor.setSelectedRange(NSRange(location: loc, length: 0))
-            self.editor.insertText(markdown, replacementRange: NSRange(location: loc, length: 0))
+            self.editor.finishTypingGroup {
+                self.editor.insertText(markdown, replacementRange: NSRange(location: loc, length: 0))
+            }
             self.editor.setSelectedRange(
                 NSRange(location: loc + (markdown as NSString).length, length: 0))
         }
@@ -393,11 +813,12 @@ final class OutlineEditorController: NSObject {
             self.suppressFocusLoss = false
             self.tableView.window?.makeFirstResponder(self.editor)
             guard response == .OK,
-                  let markdown = self.editorImportImageAssets(panel.urls) else { return }
+                  let markdown = self.editorImportAssets(panel.urls) else { return }
             let loc = min(caret, (self.editor.string as NSString).length)
             self.editor.setSelectedRange(NSRange(location: loc, length: 0))
-            self.editor.insertText(markdown,
-                                   replacementRange: NSRange(location: loc, length: 0))
+            self.editor.finishTypingGroup {
+                self.editor.insertText(markdown, replacementRange: NSRange(location: loc, length: 0))
+            }
         }
     }
 
@@ -415,7 +836,9 @@ final class OutlineEditorController: NSObject {
             let ref = "[[\(JournalDate(date: date).pageName)]]"
             let loc = min(caret, (self.editor.string as NSString).length)
             self.editor.setSelectedRange(NSRange(location: loc, length: 0))
-            self.editor.insertText(ref, replacementRange: NSRange(location: loc, length: 0))
+            self.editor.finishTypingGroup {
+                self.editor.insertText(ref, replacementRange: NSRange(location: loc, length: 0))
+            }
             self.editor.setSelectedRange(
                 NSRange(location: loc + (ref as NSString).length, length: 0))
         }
@@ -423,34 +846,63 @@ final class OutlineEditorController: NSObject {
 
     // MARK: - Presentation / reload
 
-    func present(pageName: String, zoom: UUID?) {
+    func readingAnchor() -> BlockAnchor? {
+        guard let scroll = tableView.enclosingScrollView else { return nil }
+        let clip = scroll.contentView
+        let point = NSPoint(x: clip.bounds.midX, y: clip.bounds.minY + scroll.contentInsets.top)
+        let local = tableView.convert(point, from: clip)
+        let index = tableView.row(at: local)
+        guard rows.indices.contains(index) else { return nil }
+        let row = rows[index]
+        return BlockAnchor(id: row.block.id, path: row.path, content: row.block.content)
+    }
+
+    func restoreReadingPosition(_ anchor: BlockAnchor?) {
+        guard let first = rows.first, rows.count > 1 || !first.block.content.isEmpty else { return }
+        autoFocusedPresentation = presentationKey
+        guard let anchor else { return }
+        guard let row = scrollAnchorRow(for: anchor.id)
+                ?? rows.firstIndex(where: { $0.path == anchor.path && $0.block.content == anchor.content })
+        else { return }
+        requestReveal(of: rows[row].block.id, for: .history)
+    }
+
+    func present(pageName: String, zoom: UUID?, refreshContent: Bool = true) {
         // `zoom` here is the block-zoom UUID; `BlockRenderer.zoom` is the content
         // font-zoom — both flow through here.
         let bracketsChanged = BlockRenderer.bracketsEnabled != renderedWithBrackets
         let fontZoomChanged = BlockRenderer.zoom != renderedWithZoom
         let densityChanged = BlockRenderer.density != renderedWithDensity
         let weightChanged = BlockRenderer.contentWeight != renderedWithWeight
+        let dateFormatChanged = BlockRenderer.journalDateFormat != renderedWithDateFormat
         renderedWithBrackets = BlockRenderer.bracketsEnabled
         renderedWithZoom = BlockRenderer.zoom
         renderedWithDensity = BlockRenderer.density
         renderedWithWeight = BlockRenderer.contentWeight
+        renderedWithDateFormat = BlockRenderer.journalDateFormat
         if pageName != self.pageName || zoom != self.zoom {
+            // A reused journal editor must not keep its previous day's matches.
+            nav.find.unregister(self)
+            revealRequest = nil
+            clearSelection()
             self.pageName = pageName
             self.zoom = zoom
             focusedBlockID = nil
-            editSessionBefore = nil
+            editSession = nil
             renderCache.removeAll() // another page's blocks; free the memory
             autocomplete.dismiss()
             editor.removeFromSuperview()
             rebuildRows()
-            tableView.reloadData()
+            reloadAllRows()
             tableView.invalidateIntrinsicContentSize()
-        } else if bracketsChanged || fontZoomChanged || densityChanged || weightChanged {
+            if tableView.window != nil { nav.find.register(self) }
+        } else if bracketsChanged || fontZoomChanged || densityChanged || weightChanged
+                    || dateFormatChanged {
             // A global rendering preference flipped (brackets, content zoom, or
             // text density): re-render the cached rows and re-measure heights.
             reloadAndFocus(focusedBlockID, selection: focusedBlockID != nil
                 ? editor.selectedRange() : nil, reuseStaticRenders: false)
-        } else {
+        } else if refreshContent {
             refreshIfChanged()
         }
         // A freshly created page focuses its first block so you can type at once
@@ -466,9 +918,9 @@ final class OutlineEditorController: NSObject {
                 }
             }
         }
-        // `⌘J` pressed on the journal feed: the caret goes to today, wherever it
-        // happens to be now, without the view navigating anywhere.
-        if nav.focusWritingIn == pageName {
+        // Each ⌘J request focuses today's writing block, even from another day in the feed.
+        // Sidebar panes leave the request for the main outline.
+        if !inPane, nav.focusWritingIn == pageName {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.pageName == pageName,
                       self.nav.focusWritingIn == pageName else { return }
@@ -476,15 +928,12 @@ final class OutlineEditorController: NSObject {
                 self.focusForWritingIfNeeded(explicit: true)
             }
         }
-        focusForWritingIfNeeded()
+        if !inPane, !inJournalFeed { nav.presentMainOutline(self) }
         applyPendingHighlightIfNeeded()
+        focusForWritingIfNeeded()
     }
 
-    /// An outline whose only block is empty would otherwise render as nothing at
-    /// all — no text, and no bullet (an unfocused empty leaf hides it, §5.2). So
-    /// put the caret there instead: the bullet returns, and the editor draws its
-    /// hint. This is where a new journal day and a not-yet-created page land.
-    /// What presenting an outline should do about focus, given its rows.
+    /// Focus changes an outline can request when it opens (§5.4).
     enum WritingFocus: Equatable {
         /// Put the caret in this block — it is already an empty tail.
         case focus(UUID)
@@ -494,12 +943,8 @@ final class OutlineEditorController: NSObject {
         case none
     }
 
-    /// A journal day is somewhere you go to *write*, so today's opens ready to
-    /// type — the caret in an empty block at the end, appending one when the day
-    /// already has content. Past days stay quiet (they're opened to read, and a
-    /// caret appended there would dirty an old file). Other pages open ready only
-    /// when there is nothing to read at all: a single empty block, which is what a
-    /// page you've merely linked to looks like.
+    /// Today opens with the caret in an empty trailing block, adding one if needed.
+    /// Other days and pages request focus only when their sole block is empty.
     static func writingFocus(
         forPage pageName: String,
         isEmptyTail: Bool,
@@ -509,26 +954,18 @@ final class OutlineEditorController: NSObject {
     ) -> WritingFocus {
         let isToday = JournalDate(pageName: pageName)?.pageName == today.pageName
         if isEmptyTail, let tailBlockID {
-            // Blank page, or a trailing block left by an earlier visit — reuse it
-            // rather than stacking another empty block on every visit.
             return isToday || rowCount == 1 ? .focus(tailBlockID) : .none
         }
         return isToday ? .appendTrailing : .none
     }
 
-    /// - Parameter explicit: the user asked for this (`⌘J`), rather than it being
-    ///   the automatic "this page opens ready to write". An explicit request fires
-    ///   however many times it is asked for, and may take the caret from another
-    ///   day in the feed — which the automatic path must never do.
+    /// An explicit ⌘J request may move the caret from another day on every press.
+    /// Automatic focus must never interrupt editing in another day.
     private func focusForWritingIfNeeded(explicit: Bool = false) {
-        // Already writing here: nothing to ask for.
-        guard focusedBlockID == nil else { return }
-        // Otherwise once per presentation: `present` runs on every data change,
-        // and re-focusing would yank the caret back after a click elsewhere.
+        guard explicit || focusedBlockID == nil else { return }
+        // `present` also runs on data changes. Apply automatic focus only once per presentation.
         guard explicit || autoFocusedPresentation != presentationKey else { return }
-        // Nothing at all to show — an emptied file, a preamble-only file, or a
-        // zoom into a childless block. Give the page the block it needs, so every
-        // empty outline looks the same: one blank block with the hint in it.
+        // An empty file or one containing only a preamble needs a first block for the editor.
         if rows.isEmpty {
             autoFocusedPresentation = presentationKey
             DispatchQueue.main.async { [weak self] in
@@ -552,11 +989,10 @@ final class OutlineEditorController: NSObject {
             rowCount: rows.count)
         guard intent != .none else { return }
         autoFocusedPresentation = presentationKey
-        // Deferred for the same reason as the hook above — the table has to be
-        // laid out and in a window before the editor can take first responder.
+        // Wait for the table to enter the window before making the editor first responder.
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.focusedBlockID == nil,
-                  explicit || self.mayTakeFocus else { return }
+            guard let self,
+                  explicit || (self.focusedBlockID == nil && self.mayTakeFocus) else { return }
             switch intent {
             case .focus(let id):
                 guard self.rows.contains(where: { $0.block.id == id }) else { return }
@@ -570,14 +1006,12 @@ final class OutlineEditorController: NSObject {
         }
     }
 
-    /// Whether this outline may put the caret in a block right now. Panes never
-    /// do — they are reference cards. Nor may an outline take focus from another
-    /// *main* one: the journal feed stacks one per day, and the midnight rollover
-    /// adds an empty one while you may be typing in yesterday's. Taking focus from
-    /// a pane *is* allowed; the pane ends its own editing when its editor resigns
-    /// (`editorFocusLost`).
+    /// Only the main outline can request automatic focus. In the journal feed, only today
+    /// can request it. Preserve focus in page metadata or another main block editor.
     private var mayTakeFocus: Bool {
         guard !inPane else { return false }
+        guard !inJournalFeed || JournalDate(pageName: pageName)?.pageName == JournalDate.today().pageName else { return false }
+        if tableView.window?.firstResponder is PagePropertyTextView { return false }
         if let focused = tableView.window?.firstResponder as? BlockEditorTextView,
            !focused.isInPane {
             return false
@@ -585,58 +1019,30 @@ final class OutlineEditorController: NSObject {
         return true
     }
 
-    /// Whether a row hides its bullet (SPEC §5.2). An empty leaf does — an outline
-    /// shouldn't be littered with dots for blocks holding nothing — with two
-    /// exceptions. The focused one keeps it, so a block you are about to type in
-    /// doesn't lose its dot. And a page's *only* block keeps it, because that is
-    /// the whole page: hidden, an empty page renders as nothing at all, and the
-    /// bullet is the affordance every outliner uses to say "a block lives here".
+    /// Hide an empty leaf's bullet unless the row has focus or is the only row on the page (SPEC §5.2).
     static func hidesBullet(
         content: String, hasChildren: Bool, isFocused: Bool, isOnlyRow: Bool
     ) -> Bool {
         content.isEmpty && !hasChildren && !isFocused && !isOnlyRow
     }
 
-    /// Creates the block an empty outline needs — a child of the zoom root when
-    /// zoomed. In memory only (no `commit`), so opening a page never writes to it;
-    /// the block reaches disk once you type in it.
+    /// Creates the block an empty outline needs. In memory only (no `commit`), so
+    /// opening a page never writes to it; the block reaches disk once you type in it.
     private func materialiseFirstBlock() -> UUID {
         var doc = app.document(for: pageName)
         let block = Block(content: "")
-        if let zoom, let path = doc.blocks.path(to: zoom) {
-            doc.blocks.update(at: path) {
-                $0.children.append(block)
-                $0.collapsed = false
-            }
-        } else {
-            doc.blocks.append(block)
-        }
+        doc.blocks.append(block)
         app.store.updatePage(doc)
         return block.id
     }
 
-    /// Scrolls a programmatically focused block into view. Focusing doesn't scroll
-    /// on its own, and today's journal is easily taller than the window — so the
-    /// caret would land below the fold and `⌘J` would look like it did nothing.
-    /// A row of margin below it keeps the caret off the very edge.
+    /// Keep the writing block visible while the editor and journal feed recalculate row heights.
     private func revealFocusedRow(_ id: UUID) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self,
-                  let row = self.rows.firstIndex(where: { $0.block.id == id }) else { return }
-            // The focused row is taller than its rendered form (it holds the
-            // editor), so let the table finish laying out before measuring it.
-            self.tableView.layoutSubtreeIfNeeded()
-            self.tableView.scrollRowToVisible(row)
-            var withMargin = self.tableView.rect(ofRow: row)
-            withMargin.size.height += OutlineRowCell.minRowHeight
-            self.tableView.scrollToVisible(withMargin)
-        }
+        requestReveal(of: id, for: .writing, within: 0.5)
     }
 
-    /// Adds the trailing block today's journal opens into. Deliberately *not* a
-    /// `commit`: no save is scheduled, so merely visiting the journal can never
-    /// dirty the file — the block reaches disk only once you type in it (or the
-    /// page is saved for some other reason).
+    /// Add today's trailing block in memory. Visiting the journal must never schedule a save.
+    /// The block reaches disk on a subsequent page save.
     private func appendBlockToWriteIn() {
         var doc = app.document(for: pageName)
         let block = Block(content: "")
@@ -651,38 +1057,163 @@ final class OutlineEditorController: NSObject {
         "\(pageName)#\(zoom?.uuidString ?? "")"
     }
 
-    /// Scrolls to and flashes a block when a result click requested it (and the
-    /// request is for the page this outline shows). Matches by id, then by
-    /// content — block ids drift across re-parses unless `id::`-pinned.
+    /// Identifies an outline row across edits and fresh parses.
+    struct BlockAnchor: Equatable {
+        let id: UUID
+        let path: [Int]
+        let content: String
+    }
+
+    /// Only IDs pinned with `id::` survive separate parses of the index and open page.
+    /// Try the ID first, then the recorded preorder position if its content still matches.
+    /// For repeated text, prefer the match nearest that position.
+    static func highlightRow(
+        _ target: BlockHighlight, in candidates: [BlockAnchor],
+        pathAtPosition: (Int) -> [Int]?
+    ) -> Int? {
+        if let byID = candidates.firstIndex(where: { $0.id == target.blockID }) { return byID }
+        let byPosition = target.position.flatMap(pathAtPosition)
+            .flatMap { path in candidates.firstIndex { $0.path == path } }
+        if let byPosition, candidates[byPosition].content == target.content { return byPosition }
+        // An empty clicked block can only be found by id or position: searching for
+        // no content would match the first blank row on the page.
+        guard !target.content.isEmpty else { return nil }
+        let matches = candidates.indices.filter { candidates[$0].content == target.content }
+        guard let first = matches.first else { return nil }
+        guard let byPosition else { return first }
+        return matches.min { abs($0 - byPosition) < abs($1 - byPosition) } ?? first
+    }
+
+    /// Scrolls to and flashes a block when a result click requested it — for the
+    /// page this outline shows, on the surface the click asked for.
     private func applyPendingHighlightIfNeeded() {
+        guard !inJournalFeed, zoom == nil else { return }
         guard nav.highlightToken != lastHighlightToken else { return }
-        guard let hl = nav.highlightTarget, hl.pageKey == PageName.key(pageName) else { return }
+        guard let hl = nav.highlightTarget, hl.pageKey == PageName.key(pageName),
+              hl.inSidebar == inPane else { return }
         lastHighlightToken = nav.highlightToken
-        // Match by id, then by the index's preorder position (survives a
-        // re-parse that changed the volatile id), then by content as a last
-        // resort. Empty content never matches — it would flash a random blank.
-        let byPosition = hl.position.flatMap {
-            app.document(for: pageName).blocks.path(atPreorderPosition: $0)
-        }.flatMap { path in rows.firstIndex { $0.path == path } }
-        guard let index = rows.firstIndex(where: { $0.block.id == hl.blockID })
-            ?? byPosition
-            ?? rows.firstIndex(where: { !hl.content.isEmpty && $0.block.content == hl.content })
-        else { return }
-        let blockID = rows[index].block.id
-        // Defer so the table finishes its post-reload layout — the row→cell
-        // mapping is briefly stale right after reloadData, so a cell fetched too
-        // early lands on the wrong row.
+        // Consume the request here so reopening this page cannot replay an earlier result click.
+        nav.consumeHighlight()
+        guard let index = Self.highlightRow(
+            hl,
+            in: rows.map {
+                BlockAnchor(id: $0.block.id, path: $0.path, content: $0.block.content)
+            },
+            pathAtPosition: { app.document(for: pageName).blocks.path(atPreorderPosition: $0) }
+        ) else {
+            if inPane {
+                let token = nav.rightPaneNavigationToken
+                DispatchQueue.main.async { [weak self] in
+                    self?.nav.revealRightPane(ifCurrent: token)
+                }
+            }
+            return
+        }
+        // There is something to reveal, so this is a reading visit. Today's
+        // journal must not replace it with its automatic writing focus, now or
+        // on a later pass.
+        autoFocusedPresentation = presentationKey
+        requestReveal(of: rows[index].block.id)
+    }
+
+    /// Keep the scroll request pending while row heights settle. Result clicks also flash the block.
+    private func requestReveal(of blockID: UUID, for purpose: Reveal.Purpose = .result,
+                               within window: TimeInterval = 2) {
+        revealRequest = Reveal(blockID: blockID, rightPaneNavigationToken: nav.rightPaneNavigationToken,
+                               purpose: purpose,
+                               lastTargetY: nil, settlingTime: window, until: nil)
+        revealIfPossible()
+    }
+
+    /// Defer scrolling until AppKit finishes the current reload or layout pass.
+    /// A cell fetched mid-pass can be reconfigured before its highlight appears.
+    private func revealIfPossible() {
+        guard revealRequest != nil, !revealScheduled else { return }
+        revealScheduled = true
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.tableView.layoutSubtreeIfNeeded()
-            guard let row = self.rows.firstIndex(where: { $0.block.id == blockID }) else { return }
-            self.tableView.scrollRowToVisible(row)
-            self.tableView.layoutSubtreeIfNeeded()
-            if let cell = self.tableView.view(atColumn: 0, row: row, makeIfNecessary: true)
-                as? OutlineRowCell {
-                cell.flash()
+            self?.revealScheduled = false
+            self?.revealNow()
+        }
+    }
+
+    private func revealNow() {
+        guard let request = revealRequest else { return }
+        // Opening a pane supersedes any block reveal still settling in the sidebar.
+        if inPane, request.rightPaneNavigationToken != nav.rightPaneNavigationToken {
+            revealRequest = nil
+            return
+        }
+        if let until = request.until, CACurrentMediaTime() >= until {
+            revealRequest = nil
+            return
+        }
+        guard tableView.window != nil, let scroll = tableView.enclosingScrollView,
+              scroll.documentVisibleRect.width > 0,
+              scroll.documentVisibleRect.height > 0 else { return }
+        guard let row = rows.firstIndex(where: { $0.block.id == request.blockID }) else { return }
+        if request.until == nil {
+            revealRequest?.until = CACurrentMediaTime() + request.settlingTime
+        }
+        let topOverlap = tableView.enclosingScrollView?.contentInsets.top ?? 0
+        if request.purpose == .history, let document = scroll.documentView {
+            let rowTop = tableView.convert(tableView.rect(ofRow: row), to: document).minY
+            let clip = scroll.contentView
+            var bounds = clip.bounds
+            bounds.origin.y = rowTop - topOverlap
+            let origin = clip.constrainBoundsRect(bounds).origin
+            guard request.lastTargetY != origin.y else { return }
+            OutlineScrollAnchor.cancel(in: tableView)
+            clip.scroll(to: origin)
+            scroll.reflectScrolledClipView(clip)
+            revealRequest?.lastTargetY = origin.y
+            return
+        }
+        if Self.revealHasSettled(rowRect: tableView.rect(ofRow: row),
+                                 visibleRect: tableView.visibleRect,
+                                 topOverlap: topOverlap,
+                                 scrolledTo: request.lastTargetY) {
+            return
+        }
+        // Leave a row of space around the target and account for the toolbar overlap.
+        let margin = OutlineRowCell.minRowHeight
+        var target = tableView.rect(ofRow: row)
+        target.origin.y -= topOverlap + margin
+        target.size.height += topOverlap + margin * 2
+        if request.purpose == .writing {
+            // Show the entry above the caret, stopping at this day's heading.
+            let windowful = tableView.enclosingScrollView?.documentVisibleRect.height
+                ?? tableView.visibleRect.height
+            let runUp = max(0, windowful - target.height)
+            target.origin.y -= runUp
+            target.size.height += runUp
+            if inJournalFeed, let feed = scroll.documentView as? JournalTableView {
+                let dayRow = feed.row(for: tableView)
+                if dayRow >= 0 {
+                    let dayTop = tableView.convert(feed.rect(ofRow: dayRow), from: feed).minY
+                    target.origin.y = max(target.minY, dayTop - topOverlap - 20)
+                }
             }
         }
+        OutlineScrollAnchor.cancel(in: tableView)
+        if request.purpose == .writing, inJournalFeed, let document = scroll.documentView {
+            // The target already includes the toolbar inset. Set the origin
+            // directly so AppKit does not apply that inset a second time.
+            let origin = document.convert(target, from: tableView).minY
+            scroll.contentView.scroll(to: NSPoint(x: scroll.contentView.bounds.minX, y: origin))
+            scroll.reflectScrolledClipView(scroll.contentView)
+        } else {
+            tableView.scrollToVisible(target)
+        }
+        tableView.layoutSubtreeIfNeeded()
+        revealRequest?.lastTargetY = tableView.rect(ofRow: row).minY
+        guard request.purpose == .result else { return }
+        guard let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: true)
+            as? OutlineRowCell else { return }
+        // Cancel the previous cell's flash before highlighting this one.
+        if flashedCell !== cell { flashedCell?.cancelFlash() }
+        cell.flash(animationsEnabled: { [preferences = app.preferences] in preferences.animationsEnabled })
+        flashedCell = cell
+        flashedBlockID = request.blockID
     }
 
     /// Diffs the store's current state against the displayed rows; reloads
@@ -691,21 +1222,27 @@ final class OutlineEditorController: NSObject {
     private func refreshIfChanged() {
         let doc = app.document(for: pageName)
         let fresh = OutlineOps.visibleRows(in: doc.blocks, zoomRoot: zoom)
-        if !matchesCurrent(fresh) {
+        let source = SourceNumbering(app: app, canonicalPage: doc.name)
+        let geometry = OutlineMarkerLayout.geometry(rows: fresh, markers: source.markers, widths: source.widths)
+        if !matchesCurrent(fresh) || rows.contains(where: {
+            $0.marker != source.markers[$0.block.id] || $0.geometry != geometry[$0.block.id]
+        }) {
             reloadAndFocus(focusedBlockID, selection: focusedBlockID != nil
                 ? editor.selectedRange() : nil)
             return
         }
-        // This page's own blocks are unchanged — but a `{{query}}` / `{{embed}}`
-        // renders from the *index* (other pages), so its results can change with
-        // no change here: e.g. a TODO toggled in another pane or window. Re-run
-        // those blocks on any data change, unless an edit is in progress here (a
-        // reload would re-attach the editor and drop the caret).
-        guard focusedBlockID == nil else { return }
-        let hasGenerated = fresh.contains {
-            $0.block.content.contains("{{query") || $0.block.content.contains("{{embed")
+        // References, embeds, and queries can change without edits to this page.
+        // Refresh their previews without reattaching the active editor.
+        for index in rows.indices {
+            let row = rows[index]
+            guard row.block.id != focusedBlockID,
+                  Self.renderDependsOnOtherBlocks(row.block.content) else { continue }
+            let rendered = cachedRender(row.block, contentWidth: contentWidth(for: row))
+            guard !rendered.isEqual(to: row.rendered) else { continue }
+            rows[index].rendered = rendered
+            rows[index].renderedWidth = contentWidth(for: row)
+            reloadRow(index)
         }
-        if hasGenerated { reloadAndFocus(nil, selection: nil) }
     }
 
     private func matchesCurrent(_ fresh: [OutlineOps.VisibleRow]) -> Bool {
@@ -726,9 +1263,21 @@ final class OutlineEditorController: NSObject {
     private func rebuildRows(reusingStaticRendersFrom oldRows: [Row]? = nil) {
         let doc = app.document(for: pageName)
         let visible = OutlineOps.visibleRows(in: doc.blocks, zoomRoot: zoom)
+        if let state = editSession?.current, let block = doc.blocks.block(id: state.id) {
+            var expected = block
+            expected.setEditableSource(state.text, numberingSnapshot: state.numberingSnapshot)
+            if expected.content != block.content || expected.properties != block.properties {
+                editSession = nil
+            }
+        }
+        let source = SourceNumbering(app: app, canonicalPage: doc.name)
+        let markers = source.markers
+        let geometry = OutlineMarkerLayout.geometry(rows: visible, markers: markers, widths: source.widths)
         let oldByID = oldRows.map { Dictionary(uniqueKeysWithValues: $0.map { ($0.block.id, $0) }) }
         rows = visible.map { visibleRow in
             let old = oldByID?[visibleRow.block.id]
+            let layout = geometry[visibleRow.id]!
+            let width = OutlineMarkerLayout.contentWidth(origin: layout.contentOrigin, rowWidth: rowLayoutWidth)
             let sameRenderedContent = old.map { oldRow in
                 oldRow.renderedContent == visibleRow.block.content
             } ?? false
@@ -739,10 +1288,13 @@ final class OutlineEditorController: NSObject {
                 && old?.renderedProperties == visibleRow.block.properties
                 && old?.depth == visibleRow.depth
                 && !dependsOnOtherBlocks
+                && old.map { renderSignature(for: $0.block, contentWidth: $0.renderedWidth) }
+                    == renderSignature(for: visibleRow.block, contentWidth: width)
             let rendered = canReuse ? old!.rendered
-                : cachedRender(visibleRow.block, depth: visibleRow.depth)
+                : cachedRender(visibleRow.block, contentWidth: width)
             return Row(block: visibleRow.block, depth: visibleRow.depth, path: visibleRow.path,
-                       hasChildren: visibleRow.hasChildren, rendered: rendered,
+                       hasChildren: visibleRow.hasChildren, marker: markers[visibleRow.id],
+                       geometry: layout, rendered: rendered, renderedWidth: width,
                        renderedContent: visibleRow.block.content,
                        renderedProperties: visibleRow.block.properties,
                        renderDependsOnOtherBlocks: dependsOnOtherBlocks)
@@ -756,11 +1308,8 @@ final class OutlineEditorController: NSObject {
 
     // MARK: - Render/height cache
 
-    /// Structural edits rebuild every row (`rebuildRows`) and `reloadData`
-    /// re-asks every row's height, though a split/move touches only a couple of
-    /// blocks. Caching the rendered string and its measured height per block —
-    /// validated by a signature of everything the render reads — collapses both
-    /// O(all blocks) passes to O(changed blocks).
+    /// Cache each block's rendered text and measured height. Structural edits can visit
+    /// every row even when only a few blocks need new text layout.
     private struct RenderCacheEntry {
         var signature: Int
         var rendered: NSAttributedString
@@ -771,15 +1320,17 @@ final class OutlineEditorController: NSObject {
     }
 
     private var renderCache: [UUID: RenderCacheEntry] = [:]
+    var initialLayoutWidth: CGFloat?
 
-    /// Hash of every input `renderBlock` depends on. Returns nil for blocks
-    /// whose output also depends on *other* blocks/pages and so can't be
-    /// validated from their own inputs: `{{query}}` / `{{embed}}` blocks render
-    /// from the index and must re-run each rebuild (live cross-page refresh
-    /// counts on it). `((block ref))` blocks show the target's text, so any
-    /// commit anywhere (`dataVersion`) re-renders them. When in doubt a
-    /// signature must over-invalidate — a wasted render is invisible, a stale
-    /// one is on screen.
+    private var rowLayoutWidth: CGFloat {
+        // Keep the width hint through attachment and SwiftUI's initial probes.
+        // The deferred measurement records the table's actual placed width.
+        if let measuredTableWidth { return max(100, measuredTableWidth) }
+        return max(initialLayoutWidth ?? tableView.bounds.width, 100)
+    }
+
+    /// Queries and embeds must render on each rebuild because their results depend on the index.
+    /// Block references include `dataVersion` so edits to their targets invalidate the cache.
     private func renderSignature(for block: Block, contentWidth: CGFloat) -> Int? {
         if block.content.contains("{{query") || block.content.contains("{{embed") {
             return nil
@@ -791,15 +1342,14 @@ final class OutlineEditorController: NSObject {
         hasher.combine(BlockRenderer.zoom)
         hasher.combine(BlockRenderer.density)
         hasher.combine(BlockRenderer.contentWeight)
-        // A table lays its columns out against the row width (§5.2), so its
-        // render — alone among blocks — goes stale when the width changes.
+        hasher.combine(BlockRenderer.journalDateFormat)
+        // Include width for tables because it determines their column widths (§5.2).
         if BlockKind.classify(block.content).isTable { hasher.combine(contentWidth) }
         if block.content.contains("((") { hasher.combine(app.dataVersion) }
         return hasher.finalize()
     }
 
-    private func cachedRender(_ block: Block, depth: Int) -> NSAttributedString {
-        let width = contentWidth(forDepth: depth)
+    private func cachedRender(_ block: Block, contentWidth width: CGFloat) -> NSAttributedString {
         guard let signature = renderSignature(for: block, contentWidth: width) else {
             renderCache[block.id] = nil
             return renderBlock(block, contentWidth: width)
@@ -814,9 +1364,8 @@ final class OutlineEditorController: NSObject {
 
     /// Width available to a row's content at this depth — the same number
     /// `layout()` gives the row, so renders and measurements agree.
-    private func contentWidth(forDepth depth: Int) -> CGFloat {
-        OutlineRowCell.contentWidth(
-            forDepth: depth, rowWidth: max(tableView.bounds.width, 100))
+    private func contentWidth(for row: Row) -> CGFloat {
+        OutlineMarkerLayout.contentWidth(origin: row.geometry.contentOrigin, rowWidth: rowLayoutWidth)
     }
 
     /// Block ids drift across re-parses (only `id::`-persisted blocks keep
@@ -831,82 +1380,85 @@ final class OutlineEditorController: NSObject {
     private func render(
         _ content: String, todoBlockID: UUID? = nil,
         contentWidth: CGFloat? = nil,
-        tableWidth: BlockRenderer.TableWidth = .max
+        tableWidth: BlockRenderer.TableWidth = .max, numberedHost: Bool = false
     ) -> NSAttributedString {
-        BlockRenderer.render(content: content, context: BlockRenderer.Context(
+        var context = BlockRenderer.Context(
             resolveBlockRef: { [weak app] id in app?.store.resolveBlock(id)?.block.content },
             assetsDir: app.store.assetsDir,
             inlineQuoteBar: false, // the row cell draws one continuous bar
-            resolveEmbed: { [weak self] target in self?.renderEmbed(target) },
+            resolveEmbed: { [weak self] target in
+                self?.renderEmbed(target, contentWidth: contentWidth)
+            },
             resolveQuery: { [weak self] expr in self?.renderQuery(expr) },
             contentWidth: contentWidth,
             tableWidth: tableWidth,
             todoBlockID: todoBlockID
-        ))
+        )
+        context.generatedRegionOnNewLine = numberedHost
+        return BlockRenderer.render(content: content, context: context)
     }
 
-    private func renderEmbed(_ target: EmbedTarget) -> NSAttributedString? {
-        renderEmbed(target, embedDepth: 0, visited: [])
+    /// Internal so layout tests can render a transclusion without opening a window.
+    func renderEmbed(
+        _ target: EmbedTarget, contentWidth: CGFloat? = nil
+    ) -> NSAttributedString? {
+        renderEmbed(target, embedDepth: 0, visited: [], contentWidth: contentWidth)
     }
 
-    /// A 6px filled circle inline bullet (matching `BulletView`'s dot), as a
-    /// text attachment so it renders at a fixed size regardless of font and sits
-    /// vertically centered on the line. Followed by a small gap.
-    private static let embedBulletImage: NSImage = {
-        let image = NSImage(size: NSSize(width: 6, height: 6))
-        image.lockFocus()
-        NSColor.secondaryLabelColor.withAlphaComponent(0.6).setFill()
-        NSBezierPath(ovalIn: NSRect(x: 0, y: 0, width: 6, height: 6)).fill()
-        image.unlockFocus()
+    /// Embedded and query rows use the outline bullet's diameter and color.
+    /// Zoom changes the cached diameter. The drawing handler resolves the color for the current appearance.
+    private static var embedBulletCache: (diameter: CGFloat, image: NSImage)?
+
+    private static func embedBulletImage(diameter: CGFloat) -> NSImage {
+        if let cached = embedBulletCache, cached.diameter == diameter { return cached.image }
+        let image = NSImage(size: NSSize(width: diameter, height: diameter), flipped: false) { rect in
+            NSColor.tertiaryLabelColor.setFill()
+            NSBezierPath(ovalIn: rect).fill()
+            return true
+        }
+        image.cacheMode = .never
+        embedBulletCache = (diameter, image)
         return image
-    }()
+    }
 
     private static func embedBullet() -> NSAttributedString {
+        let d = BulletView.dotDiameter()
         let attachment = NSTextAttachment()
-        attachment.image = embedBulletImage
-        // Center the 6px dot against the x-height of the 14pt body line.
-        attachment.bounds = CGRect(x: 0, y: 2, width: 6, height: 6)
+        attachment.image = embedBulletImage(diameter: d)
+        // Center the dot against the x-height of the body line.
+        let y = ((BlockRenderer.baseFont().xHeight - d) / 2).rounded()
+        attachment.bounds = CGRect(x: 0, y: y, width: d, height: d)
         let bullet = NSMutableAttributedString(attachment: attachment)
-        bullet.append(NSAttributedString(string: "  ", attributes: [.font: BlockRenderer.baseFont()]))
         return bullet
     }
 
-    /// Read-only render of a `{{embed …}}` target's subtree (§7.6): an indented,
-    /// bulleted, navigable transclusion with a left bar to mark it as embedded.
-    /// Nested embeds resolve up to `maxEmbedDepth`; cycles (a target already in
-    /// `visited`) and over-deep nesting return nil → rendered literally.
+    /// Render a read-only, navigable embed (§7.6). Return nil for a cycle or at the
+    /// nesting limit so the caller can show a link to the target.
     private func renderEmbed(
-        _ target: EmbedTarget, embedDepth: Int, visited: Set<EmbedTarget>
+        _ target: EmbedTarget, embedDepth: Int, visited: Set<EmbedTarget>,
+        contentWidth: CGFloat?
     ) -> NSAttributedString? {
         guard embedDepth < 4, !visited.contains(target) else { return nil }
         let rootBlocks: [Block]
+        let source: SourceNumbering
         let link: URL
         switch target {
         case .block(let id):
             guard let hit = app.store.resolveBlock(id) else { return nil }
             rootBlocks = [hit.block]
+            source = SourceNumbering(app: app, canonicalPage: hit.pageName)
             link = KnopoURL.block(id)
         case .page(let name):
-            let blocks = app.document(for: name).blocks
-            guard !blocks.isEmpty else { return nil }
-            rootBlocks = blocks
+            let doc = app.document(for: name)
+            guard !doc.blocks.isEmpty else { return nil }
+            rootBlocks = doc.blocks
+            source = SourceNumbering(app: app, canonicalPage: doc.name)
             link = KnopoURL.page(name)
         }
-        // Nested embeds resolve through this context, with the chain tracked so
-        // cycles break instead of looping.
         let nextVisited = visited.union([target])
-        let inner = BlockRenderer.Context(
-            resolveBlockRef: { [weak app] id in app?.store.resolveBlock(id)?.block.content },
-            assetsDir: app.store.assetsDir,
-            inlineQuoteBar: true,
-            resolveEmbed: { [weak self] t in
-                self?.renderEmbed(t, embedDepth: embedDepth + 1, visited: nextVisited)
-            },
-            tables: false // a transcluded table shows as its raw source (§5.2)
-        )
         let body = NSMutableAttributedString()
         var count = 0
-        func walk(_ blocks: [Block], depth: Int) {
+        func walk(_ blocks: [Block], origin: CGFloat) {
             for block in blocks {
                 guard count < 40 else { return } // cap huge embeds
                 count += 1
@@ -914,37 +1466,80 @@ final class OutlineEditorController: NSObject {
                     body.append(NSAttributedString(string: "\n",
                                                    attributes: [.font: BlockRenderer.baseFont()]))
                 }
-                // Indent + a real 6px bullet (a drawn circle, not a glyph) so it
-                // matches the outline's bullets exactly; the cell background
-                // marks the region as embedded.
-                let indent = String(repeating: "    ", count: depth)
+                // Keep the source block's bullet or number and its hanging indent.
                 let start = body.length
-                body.append(NSAttributedString(string: indent,
-                                               attributes: [.font: BlockRenderer.baseFont()]))
-                body.append(Self.embedBullet())
-                var blockContext = inner
+                let prefix = sourceMarkerPrefix(source.markers[block.id], slot: source.widths[block.id] ?? 0,
+                                                origin: origin)
+                body.append(prefix.text)
+                let hang = prefix.hang
+                let tableOrigin = Self.generatedRegionHorizontalPad + hang
+                let available = contentWidth.map {
+                    max(1, $0 - tableOrigin - Self.generatedRegionHorizontalPad)
+                }
+                var blockContext = BlockRenderer.Context(
+                    resolveBlockRef: { [weak app] id in
+                        app?.store.resolveBlock(id)?.block.content
+                    },
+                    assetsDir: app.store.assetsDir,
+                    inlineQuoteBar: true,
+                    resolveEmbed: { [weak self] t in
+                        self?.renderEmbed(
+                            t, embedDepth: embedDepth + 1, visited: nextVisited,
+                            contentWidth: available)
+                    },
+                    contentWidth: available,
+                    tableWidth: tableWidth(for: block)
+                )
+                blockContext.generatedRegionOnNewLine = block.isNumbered
                 blockContext.todoBlockID = block.id  // toggle the embedded block, not the source
-                body.append(BlockRenderer.render(content: block.content, context: blockContext))
-                applyHangingIndent(body, range: NSRange(location: start, length: body.length - start),
-                                   hang: bulletHangWidth(indent: indent))
-                if !block.collapsed { walk(block.children, depth: depth + 1) }
+                let rendered = BlockRenderer.render(content: block.content, context: blockContext)
+                    .mutableCopy() as! NSMutableAttributedString
+                body.append(rendered)
+                applySourceMarkerLayout(body, range: NSRange(location: start, length: body.length - start),
+                                        prefix: prefix)
+                if !block.collapsed {
+                    walk(block.children, origin: prefix.hang + OutlineRowCell.indentPerDepth
+                         - OutlineMarkerLayout.generatedGutter)
+                }
             }
         }
-        walk(rootBlocks, depth: 0)
+        walk(rootBlocks, origin: 0)
         guard body.length > 0 else { return nil }
-        // Breathing room between embedded blocks and within multi-line ones, so
-        // a transclusion isn't cramped (matches the query-result treatment).
         finishRegion(body, linkAll: link, interlineSpacing: 6, lineSpacing: 4) // click → source
         return body
     }
 
-    /// Common finishing for a generated, read-only region (an embed's subtree or
-    /// a query's results): marks the `.embedRegion` so the cell draws the grey
-    /// box, pins line height, adds vertical breathing room, and insets the whole
-    /// thing horizontally (baked into the paragraph styles so row-height
-    /// measurement stays consistent). `linkAll` makes the whole region one click
-    /// target (embeds → their source); query results set per-line links and pass
-    /// nil.
+    /// Moves paragraph indents, marker tabs, and table grids in the same coordinate system.
+    private func translateLayout(_ text: NSMutableAttributedString, range: NSRange, by offset: CGFloat) {
+        guard range.length > 0 else { return }
+        let ns = text.string as NSString
+        var position = range.location
+        while position < NSMaxRange(range) {
+            let paragraph = NSIntersectionRange(ns.paragraphRange(
+                for: NSRange(location: position, length: 0)), range)
+            var base: NSParagraphStyle?
+            text.enumerateAttribute(.paragraphStyle, in: paragraph) { value, _, stop in
+                if let value = value as? NSParagraphStyle { base = value; stop.pointee = true }
+            }
+            let style = (base?.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
+            style.firstLineHeadIndent += offset
+            style.headIndent += offset
+            style.tabStops = style.tabStops.map {
+                NSTextTab(textAlignment: $0.alignment, location: $0.location + offset, options: $0.options)
+            }
+            text.addAttribute(.paragraphStyle, value: style, range: paragraph)
+            position = NSMaxRange(paragraph)
+        }
+        text.enumerateAttribute(BlockRenderer.tableKey, in: range) { value, range, _ in
+            guard let grid = value as? BlockRenderer.TableGeometry else { return }
+            text.addAttribute(BlockRenderer.tableKey, value: BlockRenderer.TableGeometry(
+                columnEdges: grid.columnEdges.map { $0 + offset }, rowCount: grid.rowCount), range: range)
+        }
+    }
+
+    /// Mark the generated region for the cell background. Set spacing and indents in the
+    /// paragraph styles so measurement includes them. Embeds link to their source.
+    /// Query results supply a separate destination for each row.
     private func finishRegion(
         _ body: NSMutableAttributedString, linkAll: URL?,
         interlineSpacing: CGFloat = 0, lineSpacing: CGFloat = 0
@@ -958,72 +1553,107 @@ final class OutlineEditorController: NSObject {
         BlockRenderer.pinLineHeightPerParagraph(body)
         let ns = body.string as NSString
         let firstBreak = ns.range(of: "\n").location
-        addParagraphSpacing(to: body, before: 8,
-                            range: NSRange(location: 0,
-                                           length: firstBreak == NSNotFound ? body.length : firstBreak))
-        let lastBreak = ns.range(of: "\n", options: .backwards).location
-        if lastBreak != NSNotFound {
-            addParagraphSpacing(to: body, after: 8,
-                                range: NSRange(location: lastBreak + 1,
-                                               length: body.length - lastBreak - 1))
-        } else {
-            addParagraphSpacing(to: body, after: 8, range: full)
+        let first = NSRange(location: 0,
+                            length: firstBreak == NSNotFound ? body.length : firstBreak)
+        if !containsTable(body, in: first) {
+            addParagraphSpacing(to: body, before: 8, range: first)
         }
-        let leftPad: CGFloat = 14, rightPad: CGFloat = 14
+        let lastBreak = ns.range(of: "\n", options: .backwards).location
+        let last = lastBreak == NSNotFound ? full
+            : NSRange(location: lastBreak + 1, length: body.length - lastBreak - 1)
+        if !containsTable(body, in: last) {
+            addParagraphSpacing(to: body, after: 8, range: last)
+        }
+        let rightPad = Self.generatedRegionHorizontalPad
+        translateLayout(body, range: full, by: Self.generatedRegionHorizontalPad)
         body.enumerateAttribute(.paragraphStyle, in: full) { value, range, _ in
             let style = (value as? NSParagraphStyle)
                 .flatMap { $0.mutableCopy() as? NSMutableParagraphStyle } ?? NSMutableParagraphStyle()
-            style.firstLineHeadIndent += leftPad
-            style.headIndent += leftPad
+            let isTable = containsTable(body, in: range)
             if style.tailIndent == 0 { style.tailIndent = -rightPad }
-            // Breathing room between rows (paragraphs) so a result list isn't
-            // cramped; keeps the larger boundary spacing on the first/last line.
-            if interlineSpacing > 0 {
+            // Preserve any larger spacing already set at the region boundaries.
+            if interlineSpacing > 0, !isTable {
                 style.paragraphSpacing = max(style.paragraphSpacing, interlineSpacing)
             }
-            // …and between the wrapped/hard-broken lines *within* one block.
-            if lineSpacing > 0 {
+            if lineSpacing > 0, !isTable {
                 style.lineSpacing = max(style.lineSpacing, lineSpacing)
             }
             body.addAttribute(.paragraphStyle, value: style, range: range)
         }
     }
 
-    /// Paints `url` as the click target across `range`, but leaves any TODO
-    /// checkbox's `knopo://toggle-todo` link intact — so a checkbox inside a
-    /// query result or embed still toggles instead of navigating to the source.
+    private static let generatedRegionHorizontalPad: CGFloat = 14
+
+    private func containsTable(_ text: NSAttributedString, in range: NSRange) -> Bool {
+        var found = false
+        text.enumerateAttribute(BlockRenderer.tableKey, in: range) { value, _, stop in
+            if value != nil { found = true; stop.pointee = true }
+        }
+        return found
+    }
+
+    /// Renders a generated row with query-result links for tests.
+    func renderGeneratedRow(content: String, navigatingTo url: URL) -> NSAttributedString {
+        let row = NSMutableAttributedString(attributedString: BlockRenderer.render(
+            content: content,
+            context: BlockRenderer.Context(
+                resolveBlockRef: { [weak app] id in app?.store.resolveBlock(id)?.block.content },
+                assetsDir: app.store.assetsDir, inlineQuoteBar: true, tables: false)))
+        addNavigationLink(row, url, over: NSRange(location: 0, length: row.length))
+        return row
+    }
+
+    /// Fill unlinked ranges with the row destination. References and TODO checkboxes keep their own targets.
     private func addNavigationLink(_ body: NSMutableAttributedString, _ url: URL, over range: NSRange) {
         body.enumerateAttribute(.link, in: range) { value, sub, _ in
-            if let existing = value as? URL, existing.host == "toggle-todo" { return }
+            guard value == nil else { return }
             body.addAttribute(.link, value: url, range: sub)
         }
     }
 
-    /// Width of a query/embed row's leading indent + bullet, so wrapped lines can
-    /// hang-indent under the content rather than dropping to the region's edge.
-    private func bulletHangWidth(indent: String) -> CGFloat {
-        let s = NSMutableAttributedString(string: indent, attributes: [.font: BlockRenderer.baseFont()])
-        s.append(Self.embedBullet())
-        return ceil(s.size().width)
+    private struct MarkerPrefix {
+        var text: NSAttributedString
+        var origin: CGFloat
+        var hang: CGFloat
+        var tabs: [NSTextTab]
     }
 
-    /// Hangs wrapped lines under the content (after the bullet) by setting
-    /// `headIndent` to the bullet-prefix width. `finishRegion` later adds the
-    /// region's left padding to both indents, keeping the offset.
-    private func applyHangingIndent(_ text: NSMutableAttributedString, range: NSRange, hang: CGFloat) {
+    private func sourceMarkerPrefix(
+        _ marker: OutlineNumbering.Marker?, slot: CGFloat, origin: CGFloat
+    ) -> MarkerPrefix {
+        let right = origin + max(OutlineMarkerLayout.minimumSlot, slot)
+        let hang = right + OutlineMarkerLayout.gap
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: OutlineMarkerLayout.font, .foregroundColor: NSColor.secondaryLabelColor]
+        let text = NSMutableAttributedString(string: "\t", attributes: attributes)
+        if let marker { text.append(NSAttributedString(string: marker.label, attributes: attributes)) }
+        else { text.append(Self.embedBullet()) }
+        text.append(NSAttributedString(string: "\t", attributes: attributes))
+        let markerRight = marker == nil
+            ? right - OutlineMarkerLayout.bulletCenterOffset + BulletView.dotDiameter() / 2 : right
+        return MarkerPrefix(text: text, origin: origin, hang: hang,
+            tabs: [NSTextTab(textAlignment: .right, location: markerRight),
+                   NSTextTab(textAlignment: .left, location: hang)])
+    }
+
+    private func applySourceMarkerLayout(
+        _ text: NSMutableAttributedString, range: NSRange, prefix: MarkerPrefix
+    ) {
         guard range.length > 0 else { return }
-        let base = text.attribute(.paragraphStyle, at: range.location + range.length - 1,
-                                  effectiveRange: nil) as? NSParagraphStyle
-        let style = (base?.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
-        style.firstLineHeadIndent = 0
-        style.headIndent = hang
-        text.addAttribute(.paragraphStyle, value: style, range: range)
+        translateLayout(text, range: range, by: prefix.hang)
+        let first = NSIntersectionRange((text.string as NSString).paragraphRange(
+            for: NSRange(location: range.location, length: 0)), range)
+        let style = (text.attribute(.paragraphStyle, at: range.location, effectiveRange: nil)
+            as! NSParagraphStyle).mutableCopy() as! NSMutableParagraphStyle
+        style.firstLineHeadIndent = prefix.origin
+        style.tabStops = prefix.tabs + style.tabStops.filter { $0.location > prefix.hang }
+        text.addAttribute(.paragraphStyle, value: style, range: first)
     }
 
     /// Read-only render of a `{{query …}}` expression's results (§17): matching
     /// blocks grouped by page, capped, click-to-navigate. The host block (set in
     /// `renderBlock`) is excluded so a query never lists itself.
-    private func renderQuery(_ expr: QueryExpr) -> NSAttributedString? {
+    func renderQuery(_ expr: QueryExpr) -> NSAttributedString? {
         let cap = 50
         guard let result = try? app.store.cache.runQuery(
             expr, excluding: renderingBlockID, limit: cap) else { return nil }
@@ -1038,7 +1668,7 @@ final class OutlineEditorController: NSObject {
         }
 
         if result.hits.isEmpty {
-            line(NSAttributedString(string: "No matching blocks", attributes: [
+            line(NSAttributedString(string: L("No matching blocks"), attributes: [
                 .font: BlockRenderer.baseFont(), .foregroundColor: NSColor.tertiaryLabelColor]))
             finishRegion(body, linkAll: nil, interlineSpacing: 9, lineSpacing: 4)
             return body
@@ -1050,13 +1680,17 @@ final class OutlineEditorController: NSObject {
             inlineQuoteBar: true,
             tables: false) // a table in a result row shows as its raw source (§5.2)
         var lastPage: String?
+        var sources: [String: SourceNumbering] = [:]
         for hit in result.hits {
+            if sources[hit.pageDisplayName] == nil {
+                sources[hit.pageDisplayName] = SourceNumbering(app: app, canonicalPage: hit.pageDisplayName)
+            }
+            let source = sources[hit.pageDisplayName]!
+            let marker = source.markers[hit.blockID]
             if hit.pageDisplayName != lastPage {
                 lastPage = hit.pageDisplayName
-                // Journal pages show their pretty date ("Apr 21st, 2026"), not
-                // the raw ISO / Logseq underscore filename form.
-                let title = JournalDate(pageName: hit.pageDisplayName)?.displayName
-                    ?? hit.pageDisplayName
+                // Use the journal's display date for the page heading.
+                let title = app.displayTitle(for: hit.pageDisplayName)
                 line(NSAttributedString(string: title, attributes: [
                     .font: NSFont.systemFont(ofSize: BlockRenderer.baseFontSize, weight: .semibold),
                     .foregroundColor: NSColor.secondaryLabelColor,
@@ -1065,26 +1699,26 @@ final class OutlineEditorController: NSObject {
             // An empty block (e.g. a page-properties block surfaced by a
             // page-property query) has nothing to show; the clickable page header
             // above already lists the page, so skip the blank bullet row.
-            if hit.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
-            let row = NSMutableAttributedString(
-                string: "    ", attributes: [.font: BlockRenderer.baseFont()])
-            row.append(Self.embedBullet())
+            if marker == nil && hit.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+            let prefix = sourceMarkerPrefix(marker, slot: source.widths[hit.blockID] ?? 0, origin: OutlineRowCell.indentPerDepth)
+            let row = NSMutableAttributedString(attributedString: prefix.text)
             var hitContext = inner
             hitContext.todoBlockID = hit.blockID  // toggle this hit's block, not the host
             row.append(BlockRenderer.render(content: hit.content, context: hitContext))
-            // The whole result row navigates to that block — except its TODO
-            // checkbox, which keeps its toggle link. Carry the page name (not a
-            // bare block id) — the index id may not survive a re-parse, so a
-            // name-less block link can fail to resolve its page.
-            addNavigationLink(row, KnopoURL.block(hit.blockID, onPage: hit.pageDisplayName),
-                              over: NSRange(location: 0, length: row.length))
-            applyHangingIndent(row, range: NSRange(location: 0, length: row.length),
-                               hang: bulletHangWidth(indent: "    "))
+            // The row navigates to that block where nothing else links. Carry
+            // the page name, not a bare block id: the index id may not survive
+            // a re-parse, and then the page cannot be resolved.
+            let range = NSRange(location: 0, length: row.length)
+            row.addAttribute(.queryResultBlockID, value: hit.blockID, range: range)
+            addNavigationLink(row, KnopoURL.block(hit.blockID, onPage: hit.pageDisplayName), over: range)
+            applySourceMarkerLayout(row, range: range, prefix: prefix)
             line(row)
         }
         if result.total > result.hits.count {
             line(NSAttributedString(
-                string: "showing \(result.hits.count) of \(result.total)", attributes: [
+                string: String(localized: "showing \(result.hits.count) of \(result.total)",
+                               comment: "Query result footer: how many of the matches are listed"),
+                attributes: [
                     .font: NSFont.systemFont(ofSize: BlockRenderer.baseFontSize - 2),
                     .foregroundColor: NSColor.tertiaryLabelColor]))
         }
@@ -1106,23 +1740,25 @@ final class OutlineEditorController: NSObject {
         string.addAttribute(.paragraphStyle, value: base, range: range)
     }
 
+    private func tableWidth(for block: Block) -> BlockRenderer.TableWidth {
+        block.properties.first { $0.key == BlockRenderer.TableWidth.propertyKey }
+            .map { BlockRenderer.TableWidth(propertyValue: $0.value) } ?? .max
+    }
+
     /// Renders a block's content plus a dimmed `key:: value` area for its user
     /// properties, so properties are visible (and editable on focus) — §3.2.
     private func renderBlock(_ block: Block, contentWidth: CGFloat) -> NSAttributedString {
         // Tracked so a `{{query}}` can exclude its own host block from results.
         renderingBlockID = block.id
         defer { renderingBlockID = nil }
-        let tableWidth = block.properties
-            .first { $0.key == BlockRenderer.TableWidth.propertyKey }
-            .map { BlockRenderer.TableWidth(propertyValue: $0.value) } ?? .max
-        let out = render(block.content, todoBlockID: block.id,
-                         contentWidth: contentWidth, tableWidth: tableWidth)
-            .mutableCopy() as! NSMutableAttributedString
+        let body = render(block.content, todoBlockID: block.id,
+                         contentWidth: contentWidth, tableWidth: tableWidth(for: block), numberedHost: block.isNumbered)
         let shown = block.properties.filter {
             !Block.hiddenPropertyKeys.contains($0.key)
                 && !Block.editOnlyPropertyKeys.contains($0.key)
         }
-        guard !shown.isEmpty else { return out }
+        guard !shown.isEmpty else { return body }
+        let out = body.mutableCopy() as! NSMutableAttributedString
         let keyAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: BlockRenderer.baseFontSize, weight: .medium),
             .foregroundColor: NSColor.tertiaryLabelColor,
@@ -1139,40 +1775,69 @@ final class OutlineEditorController: NSObject {
             out.append(NSAttributedString(string: "\(prop.key): ", attributes: keyAttrs))
             out.append(NSAttributedString(string: prop.value, attributes: valueAttrs))
         }
-        // Pin the appended property lines to the block's line height (so
-        // focused/unfocused heights stay equal — same lines, same metrics). Only
-        // those lines: the body was pinned by the renderer, which gives a table's
-        // rows their own taller metrics.
+        // Property lines use body metrics in both rendered and focused views.
+        // Leave the content's heading and table metrics intact.
         BlockRenderer.pinLineHeight(
-            out, BlockRenderer.lineHeight(forSource: block.content),
+            out, BlockRenderer.lineHeight(forSource: ""),
             range: NSRange(location: bodyLength, length: out.length - bodyLength))
         return out
     }
 
-    /// Full reload from the store, then re-attaches the shared editor to the
-    /// given block (if still visible).
+    private func animateStructuralEdit(insertedID: UUID? = nil, removingIDs: Set<UUID> = [],
+                                       contentMove: (from: UUID, to: UUID)? = nil,
+                                       duration: CFTimeInterval = BlockEditAnimation.defaultDuration,
+                                       _ updates: () -> Void) {
+        defer { tableView.blockEditAnimation.didFinishEdit() }
+        // Merging into an empty block keeps its ID but moves the other block's text.
+        // Slide that text from its old row instead of fading a duplicate there.
+        let fadingIDs = contentMove.map { removingIDs.subtracting([$0.from]).union([$0.to]) }
+            ?? removingIDs
+        var snapshot = tableView.blockEditAnimation.prepare(
+            in: tableView, removingIDs: fadingIDs, rowAt: animationRow(at:))
+        if let move = contentMove, let position = snapshot?.positions[move.from] {
+            snapshot?.positions[move.to] = position
+        }
+        updates()
+        if let snapshot {
+            tableView.blockEditAnimation.animate(
+                in: tableView, from: snapshot, insertedID: insertedID,
+                duration: duration, rowAt: animationRow(at:))
+        }
+    }
+
+    private func animationRow(at index: Int) -> (id: UUID, x: CGFloat)? {
+        guard rows.indices.contains(index) else { return nil }
+        return (rows[index].block.id, rows[index].geometry.contentOrigin)
+    }
+
+    /// Refresh rows from the store and restore the editor if its block is still visible.
     private func reloadAndFocus(
-        _ id: UUID?, selection: NSRange?, reuseStaticRenders: Bool = true
+        _ id: UUID?, selection: NSRange?, reuseStaticRenders: Bool = true,
+        folding: Bool = false, indenting: Bool = false
     ) {
+        tableView.blockEditAnimation.cancel()
+        if !folding { tableView.cancelHeightAnimation() }
         let old = rows
         let previousFocus = focusedBlockID
         rebuildRows(reusingStaticRendersFrom: reuseStaticRenders ? old : nil)
-        // Move the focus marker BEFORE applying row updates: unlike the old
-        // full `reloadData()` (lazy — cells materialized after `attachEditor`
-        // updated the marker), row-level reloads reconfigure synchronously, and
-        // `viewFor` embeds the editor into whichever row matches
-        // `focusedBlockID`. With the stale marker, the previously-focused row
-        // would reconfigure into editing state (rendered text hidden) and then
-        // lose the editor to the new row — leaving it blank.
+        remapSelection(from: old)
+        // Row updates configure cells synchronously. Set the focus ID first so the old
+        // row shows its rendered text when the editor moves to the new row.
         let newFocus = id.flatMap { target in
             rows.contains { $0.block.id == target } ? target : nil
         }
         focusedBlockID = newFocus
-        let reloadedIDs = applyRowChanges(from: old)
-        // The row that hosted the editor isn't necessarily in the changed set —
-        // Enter at the end of a block leaves its content (and so its cached
-        // render) untouched — but its cell is in editing state. Reload it so it
-        // shows its rendered content again once the editor moves elsewhere.
+        let reloadedIDs: Set<UUID>
+        if reuseStaticRenders {
+            reloadedIDs = applyRowChanges(from: old, folding: folding, indenting: indenting)
+        } else {
+            // Global style changes affect every row. Updating all their heights
+            // in place makes AppKit prepare rows across the old and new frames.
+            // A full reload discards that geometry and creates only visible cells.
+            reloadedIDs = reloadAllRows()
+        }
+        // A split at the end of a block can move the editor without changing the old row's
+        // text. Reload that cell so its rendered content becomes visible again.
         if let previousFocus, previousFocus != newFocus,
            !reloadedIDs.contains(previousFocus),
            let prevIndex = rows.firstIndex(where: { $0.block.id == previousFocus }) {
@@ -1180,69 +1845,114 @@ final class OutlineEditorController: NSObject {
         }
         tableView.invalidateIntrinsicContentSize()
         if let newFocus {
-            attachEditor(to: newFocus, selection: selection, startSession: false)
+            // Keep the editor attached when only the outline structure changed.
+            // Reattaching repeats highlighting and text layout before the slide.
+            if !(folding || indenting) || previousFocus != newFocus || editor.window == nil
+                || reloadedIDs.contains(newFocus)
+                || (editSession?.current.id == newFocus && editSession?.current.text != editor.string) {
+                attachEditor(to: newFocus, selection: selection, startSession: false)
+            } else if indenting {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.focusedBlockID == newFocus else { return }
+                    self.editor.revealCaret()
+                }
+            }
         } else {
             editor.removeFromSuperview()
         }
     }
 
-    /// Applies the old→new `rows` difference with row-level table updates. A
-    /// full `reloadData()` drops every materialized cell and re-creates (and
-    /// re-lays-out) each visible one — the dominant cost of a structural edit
-    /// on a large page, where a split/indent/move touches only a couple of
-    /// rows. Unchanged rows keep their live cells untouched.
-    private func applyRowChanges(from old: [Row]) -> Set<UUID> {
+    /// Apply row-level changes so a split, indent, or move can reuse the other visible cells.
+    private func applyRowChanges(from old: [Row], folding: Bool = false,
+                                 indenting: Bool = false) -> Set<UUID> {
         guard tableView.numberOfRows == old.count else {
-            tableView.reloadData()
-            return Set(rows.map(\.block.id))
+            return reloadAllRows()
         }
         let diff = rows.map(\.block.id).difference(from: old.map(\.block.id))
         // A wholesale change (an external reload re-mints every volatile id)
         // diffs into ~2n edits; a plain reload is cheaper.
-        guard diff.count <= max(8, rows.count / 2) else {
-            tableView.reloadData()
-            return Set(rows.map(\.block.id))
+        // Folding can hide most of a page. Keep the surviving cells in place.
+        guard folding || diff.count <= max(8, rows.count / 2) else {
+            return reloadAllRows()
         }
         if !diff.isEmpty {
-            tableView.beginUpdates()
+            var removed = IndexSet()
+            var inserted = IndexSet()
             for change in diff {
                 switch change {
                 case .remove(let offset, _, _):
-                    tableView.removeRows(at: IndexSet(integer: offset), withAnimation: [])
+                    removed.insert(offset)
                 case .insert(let offset, _, _):
-                    tableView.insertRows(at: IndexSet(integer: offset), withAnimation: [])
+                    inserted.insert(offset)
                 }
             }
-            tableView.endUpdates()
+            let animate = folding && tableView.window != nil
+                && app.preferences.animationsEnabled
+            tableView.performRowUpdates(animated: animate) {
+                tableView.beginUpdates()
+                if !removed.isEmpty {
+                    tableView.removeRows(at: removed,
+                                         withAnimation: animate ? [.slideUp, .effectFade] : [])
+                }
+                if !inserted.isEmpty {
+                    tableView.insertRows(at: inserted,
+                                         withAnimation: animate ? [.slideDown, .effectFade] : [])
+                }
+                tableView.endUpdates()
+            }
         }
-        // Surviving rows whose visuals changed re-configure. The rendered
-        // comparison is by identity: the render cache returns the same instance
-        // for an unchanged block, and deliberately fresh instances for
-        // re-rendered ones — including `{{query}}`/`{{embed}}` blocks, which are
-        // never cached so their results stay live.
+        // Compare rendered strings by identity. The cache reuses the same instance for unchanged
+        // blocks. Queries and embeds get fresh instances because their results can change elsewhere.
         var oldByID: [UUID: Row] = [:]
         for row in old { oldByID[row.block.id] = row }
         var changed: [Int] = []
+        var reloaded: [Int] = []
         for (index, row) in rows.enumerated() {
             guard let prev = oldByID[row.block.id] else { continue } // freshly inserted
-            if prev.rendered !== row.rendered
+            let needsRenderReload = prev.rendered !== row.rendered
+                && !(folding && row.block.id == focusedBlockID)
+            if needsRenderReload
                 || prev.depth != row.depth
                 || prev.hasChildren != row.hasChildren
-                || prev.block.collapsed != row.block.collapsed {
+                || prev.marker != row.marker || prev.geometry != row.geometry {
                 changed.append(index)
+                let cell = tableView.view(atColumn: 0, row: index, makeIfNecessary: false)
+                    as? OutlineRowCell
+                if row.block.id == focusedBlockID, let cell,
+                   OutlineRowCell.enclosing(editor) === cell {
+                    // Typing leaves the static render stale. Refresh the row
+                    // without replacing or re-highlighting its editor.
+                    configure(cell, at: index)
+                } else if indenting && !needsRenderReload {
+                    cell?.updateMarker(row.marker, geometry: row.geometry, source: row.block.content)
+                    cell?.updateStructure(
+                        depth: row.depth, hasChildren: row.hasChildren && row.block.id != zoom,
+                        collapsed: row.block.collapsed && row.block.id != zoom,
+                        isEmptyLeaf: !row.block.isNumbered && Self.hidesBullet(
+                            content: row.block.content, hasChildren: row.hasChildren,
+                            isFocused: row.block.id == focusedBlockID, isOnlyRow: rows.count == 1))
+                } else {
+                    reloaded.append(index)
+                }
+            } else if prev.block.collapsed != row.block.collapsed {
+                let cell = tableView.view(atColumn: 0, row: index, makeIfNecessary: false)
+                    as? OutlineRowCell
+                cell?.updateFoldState(collapsed: row.block.collapsed && row.block.id != zoom)
             }
         }
         if !changed.isEmpty {
             let previousHeights = changed.map { tableView.rect(ofRow: $0).height }
-            tableView.reloadData(
-                forRowIndexes: IndexSet(changed), columnIndexes: IndexSet(integer: 0))
+            if !reloaded.isEmpty {
+                tableView.reloadData(
+                    forRowIndexes: IndexSet(reloaded), columnIndexes: IndexSet(integer: 0))
+            }
             let heightChanges = zip(changed, previousHeights).compactMap { index, previous in
                 abs(previous - self.tableView(tableView, heightOfRow: index)) > 0.5
                     ? index : nil
             }
             noteHeightChanged(heightChanges)
         }
-        return Set(changed.map { rows[$0].block.id })
+        return Set(reloaded.map { rows[$0].block.id })
     }
 
     private func reloadRow(_ index: Int) {
@@ -1266,102 +1976,208 @@ final class OutlineEditorController: NSObject {
         tableView.invalidateIntrinsicContentSize()
     }
 
-    /// Re-renders the rows whose rendered form depends on the row width — tables,
-    /// whose columns are laid out to fit it (§5.2). Their cache entries went stale
-    /// with the width, so `cachedRender` re-runs them and leaves everything else
-    /// untouched.
-    private func rerenderWidthDependentRows() {
-        for index in rows.indices where BlockKind.classify(rows[index].block.content).isTable {
-            let rendered = cachedRender(rows[index].block, depth: rows[index].depth)
-            guard rendered !== rows[index].rendered else { continue }
-            rows[index].rendered = rendered
-            reloadRow(index)
-        }
+    /// Re-renders tables and embeds when their available width changes.
+    /// An embed can contain tables at any depth.
+    private func rerenderWidthDependentRow(_ index: Int) -> Bool {
+        let row = rows[index]
+        let width = contentWidth(for: row)
+        guard row.renderedWidth != width else { return false }
+        guard BlockKind.classify(row.block.content).isTable
+            || (row.block.content.contains("{{embed")
+                && containsTable(row.rendered, in: NSRange(location: 0, length: row.rendered.length))) else { return false }
+        let rendered = cachedRender(row.block, contentWidth: width)
+        guard rendered !== row.rendered else { return false }
+        rows[index].rendered = rendered
+        rows[index].renderedWidth = width
+        return row.block.id != focusedBlockID
     }
 
-    private func widthDidChange() {
-        guard !isLiveResizing else {
-            needsWidthRefreshAfterLiveResize = true
-            return
-        }
+    private var widthNeedsMeasurement: Bool {
+        measuredTableWidth.map { abs($0 - max(100, tableView.bounds.width)) > 0.5 } ?? true
+    }
+
+    func invalidateWidthMeasurement() {
+        // Queue work even when SwiftUI returns to an already measured width.
+        // AppKit may have replaced row heights during an intermediate probe.
+        needsFullWidthRefresh = true
         scheduleWidthRefresh()
     }
 
-    private var isLiveResizing: Bool {
-        tableView.inLiveResize || tableView.window?.inLiveResize == true
+    func refreshVisibleWidth() {
+        guard needsFullWidthRefresh,
+              measuredTableWidth == nil || !OutlineScrollAnchor.isLiveResizing(tableView),
+              let scroll = tableView.enclosingScrollView,
+              tableView.convert(scroll.contentView.bounds, from: scroll.contentView).intersects(tableView.bounds) else { return }
+        // A newly exposed day can attach after the queued width pass. Give its
+        // first frame correct heights. Established tables stay deferred.
+        if measuredTableWidth == nil { refreshRowsForWidth() }
+        else { scheduleWidthRefresh() }
     }
 
-    private func liveResizeDidEnd() {
-        guard needsWidthRefreshAfterLiveResize else { return }
-        needsWidthRefreshAfterLiveResize = false
+    private func widthDidChange() {
+        guard needsFullWidthRefresh || widthNeedsMeasurement else { return }
         scheduleWidthRefresh()
     }
 
     private func scheduleWidthRefresh() {
         guard !widthRefreshScheduled else { return }
         widthRefreshScheduled = true
-        // Deferred: noteHeightOfRows inside layout would recurse.
+        // Defer row-height changes until SwiftUI has finished placing its views.
+        // Invalidating intrinsic height from setFrameSize can keep the native
+        // window resize in a loop that recreates journal days.
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.widthRefreshScheduled = false
-            guard !self.isLiveResizing else {
-                self.needsWidthRefreshAfterLiveResize = true
-                return
-            }
             self.refreshRowsForWidth()
         }
     }
 
     private func refreshRowsForWidth() {
-        rerenderWidthDependentRows()
-        let count = min(rows.count, tableView.numberOfRows)
-        if count > 0 {
-            noteHeightChanged(Array(0..<count))
-        } else {
-            tableView.invalidateIntrinsicContentSize()
+        guard tableView.window != nil else {
+            needsFullWidthRefresh = true
+            return
         }
+        let viewport = tableView.enclosingScrollView.map {
+            tableView.convert($0.contentView.bounds, from: $0.contentView)
+        } ?? tableView.bounds
+        let live = OutlineScrollAnchor.isLiveResizing(tableView)
+        // Lazy journal days keep their old height until they become visible.
+        // Other outlines finish measuring after the drag, before the next scroll.
+        if !viewport.intersects(tableView.bounds), inJournalFeed || live {
+            needsFullWidthRefresh = true
+            return
+        }
+        measuredTableWidth = max(100, tableView.bounds.width)
+        let count = min(rows.count, tableView.numberOfRows)
+        needsFullWidthRefresh = live
+        let first = needsFullWidthRefresh ? max(0, tableView.row(at: NSPoint(x: 0, y: viewport.minY))) : 0
+        var remaining = needsFullWidthRefresh ? viewport.height * 1.5 : CGFloat.infinity
+        var changedRenders = IndexSet()
+        var changedHeights: [Int] = []
+        // Use new heights to fill the viewport. Old heights underestimate how
+        // many rows become visible when a narrow window is widened.
+        for index in min(first, count)..<count {
+            guard remaining > 0 else { break }
+            if rerenderWidthDependentRow(index) { changedRenders.insert(index) }
+            let old = tableView.rect(ofRow: index)
+            let height = self.tableView(tableView, heightOfRow: index)
+            if abs(old.height - height) > 0.5 { changedHeights.append(index) }
+            let clipped = index == first ? max(0, viewport.minY - old.minY) : 0
+            remaining -= max(OutlineRowCell.minRowHeight / 2, height - clipped)
+        }
+        // Only anchor an actual change. Newly attached days often already
+        // have the right heights and must not interrupt normal scrolling.
+        if !changedHeights.isEmpty || !changedRenders.isEmpty {
+            OutlineScrollAnchor.preserve(beforeResizing: tableView, widthChanged: true)
+        }
+        // Keep the editor in its cell, including any marked text. Height
+        // updates do not need to reset its content, focus, or scroll position.
+        noteHeightChanged(changedHeights)
+        if !changedRenders.isEmpty {
+            tableView.reloadData(forRowIndexes: changedRenders,
+                                 columnIndexes: IndexSet(integer: 0))
+        }
+        revealIfPossible()
+    }
+
+    func scrollAnchorBlock(at row: Int) -> UUID? {
+        rows.indices.contains(row) ? rows[row].block.id : nil
+    }
+
+    func scrollAnchorRow(for blockID: UUID) -> Int? {
+        rows.firstIndex { $0.block.id == blockID }
     }
 
     // MARK: - Focus and the shared editor
 
     func focusBlock(_ id: UUID, selection: NSRange?) {
-        // Editing exits node selection everywhere. Clear another editor's
-        // selection (journal home / panes) if it owns one…
+        tableView.blockEditAnimation.cancel()
+        // Editing clears block selection in this outline and any other outline that owns it.
         if let owner = Self.selectionOwner, owner !== self { owner.clearSelection() }
-        Self.selectionOwner = nil
-        // …and clear our own, redrawing the stale rows so their dark-blue
-        // highlight doesn't linger next to the focused block.
-        if hasSelection {
-            let stale = selectedRows
-            selectedRows = []
-            selectionAnchor = nil
-            stale.forEach(reloadRow)
-        }
-        flushEditSessionUndo() // close the previous block's typing into one undo step
+        clearSelection()
+        flushEditSessionUndo()
         let previous = focusedBlockID
         attachEditor(to: id, selection: selection, startSession: true)
         if let previous, previous != id,
            let prevIndex = rows.firstIndex(where: { $0.block.id == previous }) {
             rows[prevIndex].rendered = cachedRender(rows[prevIndex].block,
-                                                    depth: rows[prevIndex].depth)
+                                                    contentWidth: contentWidth(for: rows[prevIndex]))
+            rows[prevIndex].renderedWidth = contentWidth(for: rows[prevIndex])
             reloadRow(prevIndex)
         }
     }
 
+    /// A blank metadata line hands writing back to the page's first block.
+    func focusAfterPageProperties() {
+        guard zoom == nil else { return }
+        let id = app.document(for: pageName).blocks.first?.id ?? materialiseFirstBlock()
+        reloadAndFocus(id, selection: NSRange(location: 0, length: 0))
+    }
+
+    private var firstBlockForPageProperty: Block? {
+        guard zoom == nil, pagePropertySession != nil, let session = editSession,
+              let id = focusedBlockID, app.document(for: pageName).blocks.first?.id == id else { return nil }
+        let first = app.firstTypingEntry(for: session.current.typingSession)
+        let document = first?.before.first ?? session.before
+        let editor = first?.editor?.before ?? session.initial
+        guard let block = document.blocks.first, block.id == id, editor.text.isEmpty,
+              block.content.isEmpty, block.properties.isEmpty, block.children.isEmpty else { return nil }
+        return block
+    }
+
+    private func isEditingPageTags(_ text: String) -> Bool {
+        text.prefix(6).lowercased() == "tags::" && firstBlockForPageProperty != nil
+    }
+
+    /// Completing a property in an initially empty first block starts page metadata.
+    private func promoteFirstPropertyLine() -> Bool {
+        guard let original = firstBlockForPageProperty, let metadata = pagePropertySession,
+              let session = editSession,
+              !editor.string.contains(where: { $0.isNewline }),
+              let property = PageParser.matchProperty(editor.string),
+              PageDocument.isValidPreambleProperty(property),
+              app.activeMetadataSession?.finish() != false else { return false }
+        var document = app.document(for: pageName)
+        // Keep the empty block's identity for references and for the body that follows.
+        document.blocks[0] = original
+        let before = document
+        let index = document.preambleProperties.count
+        guard document.insertPreambleProperty(property, at: index) else { return false }
+        let state = OutlineEditorSnapshot(block: original, selection: NSRange(location: 0, length: 0))
+        app.commit(document, undoLabel: L("Edit Page Properties"), before: before,
+                   editor: undoEditing(before: state, after: state), numberingChanged: false,
+                   replacingTyping: session.current.typingSession)
+        // The property and its typing are one undo step, not a transient block-property edit.
+        editSession = nil
+        endEditing()
+        reloadAndFocus(nil, selection: nil)
+        app.dataVersion += 1
+        metadata.begin(app: app, pageName: pageName, index: index + 1, inserting: true)
+        return true
+    }
+
     private func attachEditor(to id: UUID, selection: NSRange?, startSession: Bool) {
         guard let index = rows.firstIndex(where: { $0.block.id == id }) else { return }
+        let block = rows[index].block
+        if editSession?.current.id != id {
+            let state = OutlineEditorSnapshot(block: block, selection: selection ?? NSRange(location: 0, length: 0))
+            editSession = EditSession(before: app.document(for: pageName), initial: state, current: state)
+        }
         if startSession && focusedBlockID != id {
-            editSessionBefore = app.document(for: pageName)
+            editSession?.before = app.document(for: pageName)
+            if let state = editSession?.current { editSession?.initial = state }
         }
         focusedBlockID = id
         endOtherEditing()
         // Undo/redo has to be able to close this typing run first (§13).
         app.closePendingEdit = { [weak self] in self?.closeEditSessionForUndo() }
+        app.focusedOutline = self
         // A hint only on the sole block of an otherwise-empty page (SPEC §5.4);
         // set on every attach, so a reused editor never carries a stale one.
         editor.emptyHint = rows.count == 1 ? BlockRenderer.emptyBlockHint : nil
         // Edit the full source — content plus user `key:: value` lines (§3.2).
-        editor.setContent(rows[index].block.editableSource)
+        editor.setContent(editSession?.current.text ?? block.editableSource)
+        autocomplete.pagePropertyEditing = isEditingPageTags(editor.string)
         guard let cell = tableView.view(atColumn: 0, row: index, makeIfNecessary: true)
             as? OutlineRowCell else { return }
         cell.embedEditor(editor)
@@ -1386,11 +2202,8 @@ final class OutlineEditorController: NSObject {
         }
     }
 
-    /// One row per window is being edited at a time. Each outline normally ends
-    /// its own session when its editor resigns, but that runs through the editor's
-    /// *weak* `actions`, so an outline that has gone away can leave its editor
-    /// embedded and lit up with no one to clean it up. The incoming editor is the
-    /// one party guaranteed to still be here, so it does the clearing.
+    /// Each window has one active block editor. If its outline was released, the editor's
+    /// weak actions delegate can no longer end the session. Clear it when the next editor attaches.
     private func endOtherEditing() {
         guard let root = tableView.window?.contentView else { return }
         for stray in Self.embeddedEditors(in: root) where stray !== editor {
@@ -1415,13 +2228,14 @@ final class OutlineEditorController: NSObject {
         flushEditSessionUndo()
         autocomplete.dismiss()
         focusedBlockID = nil
-        editSessionBefore = nil
+        editSession = nil
         editor.removeFromSuperview()
         if tableView.window?.firstResponder === editor {
             tableView.window?.makeFirstResponder(tableView)
         }
         if let index = rows.firstIndex(where: { $0.block.id == id }) {
-            rows[index].rendered = cachedRender(rows[index].block, depth: rows[index].depth)
+            rows[index].rendered = cachedRender(rows[index].block, contentWidth: contentWidth(for: rows[index]))
+            rows[index].renderedWidth = contentWidth(for: rows[index])
             reloadRow(index)
         }
     }
@@ -1429,6 +2243,18 @@ final class OutlineEditorController: NSObject {
     // MARK: - Node selection (SPEC §13)
 
     private var hasSelection: Bool { !selectedRows.isEmpty }
+
+    private func remapSelection(from old: [Row]) {
+        guard hasSelection || selectionActive != nil else { return }
+        let ids = Set(selectedRows.compactMap { old.indices.contains($0) ? old[$0].block.id : nil })
+        let anchorID = selectionAnchor.flatMap { old.indices.contains($0) ? old[$0].block.id : nil }
+        let activeID = selectionActive.flatMap { old.indices.contains($0) ? old[$0].block.id : nil }
+        // Selection follows surviving blocks as their row indexes change.
+        selectedRows = Set(rows.indices.filter { ids.contains(rows[$0].block.id) })
+        selectionAnchor = rows.firstIndex { $0.block.id == anchorID } ?? selectedRows.min()
+        selectionActive = rows.firstIndex { $0.block.id == activeID } ?? selectedRows.max()
+        if selectedRows.isEmpty, Self.selectionOwner === self { Self.selectionOwner = nil }
+    }
 
     private func setSelection(_ rows: Set<Int>, anchor: Int?, active: Int? = nil) {
         if rows.isEmpty {
@@ -1438,14 +2264,21 @@ final class OutlineEditorController: NSObject {
             if let owner = Self.selectionOwner, owner !== self { owner.clearSelection() }
             Self.selectionOwner = self
         }
+        let changed = selectedRows.symmetricDifference(rows)
         selectedRows = rows
         selectionAnchor = anchor
         selectionActive = active ?? anchor   // the moving end for Shift+↑/↓
-        tableView.reloadData()
+        // Selection changes only the fill. Reloading here leaves pending height
+        // queries that can read the new row indexes during a subsequent deletion.
+        for index in changed where index >= 0 && index < tableView.numberOfRows {
+            let cell = tableView.view(atColumn: 0, row: index, makeIfNecessary: false)
+                as? OutlineRowCell
+            cell?.setBlockSelected(rows.contains(index))
+        }
     }
 
     private func clearSelection() {
-        guard hasSelection else { return }
+        guard hasSelection || selectionActive != nil else { return }
         setSelection([], anchor: nil)
     }
 
@@ -1453,23 +2286,24 @@ final class OutlineEditorController: NSObject {
     private func handleSelectionKeyDown(_ event: NSEvent) -> Bool {
         guard focusedBlockID == nil, !rows.isEmpty else { return false }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let resumeRow = flags.isDisjoint(with: [.command, .control, .option, .shift]) ? selectionActive : nil
         switch event.keyCode {
-        case 126: // Up
-            guard hasSelection else { return false }
-            if flags.contains(.option) { moveSelection(by: -1) }
-            else { stepSelection(up: true, extend: flags.contains(.shift)) }
+        case 125, 126: // Down / Up
+            let up = event.keyCode == 126
+            if !hasSelection {
+                guard let index = resumeRow else { return false }
+                setSelection([index], anchor: index)
+                tableView.scrollRowToVisible(index)
+            } else if flags.contains(.option) {
+                moveSelection(by: up ? -1 : 1)
+            } else {
+                stepSelection(up: up, extend: flags.contains(.shift))
+            }
             return true
-        case 125: // Down
-            guard hasSelection else { return false }
-            if flags.contains(.option) { moveSelection(by: 1) }
-            else { stepSelection(up: false, extend: flags.contains(.shift)) }
-            return true
-        case 36, 76: // Return → edit the anchor block
-            guard hasSelection, let i = selectionAnchor ?? selectedRows.min(),
+        case 36, 76: // Return edits the anchor or resumes after Escape.
+            guard let i = selectionAnchor ?? selectedRows.min() ?? resumeRow,
                   rows.indices.contains(i) else { return false }
-            let id = rows[i].block.id
-            clearSelection()
-            focusBlock(id, selection: nil)
+            focusBlock(rows[i].block.id, selection: nil)
             return true
         case 51, 117: // Delete / forward-delete
             guard hasSelection else { return false }
@@ -1481,7 +2315,14 @@ final class OutlineEditorController: NSObject {
             return true
         case 53: // Esc clears selection
             guard hasSelection else { return false }
-            clearSelection()
+            setSelection([], anchor: nil, active: selectionActive)
+            return true
+        case 49 where flags.isEmpty: // Space → Quick Look
+            guard hasSelection else { return false }
+            return quickLookSelection()
+        case 7 where flags.contains(.command): // Cmd+X
+            guard hasSelection else { return false }
+            cutSelection()
             return true
         case 8 where flags.contains(.command): // Cmd+C
             guard hasSelection else { return false }
@@ -1492,11 +2333,19 @@ final class OutlineEditorController: NSObject {
             pasteSelection()
             return true
         case 0 where flags.contains(.command): // Cmd+A
-            setSelection(Set(rows.indices), anchor: 0, active: rows.count - 1)
-            return true
+            return selectAllBlocks()
         default:
             return false
         }
+    }
+
+    /// Selects every visible block. Returns false when there is nothing to select,
+    /// leaving `selectAll:` to AppKit.
+    @discardableResult
+    func selectAllBlocks() -> Bool {
+        guard focusedBlockID == nil, !rows.isEmpty else { return false }
+        setSelection(Set(rows.indices), anchor: 0, active: rows.count - 1)
+        return true
     }
 
     private func stepSelection(up: Bool, extend: Bool) {
@@ -1535,8 +2384,13 @@ final class OutlineEditorController: NSObject {
         if toggle {
             var next = selectedRows
             let anchor: Int?
-            if next.contains(index) { next.remove(index); anchor = selectionAnchor }
-            else { next.insert(index); anchor = index }
+            if next.contains(index) {
+                next.remove(index)
+                anchor = selectionAnchor == index ? next.min() : selectionAnchor
+            } else {
+                next.insert(index)
+                anchor = index
+            }
             setSelection(next, anchor: anchor)
         } else if extend, let anchor = selectionAnchor {
             setSelection(Set(min(anchor, index)...max(anchor, index)), anchor: anchor, active: index)
@@ -1546,10 +2400,7 @@ final class OutlineEditorController: NSObject {
         tableView.window?.makeFirstResponder(tableView)
     }
 
-    /// Selected rows whose ancestor isn't *also* selected. `copyMarkdown` emits a
-    /// block with its whole subtree, so a selected descendant is already covered
-    /// by its selected ancestor — treating only the top-most ones avoids
-    /// duplicating nested blocks on copy and gives paste a sane anchor.
+    /// Return the selected roots. Subtree operations visit their selected descendants through the parent.
     private func topMostSelectedRows() -> [Int] {
         let selectedPaths = Set(selectedRows.compactMap {
             rows.indices.contains($0) ? rows[$0].path : nil
@@ -1562,34 +2413,45 @@ final class OutlineEditorController: NSObject {
     }
 
     private func copySelection() {
-        // Copy exactly the selected rows (re-based to the shallowest one's
-        // depth), not each block's whole subtree — selecting a parent plus one
-        // child must not drag in the parent's *unselected* children. Exception:
-        // a collapsed block's children are hidden and can't be selected, so its
-        // full subtree is included.
-        let doc = app.document(for: pageName)
-        let selected = selectedRows.sorted().filter { rows.indices.contains($0) }
-        guard let baseDepth = selected.map({ rows[$0].depth }).min() else { return }
-        var out = ""
-        for row in selected {
-            // Resolve the live block (row caches go stale for a block whose
-            // descendant was just edited — see `copySubtreeMarkdown`).
-            guard let block = doc.blocks.block(id: rows[row].block.id) else { continue }
-            let pad = String(repeating: "  ", count: max(0, rows[row].depth - baseDepth))
-            if !block.children.isEmpty, block.collapsed {
-                for line in OutlineOps.copyMarkdown(block).components(separatedBy: "\n")
-                where !line.isEmpty {
-                    out += pad + line + "\n"
-                }
-            } else {
-                let lines = block.content.isEmpty ? [""] : block.content.components(separatedBy: "\n")
-                out += pad + "- " + lines[0] + "\n"
-                for line in lines.dropFirst() { out += pad + "  " + line + "\n" }
-            }
-        }
-        guard !out.isEmpty else { return }
+        guard let markdown = selectionMarkdown() else { return }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(out, forType: .string)
+        NSPasteboard.general.setString(markdown, forType: .string)
+    }
+
+    /// Cut uses one undo step. Write to the pasteboard only after deletion succeeds
+    /// so cancelling the reference prompt preserves the clipboard.
+    func cutSelection(to pasteboard: NSPasteboard = .general) {
+        // A zoom root survives the removal, so it stays off the clipboard too.
+        guard let markdown = selectionMarkdown(includingZoomRoot: false) else { return }
+        guard deleteSelection(labelledCut: true) else { return }
+        pasteboard.clearContents()
+        pasteboard.setString(markdown, forType: .string)
+    }
+
+    /// The selected blocks as Markdown, or nil when there is nothing to write.
+    func selectionMarkdown(includingZoomRoot: Bool = true) -> String? {
+        // Rebase selected rows to the shallowest selected depth. Include hidden children
+        // of collapsed blocks because the user cannot select those children individually.
+        let doc = app.document(for: pageName)
+        let liveByID = Dictionary(uniqueKeysWithValues: doc.blocks.flattened.map { ($0.id, $0) })
+        let selected = selectedRows.sorted().filter {
+            rows.indices.contains($0) && (includingZoomRoot || rows[$0].block.id != zoom)
+        }
+        guard let baseDepth = selected.map({ rows[$0].depth }).min() else { return nil }
+        var forest: [Block] = []
+        var stack: [(depth: Int, path: [Int])] = []
+        for row in selected {
+            guard var block = liveByID[rows[row].block.id] else { continue }
+            let depth = max(0, rows[row].depth - baseDepth)
+            if !block.collapsed || block.id == zoom { block.children = [] }
+            while let last = stack.last, last.depth >= depth { stack.removeLast() }
+            let parent = stack.last?.path ?? []
+            let count = parent.isEmpty ? forest.count : forest.block(at: parent)!.children.count
+            let path = parent + [count]
+            forest.insert(block, at: path)
+            stack.append((depth, path))
+        }
+        return forest.isEmpty ? nil : OutlineOps.copyMarkdown(forest)
     }
 
     /// Cmd+V in node-selection mode: paste the clipboard's blocks right after the
@@ -1601,14 +2463,13 @@ final class OutlineEditorController: NSObject {
         guard !pasted.isEmpty, let anchorRow = topMostSelectedRows().last,
               rows.indices.contains(anchorRow) else { return }
         var doc = app.document(for: pageName)
-        guard var insertAt = doc.blocks.path(to: rows[anchorRow].block.id) else { return }
-        insertAt[insertAt.count - 1] += 1 // after the anchor block (and its subtree)
+        guard let insertAt = pastePath(after: rows[anchorRow].block.id, in: doc.blocks) else { return }
         for (i, block) in pasted.enumerated() {
             var p = insertAt
             p[p.count - 1] += i
             doc.blocks.insert(block, at: p)
         }
-        commitStructural(doc, label: "Paste")
+        guard commitStructural(doc, label: "Paste") else { return }
         clearSelection()
         reloadAndFocus(nil, selection: nil)
         let pastedIDs = Set(pasted.map(\.id))
@@ -1616,9 +2477,26 @@ final class OutlineEditorController: NSObject {
         if let anchor = newSel.min() { setSelection(newSel, anchor: anchor) }
     }
 
-    private func deleteSelection() {
-        let ids = selectedRows.sorted().compactMap { rows.indices.contains($0) ? rows[$0].block.id : nil }
-        guard !ids.isEmpty else { return }
+    /// Where blocks pasted after `id` go: right after it and its subtree. After a
+    /// zoom root that would be outside the view, so they become its first children.
+    private func pastePath(after id: UUID, in blocks: [Block]) -> [Int]? {
+        guard var path = blocks.path(to: id) else { return nil }
+        if id == zoom { return path + [0] }
+        path[path.count - 1] += 1
+        return path
+    }
+
+    /// Removes the selected blocks. Returns false when there was nothing to remove
+    /// or the reference prompt was declined, so `cutSelection` can leave the
+    /// pasteboard alone.
+    @discardableResult
+    func deleteSelection(labelledCut: Bool = false) -> Bool {
+        // A zoom root stays: removing it would empty the view. Its selected
+        // children are removed as usual.
+        let ids = selectedRows.sorted()
+            .compactMap { rows.indices.contains($0) ? rows[$0].block.id : nil }
+            .filter { $0 != zoom }
+        guard !ids.isEmpty else { return false }
         // Aggregate incoming block-references over every selected subtree (§7.4).
         var subtreeIDs: [UUID] = []
         let doc0 = app.document(for: pageName)
@@ -1627,19 +2505,42 @@ final class OutlineEditorController: NSObject {
             subtreeIDs.append(contentsOf: [id] + block.children.flattened.map(\.id))
         }
         let count = (try? app.store.cache.incomingRefCount(forBlockIDs: subtreeIDs)) ?? 0
-        if count > 0 {
-            let alert = NSAlert()
-            alert.messageText = "These blocks are referenced in \(count) place\(count == 1 ? "" : "s"). Delete anyway?"
-            alert.addButton(withTitle: "Delete")
-            alert.addButton(withTitle: "Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        if count > 0, !Self.confirmDeleteReferenced(blocks: ids.count, places: count) {
+            return false
         }
         var doc = app.document(for: pageName)
         Self.removeBlocks(Set(ids), from: &doc.blocks)
         if doc.blocks.isEmpty { doc.blocks = [Block(content: "")] } // keep one block
-        commitStructural(doc, label: ids.count == 1 ? "Delete Block" : "Delete Blocks")
-        clearSelection()
-        reloadAndFocus(nil, selection: nil)
+        guard commitStructural(doc, label: Self.removalLabel(count: ids.count, isCut: labelledCut))
+        else { return false }
+        animateStructuralEdit(removingIDs: Set(subtreeIDs)) {
+            clearSelection()
+            reloadAndFocus(nil, selection: nil)
+        }
+        return true
+    }
+
+    /// Confirms deleting referenced blocks (SPEC §7.4). One key for both call
+    /// sites, plural on the subject *and* the place count.
+    private static func confirmDeleteReferenced(blocks: Int, places: Int) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = String(
+            localized: "\(blocks) blocks are referenced in \(places) places. Delete anyway?",
+            comment: "Delete-block confirmation; both counts are pluralized"
+        )
+        alert.addButton(withTitle: L("Delete"))
+        alert.addButton(withTitle: L("Cancel"))
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    /// Undo-menu wording for a removal: a cut is one action, not a copy and a delete.
+    static func removalLabel(count: Int, isCut: Bool) -> String {
+        switch (isCut, count == 1) {
+        case (true, true): return "Cut Block"
+        case (true, false): return "Cut Blocks"
+        case (false, true): return "Delete Block"
+        case (false, false): return "Delete Blocks"
+        }
     }
 
     /// Recursively drops any block whose id is in `ids` (with its subtree).
@@ -1648,15 +2549,9 @@ final class OutlineEditorController: NSObject {
         for i in blocks.indices { removeBlocks(ids, from: &blocks[i].children) }
     }
 
-    /// Tab / Shift+Tab on a node selection: indent the selected run under the
-    /// block above it, or outdent it one level. Acts on the top-most selected
-    /// blocks (a selected child rides with its selected ancestor); they must be
-    /// contiguous siblings, else it's a no-op. A single block keeps the classic
-    /// outdent (which adopts trailing siblings); a run uses a plain group-lift.
+    /// Indent or outdent a contiguous run of selected siblings. Selected descendants move
+    /// with their ancestors. Outdenting a single block adopts trailing siblings.
     private func indentOutdentSelection(outdent: Bool) {
-        let selectedIDs = Set(selectedRows.compactMap {
-            rows.indices.contains($0) ? rows[$0].block.id : nil
-        })
         let ids = topMostSelectedRows().compactMap {
             rows.indices.contains($0) ? rows[$0].block.id : nil
         }
@@ -1673,10 +2568,10 @@ final class OutlineEditorController: NSObject {
                          : OutlineOps.indentRun(paths, in: &doc.blocks)
         }
         guard ok else { return }
-        commitStructural(doc, label: outdent ? "Outdent" : "Indent")
-        reloadAndFocus(nil, selection: nil)
-        let newSelection = Set(rows.indices.filter { selectedIDs.contains(rows[$0].block.id) })
-        if !newSelection.isEmpty { setSelection(newSelection, anchor: newSelection.min()) }
+        guard commitStructural(doc, label: outdent ? "Outdent" : "Indent") else { return }
+        animateStructuralEdit(duration: BlockEditAnimation.indentationDuration) {
+            reloadAndFocus(nil, selection: nil, indenting: true)
+        }
     }
 
     /// ⌥↑/⌥↓ with a node selection: moves the selected blocks (subtrees) as one
@@ -1695,7 +2590,7 @@ final class OutlineEditorController: NSObject {
         let paths = ids.compactMap { doc.blocks.path(to: $0) }
         guard paths.count == ids.count,
               OutlineOps.moveRun(paths, by: delta, in: &doc.blocks) else { return }
-        commitStructural(doc, label: ids.count == 1 ? "Move Block" : "Move Blocks")
+        guard commitStructural(doc, label: ids.count == 1 ? "Move Block" : "Move Blocks") else { return }
         reloadAndFocus(nil, selection: nil)
         let newSelection = Set(rows.indices.filter { selectedIDs.contains(rows[$0].block.id) })
         setSelection(newSelection, anchor: newSelection.min())
@@ -1703,9 +2598,8 @@ final class OutlineEditorController: NSObject {
 
     // MARK: - Bullet drag-and-drop (SPEC §5.4)
 
-    /// Starts a bullet drag. When the pressed block is part of the node
-    /// selection the whole selection travels (top-most blocks; descendants ride
-    /// with their ancestors); otherwise just this block and its subtree.
+    /// Dragging a selected block moves all selected roots and their subtrees.
+    /// Dragging an unselected block moves only its subtree.
     private func beginDragSession(for id: UUID, event: NSEvent, from view: NSView) {
         guard let row = rows.firstIndex(where: { $0.block.id == id }) else { return }
         if focusedBlockID != nil { endEditing() }
@@ -1765,11 +2659,8 @@ final class OutlineEditorController: NSObject {
         return dest
     }
 
-    /// Called from every `validateDrop` proposal. Hovering `.on` a collapsed
-    /// row for a moment expands it mid-drag (Finder folder spring-loading), so
-    /// the drop can land inside; moving the proposal elsewhere cancels the
-    /// pending expansion. Expand-on-drop remains the fallback for a drop that
-    /// lands before the spring fires.
+    /// Schedule expansion while the drag hovers over a collapsed row. Moving away cancels it.
+    /// Dropping before the delay expires still expands the target.
     private func updateSpringLoad(row: Int, operation: NSTableView.DropOperation) {
         let target: UUID? = (operation == .on && rows.indices.contains(row)
             && rows[row].block.collapsed) ? rows[row].block.id : nil
@@ -1792,52 +2683,65 @@ final class OutlineEditorController: NSObject {
         springBlockID = nil
     }
 
-    private func imageFileURLs(from pasteboard: NSPasteboard) -> [URL]? {
+    static func assetFileURLs(from pasteboard: NSPasteboard) -> [URL]? {
         let urls = pasteboard.readObjects(
             forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]
         )?.compactMap { ($0 as? NSURL).map { $0 as URL } }
-            .filter(GraphStore.isImageFile) ?? []
+            .filter(GraphStore.isPreviewAssetFile) ?? []
         return urls.isEmpty ? nil : urls
     }
 
     // MARK: - Commits
 
-    /// Records a structural op as its own undo step. Any keystrokes typed since
-    /// the block was focused are first flushed into a *separate* undo step, so
-    /// undoing the op reverts only the op — not the typing that preceded it
-    /// (each Cmd+Z undoes one action, SPEC §13).
-    private func commitStructural(_ doc: PageDocument, label: String) {
-        flushEditSessionUndo()
+    /// Flush pending typing into its own undo step before committing the structural edit (SPEC §13).
+    /// Reject edits that would leave the zoomed subtree.
+    @discardableResult
+    private func commitStructural(_ doc: PageDocument, label: String,
+                                  focusAfter: UUID? = nil, selectionAfter: NSRange? = nil) -> Bool {
         let before = app.document(for: pageName)
-        app.commit(doc, undoLabel: label, before: before)
-        editSessionBefore = doc
+        if let zoom, !OutlineOps.keepsZoomScope(before: before.blocks, after: doc.blocks, root: zoom) {
+            NSSound.beep()
+            return false
+        }
+        flushEditSessionUndo()
+        let beforeState = currentOutlineEditorSnapshot()
+        var afterState = beforeState
+        if let id = focusAfter ?? focusedBlockID, let block = doc.blocks.block(id: id) {
+            let previous = before.blocks.block(id: id)
+            if id != beforeState?.id || block.content != previous?.content
+                || block.properties != previous?.properties {
+                afterState = OutlineEditorSnapshot(block: block,
+                    selection: selectionAfter ?? editor.selectedRange())
+            }
+            if let selectionAfter { afterState?.selection = selectionAfter }
+        }
+        app.commit(doc, undoLabel: label, before: app.document(for: pageName),
+                   editor: undoEditing(before: beforeState, after: afterState))
+        editSession = afterState.map { EditSession(before: doc, initial: $0, current: $0) }
+        return true
     }
 
-    /// Closes the current text-editing session into a single undo step. Plain
-    /// typing (content or properties) commits without undo entries; this turns
-    /// "everything typed in this block since focus" into one undoable change,
-    /// so Cmd+Z after editing doesn't jump to a far older state.
-    /// Closes the current typing run so an undo can act on it, then re-baselines
-    /// the run once that undo has landed — otherwise the next close would measure
-    /// against the pre-undo state and push an entry reinstating what was undone.
+    /// Records pending typing before global undo restores the document and editor.
     private func closeEditSessionForUndo() {
         flushEditSessionUndo()
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.focusedBlockID != nil else { return }
-            self.editSessionBefore = self.app.document(for: self.pageName)
-        }
+    }
+
+    private func pendingTypingEntry(endingAt state: OutlineEditorSnapshot) -> AppState.UndoEntry? {
+        guard let session = editSession else { return nil }
+        let before = session.before
+        let initial = session.initial
+        let current = app.document(for: pageName)
+        guard let b = before.blocks.block(id: state.id), let c = current.blocks.block(id: state.id),
+              b.content != c.content || b.properties != c.properties || state.text != initial.text
+        else { return nil }
+        return AppState.UndoEntry(label: "Edit Block", before: [before], after: [current],
+                                  editor: undoEditing(before: initial, after: state), typingSession: state.typingSession)
     }
 
     private func flushEditSessionUndo() {
-        guard let before = editSessionBefore, let id = focusedBlockID else { return }
-        let current = app.document(for: pageName)
-        guard let b = before.blocks.block(id: id), let c = current.blocks.block(id: id) else {
-            return
-        }
-        if b.content != c.content || b.properties != c.properties {
-            app.commit(current, undoLabel: "Edit Block", before: before)
-        }
-        editSessionBefore = current
+        guard let state = currentOutlineEditorSnapshot() else { return }
+        if let entry = pendingTypingEntry(endingAt: state) { app.pushUndo(entry) }
+        rebaseEditSession()
     }
 
     // MARK: - Row actions
@@ -1854,7 +2758,7 @@ final class OutlineEditorController: NSObject {
                 self?.showContextMenu(for: id, event: event, in: view)
             },
             openLink: { [weak self] url, inSidebar in
-                self?.handleLink(url, blockID: id, inSidebar: inSidebar)
+                self?.nav.openURL(url, inSidebar: inSidebar, sourceBlockID: id)
             },
             focusContent: { [weak self] renderedIndex in
                 self?.focusFromClick(id, renderedIndex: renderedIndex)
@@ -1865,39 +2769,31 @@ final class OutlineEditorController: NSObject {
             pagePreview: { [weak self] name in
                 self?.previewAttributedString(forPage: name)
             },
+            tagPreview: { [weak self] tag in
+                self?.previewAttributedString(forTag: tag)
+            },
             beginDrag: { [weak self] event, view in
                 self?.beginDragSession(for: id, event: event, from: view)
             },
             resizeImage: { [weak self] imageIndex, width in
                 self?.resizeImage(id, imageIndex: imageIndex, width: width)
-            }
+            },
+            animationsEnabled: { [preferences = app.preferences] in preferences.animationsEnabled }
         )
     }
 
     private func toggleFold(_ id: UUID) {
         var doc = app.document(for: pageName)
         guard let path = doc.blocks.path(to: id) else { return }
+        if let focusedBlockID, let focusedPath = doc.blocks.path(to: focusedBlockID),
+           focusedPath.count > path.count, focusedPath.starts(with: path) {
+            // Show rendered text while the edited child slides out.
+            endEditing()
+        }
         doc.blocks.update(at: path) { $0.collapsed.toggle() }
         app.commit(doc)
         reloadAndFocus(focusedBlockID, selection: focusedBlockID != nil
-            ? editor.selectedRange() : nil)
-    }
-
-    private func handleLink(_ url: URL, blockID: UUID, inSidebar: Bool) {
-        // The rendered TODO/DONE checkbox carries this URL (SPEC §5.2). In a
-        // query result or embed it names the source block via `?block=`;
-        // otherwise it's the clicked row's own block.
-        if url.scheme == "knopo", url.host == "toggle-todo" {
-            let target = URLComponents(url: url, resolvingAgainstBaseURL: false)?
-                .queryItems?.first { $0.name == "block" }?
-                .value.flatMap { UUID(uuidString: $0) } ?? blockID
-            if app.toggleTodo(blockID: target) {
-                reloadAndFocus(focusedBlockID, selection: focusedBlockID != nil
-                    ? editor.selectedRange() : nil)
-            }
-            return
-        }
-        nav.openURL(url, inSidebar: inSidebar)
+            ? editor.selectedRange() : nil, folding: true)
     }
 
     private func resizeImage(_ id: UUID, imageIndex: Int, width: CGFloat) {
@@ -1923,11 +2819,7 @@ final class OutlineEditorController: NSObject {
         focusBlock(id, selection: NSRange(location: min(offset, length), length: 0))
     }
 
-    /// Where a click in rendered text lands in the block's source. The rendered
-    /// form hides markers and rewrites titles, so the two index spaces differ;
-    /// `BlockRenderer` records each run's source offset and whether the run is
-    /// verbatim, which is what makes an offset *within* a run meaningful.
-    /// Returns nil when the run carries no offset.
+    /// Map a click to a source offset recorded by `BlockRenderer`. A run with no mapping returns nil.
     static func sourceOffset(inRendered rendered: NSAttributedString, at index: Int) -> Int? {
         guard rendered.length > 0 else { return nil }
         let probe = min(max(0, index), rendered.length - 1)
@@ -1942,21 +2834,29 @@ final class OutlineEditorController: NSObject {
         return verbatim ? offset + max(0, min(index, rendered.length) - effective.location) : offset
     }
 
-    /// First ~10 blocks of a page for the hover preview popover (SPEC §6.1).
-    private func previewAttributedString(forPage name: String) -> NSAttributedString? {
+    /// Preview the first ten visible rows (SPEC §6.1). If they have no content to show,
+    /// use the page's empty or stub label.
+    func previewAttributedString(forPage name: String) -> NSAttributedString? {
         let doc = app.document(for: name)
         let out = NSMutableAttributedString()
-        out.append(NSAttributedString(string: doc.displayTitle, attributes: [
-            .font: NSFont.systemFont(ofSize: 13, weight: .bold),
-            .foregroundColor: NSColor.labelColor,
-        ]))
+        let source = SourceNumbering(app: app, canonicalPage: doc.name)
+        var parentContent: [Int: CGFloat] = [:]
         for row in OutlineOps.visibleRows(in: doc.blocks).prefix(10) {
-            let indent = String(repeating: "    ", count: row.depth)
-            out.append(NSAttributedString(string: "\n\(indent)\u{2022} ", attributes: [
-                .font: BlockRenderer.baseFont(),
-                .foregroundColor: NSColor.tertiaryLabelColor,
-            ]))
+            let origin = row.depth == 0 ? 0 : (parentContent[row.depth - 1] ?? 0)
+                + OutlineRowCell.indentPerDepth - OutlineMarkerLayout.generatedGutter
+            let prefix = sourceMarkerPrefix(source.markers[row.id], slot: source.widths[row.id] ?? 0, origin: origin)
+            parentContent[row.depth] = prefix.hang
+            guard !row.block.content.isEmpty || row.block.isNumbered else { continue }
+            if out.length > 0 { out.append(NSAttributedString(string: "\n")) }
+            let start = out.length
+            out.append(prefix.text)
             out.append(renderForPreview(row.block.content))
+            applySourceMarkerLayout(out, range: NSRange(location: start, length: out.length - start), prefix: prefix)
+        }
+        if out.length == 0 {
+            out.append(Self.pill(doc.fileExists
+                ? String(localized: "empty", comment: "Hover preview of a page with no content")
+                : L("stub")))
         }
         // A preview is a non-interactive glance — drop link styling so refs/embeds
         // don't show as blue underlined links (and no `knopo://` tooltips).
@@ -1964,9 +2864,67 @@ final class OutlineEditorController: NSObject {
         return out
     }
 
-    /// Like `render(_:)` but for a hover preview: embeds and queries are *not*
-    /// expanded (they'd recursively transclude / run a query inside a tiny
-    /// popover) — they show as a muted chip instead.
+    /// Page tags show page names; block tags also show their matching content.
+    func previewAttributedString(forTag tag: String) -> NSAttributedString? {
+        let pages = Array(((try? app.store.cache.pages(taggedWith: tag)) ?? []).prefix(10))
+        let hits = (try? app.store.cache.blocks(taggedWith: tag))?.prefix(10 - pages.count) ?? []
+        let out = NSMutableAttributedString()
+        for page in pages {
+            if out.length > 0 { out.append(NSAttributedString(string: "\n")) }
+            out.append(NSAttributedString(string: app.displayTitle(for: page.pageDisplayName), attributes: [
+                .font: BlockEditorTextView.editorFont, .foregroundColor: NSColor.secondaryLabelColor,
+            ]))
+        }
+        var sources: [String: SourceNumbering] = [:]
+        for hit in hits {
+            if sources[hit.pageDisplayName] == nil {
+                sources[hit.pageDisplayName] = SourceNumbering(app: app, canonicalPage: hit.pageDisplayName)
+            }
+            let source = sources[hit.pageDisplayName]!
+            let marker = source.markers[hit.blockID]
+            if hit.content.isEmpty && marker == nil { continue }
+            if out.length > 0 { out.append(NSAttributedString(string: "\n")) }
+            out.append(NSAttributedString(string: "\(app.displayTitle(for: hit.pageDisplayName))  ",
+                                          attributes: [
+                .font: NSFont.systemFont(ofSize: 11),
+                .foregroundColor: NSColor.tertiaryLabelColor,
+            ]))
+            if let marker {
+                out.append(NSAttributedString(string: marker.label + " ", attributes: [
+                    .font: OutlineMarkerLayout.font, .foregroundColor: NSColor.secondaryLabelColor]))
+            }
+            out.append(renderForPreview(hit.content))
+        }
+        if out.length == 0 { out.append(Self.pill(L("empty"))) }
+        out.removeAttribute(.link, range: NSRange(location: 0, length: out.length))
+        return out
+    }
+
+    /// The chip `PageScreen` puts beside a page with no file. Drawn as an image
+    /// so it can sit in a text view.
+    private static func pill(_ text: String) -> NSAttributedString {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12),
+            .foregroundColor: NSColor.secondaryLabelColor,
+        ]
+        let text = text as NSString
+        let pad = NSSize(width: 9, height: 4)
+        let size = text.size(withAttributes: attrs)
+        let box = NSSize(width: ceil(size.width) + pad.width * 2,
+                         height: ceil(size.height) + pad.height * 2)
+        let image = NSImage(size: box, flipped: false) { rect in
+            NSColor.secondaryLabelColor.withAlphaComponent(0.15).setFill()
+            NSBezierPath(roundedRect: rect, xRadius: rect.height / 2,
+                         yRadius: rect.height / 2).fill()
+            text.draw(at: NSPoint(x: pad.width, y: pad.height), withAttributes: attrs)
+            return true
+        }
+        let attachment = NSTextAttachment()
+        attachment.image = image
+        return NSAttributedString(attachment: attachment)
+    }
+
+    /// Show embeds and queries as placeholders inside a hover preview.
     private func renderForPreview(_ content: String) -> NSAttributedString {
         BlockRenderer.render(content: content, context: BlockRenderer.Context(
             resolveBlockRef: { [weak app] id in app?.store.resolveBlock(id)?.block.content },
@@ -1979,32 +2937,49 @@ final class OutlineEditorController: NSObject {
     // MARK: - Context menu (SPEC §7.1, §13)
 
     private func showContextMenu(for id: UUID, event: NSEvent, in view: NSView) {
+        let menu = contextMenu(for: id, at: view.convert(event.locationInWindow, from: nil), in: view)
+        NSMenu.popUpContextMenu(menu, with: event, for: view)
+    }
+
+    func contextMenu(for id: UUID, at point: NSPoint, in view: NSView) -> NSMenu {
         // Right-clicking a block that's part of a multi-block selection acts on
         // the whole selection (like Finder), not just that one block.
         if selectedRows.count > 1,
            let row = rows.firstIndex(where: { $0.block.id == id }), selectedRows.contains(row) {
             let menu = NSMenu()
-            let copy = NSMenuItem(title: "Copy \(selectedRows.count) Blocks",
+            let copy = NSMenuItem(title: String(localized: "Copy \(selectedRows.count) Blocks",
+                                               comment: "Block context menu, multi-selection"),
                                   action: #selector(copySelectionAction), keyEquivalent: "")
             copy.target = self
             menu.addItem(copy)
+            let numbered = NSMenuItem(title: L("Numbered List"),
+                                      action: #selector(toggleNumberedList(_:)), keyEquivalent: "")
+            numbered.target = self
+            numbered.representedObject = id
+            numbered.state = numberingIsEnabled(on: numberingTargets(for: id)) ? .on : .off
+            menu.addItem(numbered)
             menu.addItem(.separator())
-            let delete = NSMenuItem(title: "Delete \(selectedRows.count) Blocks",
+            let delete = NSMenuItem(title: String(localized: "Delete \(selectedRows.count) Blocks",
+                                                 comment: "Block context menu, multi-selection"),
                                     action: #selector(deleteSelectionAction), keyEquivalent: "")
             delete.target = self
             menu.addItem(delete)
-            NSMenu.popUpContextMenu(menu, with: event, for: view)
-            return
+            return menu
         }
         let menu = NSMenu()
+        let rendered = view as? RenderedTextView
+        if let file = rendered?.imageFile(at: point) {
+            addImageFileItems(file, to: menu)
+            menu.addItem(.separator())
+        }
         let copyRef = NSMenuItem(
-            title: "Copy Block Reference", action: #selector(copyBlockRef(_:)), keyEquivalent: ""
+            title: L("Copy Block Reference"), action: #selector(copyBlockRef(_:)), keyEquivalent: ""
         )
         copyRef.target = self
         copyRef.representedObject = id
         menu.addItem(copyRef)
         let copyMarkdown = NSMenuItem(
-            title: "Copy Subtree as Markdown",
+            title: L("Copy Subtree as Markdown"),
             action: #selector(copySubtreeMarkdown(_:)), keyEquivalent: ""
         )
         copyMarkdown.target = self
@@ -2012,19 +2987,109 @@ final class OutlineEditorController: NSObject {
         menu.addItem(copyMarkdown)
 
         menu.addItem(.separator())
+        let task: Block?
+        let cancelAction: Selector
+        if let resultID = rendered?.queryResultBlockID(at: point) {
+            task = app.store.resolveBlock(resultID)?.block
+            cancelAction = #selector(cancelQueryTask(_:))
+        } else {
+            task = app.document(for: pageName).blocks.block(id: id)
+            cancelAction = #selector(cancelTask(_:))
+        }
+        if let task, task.todoState == .todo {
+            let cancel = NSMenuItem(title: L("Cancel Task"), action: cancelAction, keyEquivalent: "")
+            cancel.target = self
+            cancel.representedObject = task.id
+            menu.addItem(cancel)
+        }
         contextMenuBlockID = id
-        let colorItem = NSMenuItem(title: "Background Color", action: nil, keyEquivalent: "")
+        let numbered = NSMenuItem(title: L("Numbered List"),
+                                  action: #selector(toggleNumberedList(_:)), keyEquivalent: "")
+        numbered.target = self
+        numbered.representedObject = id
+        numbered.state = numberingIsEnabled(on: numberingTargets(for: id)) ? .on : .off
+        menu.addItem(numbered)
+        let colorItem = NSMenuItem(title: L("Background Color"), action: nil, keyEquivalent: "")
         colorItem.submenu = backgroundColorMenu(for: id)
         menu.addItem(colorItem)
 
         menu.addItem(.separator())
         let delete = NSMenuItem(
-            title: "Delete Block", action: #selector(deleteBlockAction(_:)), keyEquivalent: ""
+            title: L("Delete Block"), action: #selector(deleteBlockAction(_:)), keyEquivalent: ""
         )
         delete.target = self
         delete.representedObject = id
         menu.addItem(delete)
-        NSMenu.popUpContextMenu(menu, with: event, for: view)
+        return menu
+    }
+
+    private func numberingTargets(for id: UUID) -> [UUID] {
+        if hasSelection, selectedRows.contains(where: { rows[$0].block.id == id }) {
+            return topMostSelectedRows().map { rows[$0].block.id }
+        }
+        return [id]
+    }
+
+    private func numberingIsEnabled(on ids: [UUID]) -> Bool {
+        let selected = Set(ids)
+        let doc = app.document(for: pageName)
+        let targets = doc.blocks.flattened.filter { selected.contains($0.id) }
+        return !targets.isEmpty && targets.allSatisfy(\.isNumbered)
+    }
+
+    @objc private func toggleNumberedList(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        setNumbering(on: numberingTargets(for: id))
+    }
+
+    /// Applies only to the selected roots. Their children keep their own format.
+    func setNumbering(on ids: [UUID]) {
+        var doc = app.document(for: pageName)
+        var selected = Set(ids)
+        let targets = doc.blocks.flattened.filter { selected.contains($0.id) }
+        guard !targets.isEmpty else { return }
+        let enabled = !targets.allSatisfy(\.isNumbered)
+        func apply(_ blocks: inout [Block]) {
+            for index in blocks.indices {
+                if selected.remove(blocks[index].id) != nil { blocks[index].setNumbered(enabled) }
+                if selected.isEmpty { return }
+                apply(&blocks[index].children)
+            }
+        }
+        apply(&doc.blocks)
+        let selection = focusedBlockID == nil ? nil : editor.selectedRange()
+        guard commitStructural(doc, label: "Numbered List") else { return }
+        animateStructuralEdit(duration: BlockEditAnimation.indentationDuration) {
+            reloadAndFocus(focusedBlockID, selection: selection, indenting: true)
+        }
+    }
+
+    private func enableNumbering(removing range: NSRange) {
+        guard let id = focusedBlockID, range.location >= 0,
+              NSMaxRange(range) <= editor.string.utf16.count else { return }
+        var doc = app.document(for: pageName)
+        guard let path = doc.blocks.path(to: id) else { return }
+        let text = (editor.string as NSString).replacingCharacters(in: range, with: "")
+        doc.blocks.update(at: path) {
+            $0.setEditableSource(text, numberingSnapshot: editSession?.current.numberingSnapshot)
+            $0.setNumbered(true)
+        }
+        let selection = NSRange(location: range.location, length: 0)
+        guard commitStructural(doc, label: "Numbered List", selectionAfter: selection) else { return }
+        reloadAndFocus(id, selection: selection)
+    }
+
+    func editorNumberedShortcut() {
+        guard let id = focusedBlockID,
+              app.document(for: pageName).blocks.block(id: id)?.isNumbered == false else { return }
+        enableNumbering(removing: NSRange(location: 0, length: 3))
+    }
+
+    private func clearFocusedNumbering() -> Bool {
+        guard let id = focusedBlockID,
+              app.document(for: pageName).blocks.block(id: id)?.isNumbered == true else { return false }
+        setNumbering(on: [id])
+        return true
     }
 
     /// The color palette submenu (Logseq-style). A checkmark marks the block's
@@ -2033,7 +3098,10 @@ final class OutlineEditorController: NSObject {
         let current = app.document(for: pageName).blocks.block(id: id)?
             .properties.first { $0.key == BlockColor.propertyKey }?.value
         let submenu = NSMenu()
-        let none = NSMenuItem(title: "None", action: #selector(setBlockColor(_:)), keyEquivalent: "")
+        let none = NSMenuItem(
+            title: String(localized: "None", comment: "Background-color submenu: clears the color"),
+            action: #selector(setBlockColor(_:)), keyEquivalent: ""
+        )
         none.target = self
         none.representedObject = ""        // empty = clear
         none.state = current == nil ? .on : .off
@@ -2072,12 +3140,77 @@ final class OutlineEditorController: NSObject {
                 block.properties.append(BlockProperty(key: BlockColor.propertyKey, value: name))
             }
         }
-        commitStructural(doc, label: "Background Color")
+        guard commitStructural(doc, label: "Background Color") else { return }
         reloadAndFocus(focusedBlockID, selection: focusedBlockID != nil ? editor.selectedRange() : nil)
     }
 
     @objc private func copySelectionAction() { copySelection() }
     @objc private func deleteSelectionAction() { deleteSelection() }
+
+    /// Items for the file behind a right-clicked image or PDF. A click on it
+    /// edits the block, so the menu is the way to see the file itself.
+    func addImageFileItems(_ file: URL, to menu: NSMenu) {
+        let items: [(String, Selector)] = [
+            (L("Quick Look"), #selector(quickLookFile(_:))),
+            (L("Open in Default App"), #selector(openFileInDefaultApp(_:))),
+            (L("Reveal in Finder"), #selector(revealFileInFinder(_:))),
+        ]
+        for (title, action) in items {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            item.representedObject = file
+            menu.addItem(item)
+        }
+    }
+
+    @objc private func quickLookFile(_ sender: NSMenuItem) {
+        guard let file = sender.representedObject as? URL else { return }
+        QuickLook.show([file], from: tableView.window)
+    }
+
+    /// Opens or closes Quick Look. Tests replace it: no panel opens under `swift test`.
+    var toggleQuickLook: ([URL], NSWindow?) -> Void = { QuickLook.toggle($0, from: $1) }
+
+    /// Space on selected blocks, as in Finder. Unhandled when there is nothing to preview.
+    private func quickLookSelection() -> Bool {
+        let files = Self.previewFiles(in: selectedRows.sorted().compactMap {
+            rows.indices.contains($0) ? rows[$0].rendered : nil
+        })
+        guard !files.isEmpty else { return false }
+        toggleQuickLook(files, tableView.window)
+        return true
+    }
+
+    /// Image and PDF files in rendered blocks, in order, each once. Taken from
+    /// the render, so only existing files count. Embedded images are skipped.
+    static func previewFiles(in rendered: [NSAttributedString]) -> [URL] {
+        var files: [URL] = []
+        for text in rendered {
+            // By index, which is unique per image. Adjacent copies of one file
+            // share a file-attribute run.
+            text.enumerateAttribute(
+                BlockRenderer.imageIndexKey, in: NSRange(location: 0, length: text.length)
+            ) { value, range, _ in
+                guard value != nil,
+                      text.attribute(.embedRegion, at: range.location, effectiveRange: nil) == nil,
+                      let file = text.attribute(
+                        BlockRenderer.imageFileKey, at: range.location, effectiveRange: nil) as? URL,
+                      !files.contains(file) else { return }
+                files.append(file)
+            }
+        }
+        return files
+    }
+
+    @objc private func openFileInDefaultApp(_ sender: NSMenuItem) {
+        guard let file = sender.representedObject as? URL else { return }
+        NSWorkspace.shared.open(file)
+    }
+
+    @objc private func revealFileInFinder(_ sender: NSMenuItem) {
+        guard let file = sender.representedObject as? URL else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([file])
+    }
 
     @objc private func copyBlockRef(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? UUID else { return }
@@ -2090,9 +3223,7 @@ final class OutlineEditorController: NSObject {
     }
 
     @objc private func copySubtreeMarkdown(_ sender: NSMenuItem) {
-        // Read the live document, not the row cache: after typing in a child, a
-        // parent row's cached `.children` still holds the child's stale (often
-        // empty) content, so copying from it drops or blanks that child.
+        // Read from the live document. A cached parent can still hold an older copy of an edited child.
         guard let id = sender.representedObject as? UUID,
               let block = app.document(for: pageName).blocks.block(id: id) else { return }
         let pasteboard = NSPasteboard.general
@@ -2110,26 +3241,25 @@ final class OutlineEditorController: NSObject {
         // Deleting a referenced block prompts (SPEC §7.4).
         let subtreeIDs = [rows[index].block.id] + rows[index].block.children.flattened.map(\.id)
         let count = (try? app.store.cache.incomingRefCount(forBlockIDs: subtreeIDs)) ?? 0
-        if count > 0 {
-            let alert = NSAlert()
-            alert.messageText =
-                "This block is referenced in \(count) place\(count == 1 ? "" : "s"). Delete anyway?"
-            alert.addButton(withTitle: "Delete")
-            alert.addButton(withTitle: "Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
-        }
+        if count > 0, !Self.confirmDeleteReferenced(blocks: 1, places: count) { return }
         var doc = app.document(for: pageName)
         guard let path = doc.blocks.path(to: id) else { return }
         let wasFocused = focusedBlockID == id
         let previousID = index > 0 ? rows[index - 1].block.id : nil
         _ = OutlineOps.delete(path, in: &doc.blocks)
-        commitStructural(doc, label: "Delete Block")
-        reloadAndFocus(wasFocused ? nil : focusedBlockID, selection: nil)
-        if wasFocused, let previousID,
-           let prev = app.document(for: pageName).blocks.block(id: previousID) {
-            let end = (prev.content as NSString).length
-            attachEditor(to: previousID, selection: NSRange(location: end, length: 0),
-                         startSession: false)
+        let focus = wasFocused ? previousID : focusedBlockID
+        let caret = focus.flatMap { doc.blocks.block(id: $0)?.content.utf16.count } ?? 0
+        let selection = wasFocused ? NSRange(location: caret, length: 0) : editor.selectedRange()
+        guard commitStructural(doc, label: "Delete Block", focusAfter: focus,
+                               selectionAfter: selection) else { return }
+        animateStructuralEdit(removingIDs: Set(subtreeIDs)) {
+            reloadAndFocus(wasFocused ? nil : focusedBlockID, selection: nil)
+            if wasFocused, let previousID,
+               let prev = app.document(for: pageName).blocks.block(id: previousID) {
+                let end = (prev.content as NSString).length
+                attachEditor(to: previousID, selection: NSRange(location: end, length: 0),
+                             startSession: false)
+            }
         }
     }
 
@@ -2181,13 +3311,12 @@ extension OutlineEditorController: FindParticipant {
         }
         findRows = Set(findMatches.map(\.row))
         findCurrentRow = nil
-        // Only rows whose highlight changed need re-rendering — a full reload on
-        // every keystroke re-renders the whole page and makes typing crawl.
+        // Reload only rows whose find highlights changed.
         reloadFindRows(previouslyHighlighted.union(findRows))
         return findMatches.count
     }
 
-    func findSetCurrent(_ localIndex: Int?) {
+    func findSetCurrent(_ localIndex: Int?, reveal: Bool) {
         findCurrentLocal = localIndex
         let newCurrentRow = localIndex.flatMap {
             findMatches.indices.contains($0) ? findMatches[$0].row : nil
@@ -2196,7 +3325,7 @@ extension OutlineEditorController: FindParticipant {
         // the whole table.
         reloadFindRows(Set([findCurrentRow, newCurrentRow].compactMap { $0 }))
         findCurrentRow = newCurrentRow
-        if let newCurrentRow {
+        if reveal, let newCurrentRow {
             // Defer: the just-reloaded row's rect is briefly stale, so scrolling
             // immediately can land short (notably in the journal's shared scroll).
             DispatchQueue.main.async { [weak self] in
@@ -2230,6 +3359,10 @@ extension OutlineEditorController: FindParticipant {
 
 extension OutlineEditorController: NSTableViewDataSource, NSTableViewDelegate {
 
+    func tableView(_ tableView: NSTableView, didRemove rowView: NSTableRowView, forRow row: Int) {
+        self.tableView.blockEditAnimation.remove(rowView: rowView)
+    }
+
     func numberOfRows(in tableView: NSTableView) -> Int {
         rows.count // an empty outline gets a real block instead (§5.4)
     }
@@ -2242,6 +3375,17 @@ extension OutlineEditorController: NSTableViewDataSource, NSTableViewDelegate {
             withIdentifier: OutlineRowCell.reuseIdentifier, owner: nil
         ) as? OutlineRowCell ?? OutlineRowCell(frame: .zero)
         cell.identifier = OutlineRowCell.reuseIdentifier
+        // Clear the flash if this cell now represents a different block.
+        if cell === flashedCell, model.block.id != flashedBlockID {
+            cell.cancelFlash()
+            flashedCell = nil
+        }
+        configure(cell, at: row)
+        return cell
+    }
+
+    private func configure(_ cell: OutlineRowCell, at row: Int) {
+        let model = rows[row]
         var isQuote = false
         var isCode = false
         switch BlockKind.classify(model.block.content) {
@@ -2249,10 +3393,8 @@ extension OutlineEditorController: NSTableViewDataSource, NSTableViewDelegate {
         case .fence: isCode = true
         default: break
         }
-        // A block containing an embed or a query gets the grey region
-        // background (§7.6, §17). A block that is *nothing but* one of those also
-        // hides its own bullet, since the generated rows draw theirs; a block
-        // mixing text + an embed/query keeps its bullet for the text.
+        // Give embeds and queries a region background (§7.6, §17). Hide the host bullet
+        // when the generated rows supply all the content.
         let nodes = InlineParser.parse(model.block.content)
         let isEmbed = nodes.contains {
             switch $0 { case .embed, .query: return true; default: return false }
@@ -2264,17 +3406,19 @@ extension OutlineEditorController: NSTableViewDataSource, NSTableViewDelegate {
             default: return false
             }
         }
-        let isEmptyLeaf = Self.hidesBullet(
+        let isEmptyLeaf = !model.block.isNumbered && Self.hidesBullet(
             content: model.block.content, hasChildren: model.hasChildren,
             isFocused: model.block.id == focusedBlockID, isOnlyRow: rows.count == 1)
         // `background-color:: <name>` tints the block as a soft colored box (SPEC §5.6).
         let blockColor = model.block.properties
             .first { $0.key == BlockColor.propertyKey }
             .flatMap { BlockColor(rawValue: $0.value) }?.background
+        // A zoom root always shows its children, so it has nothing to fold.
+        let isZoomRoot = model.block.id == zoom
         cell.configure(
             depth: model.depth,
-            hasChildren: model.hasChildren,
-            collapsed: model.block.collapsed,
+            hasChildren: model.hasChildren && !isZoomRoot,
+            collapsed: model.block.collapsed && !isZoomRoot,
             isQuote: isQuote,
             isCode: isCode,
             isEmbed: isEmbed,
@@ -2284,14 +3428,14 @@ extension OutlineEditorController: NSTableViewDataSource, NSTableViewDelegate {
             blockColor: blockColor,
             callbacks: rowCallbacks(for: model.block.id)
         )
+        cell.updateMarker(model.marker, geometry: model.geometry, source: model.block.content)
         if model.block.id == focusedBlockID {
             cell.embedEditor(editor)
         } else {
             cell.showRendered(findHighlighted(row: row) ?? model.rendered)
             // A pure-embed block hands its bullet to the transcluded subtree.
-            if isPureEmbed { cell.setBulletHidden(true) }
+            if isPureEmbed && !model.block.isNumbered { cell.setBulletHidden(true) }
         }
-        return cell
     }
 
     /// Returns a copy of the row's rendered text with find matches highlighted
@@ -2322,14 +3466,13 @@ extension OutlineEditorController: NSTableViewDataSource, NSTableViewDelegate {
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         guard rows.indices.contains(row) else { return OutlineRowCell.minRowHeight }
         let model = rows[row]
-        let contentWidth = OutlineRowCell.contentWidth(
-            forDepth: model.depth, rowWidth: max(tableView.bounds.width, 100)
-        )
+        let contentWidth = contentWidth(for: model)
         if model.block.id == focusedBlockID {
             // Focused rows show the full editable source (content + property
             // lines); measure that with the editor's own TextKit 2 layout.
             let textHeight = BlockEditorTextView.measureHeight(
-                for: model.block.editableSource, width: contentWidth
+                for: editSession?.current.id == model.block.id ? (editSession?.current.text ?? model.block.editableSource)
+                    : model.block.editableSource, width: contentWidth
             )
             return max(OutlineRowCell.minRowHeight,
                        textHeight + OutlineRowCell.verticalPadding * 2)
@@ -2365,7 +3508,7 @@ extension OutlineEditorController: NSTableViewDataSource, NSTableViewDelegate {
             return .move
         }
         let doc = app.document(for: pageName)
-        guard imageFileURLs(from: info.draggingPasteboard) != nil,
+        guard Self.assetFileURLs(from: info.draggingPasteboard) != nil,
               insertionPath(row: row, operation: operation, in: doc) != nil else {
             updateSpringLoad(row: -1, operation: .above)
             return []
@@ -2378,30 +3521,8 @@ extension OutlineEditorController: NSTableViewDataSource, NSTableViewDelegate {
                    row: Int, dropOperation operation: NSTableView.DropOperation) -> Bool {
         cancelSpringLoad()
         if (info.draggingSource as? OutlineEditorController) !== self {
-            guard let fileURLs = imageFileURLs(from: info.draggingPasteboard) else { return false }
-            var doc = app.document(for: pageName)
-            guard let dest = insertionPath(row: row, operation: operation, in: doc) else {
-                return false
-            }
-            let blocks = fileURLs.compactMap { url -> Block? in
-                guard let name = try? app.store.importAsset(from: url) else { return nil }
-                return Block(content: GraphStore.imageMarkdown(assetNamed: name))
-            }
-            guard !blocks.isEmpty else { return false }
-            for (offset, block) in blocks.enumerated() {
-                var path = dest
-                path[path.count - 1] += offset
-                doc.blocks.insert(block, at: path)
-            }
-            // Dropping into a collapsed parent: expand it so the result is visible.
-            if operation == .on, rows.indices.contains(row),
-               let parentPath = doc.blocks.path(to: rows[row].block.id) {
-                doc.blocks.update(at: parentPath) { $0.collapsed = false }
-            }
-            commitStructural(doc, label: blocks.count == 1 ? "Insert Image" : "Insert Images")
-            clearSelection()
-            reloadAndFocus(nil, selection: nil)
-            return true
+            guard let fileURLs = Self.assetFileURLs(from: info.draggingPasteboard) else { return false }
+            return importDroppedAssets(fileURLs, row: row, operation: operation)
         }
 
         guard let dest = dropDestination(row: row, operation: operation) else { return false }
@@ -2415,11 +3536,39 @@ extension OutlineEditorController: NSTableViewDataSource, NSTableViewDelegate {
             doc.blocks.update(at: parentPath) { $0.collapsed = false }
         }
         let movedIDs = Set(draggingIDs)
-        commitStructural(doc, label: movedIDs.count == 1 ? "Move Block" : "Move Blocks")
+        guard commitStructural(doc, label: movedIDs.count == 1 ? "Move Block" : "Move Blocks") else {
+            return false
+        }
         clearSelection()
         reloadAndFocus(nil, selection: nil)
         let newSelection = Set(rows.indices.filter { movedIDs.contains(rows[$0].block.id) })
         if !newSelection.isEmpty { setSelection(newSelection, anchor: newSelection.min()) }
+        return true
+    }
+
+    func importDroppedAssets(_ fileURLs: [URL], row: Int,
+                             operation: NSTableView.DropOperation) -> Bool {
+        var doc = app.document(for: pageName)
+        guard let dest = insertionPath(row: row, operation: operation, in: doc) else {
+            return false
+        }
+        let blocks = importAssetMarkdown(fileURLs.filter(GraphStore.isPreviewAssetFile))
+            .map { Block(content: $0) }
+        guard !blocks.isEmpty else { return false }
+        for (offset, block) in blocks.enumerated() {
+            var path = dest
+            path[path.count - 1] += offset
+            doc.blocks.insert(block, at: path)
+        }
+        // Expand the parent so the imported blocks are visible.
+        if operation == .on, rows.indices.contains(row),
+           let parentPath = doc.blocks.path(to: rows[row].block.id) {
+            doc.blocks.update(at: parentPath) { $0.collapsed = false }
+        }
+        guard commitStructural(doc, label: blocks.count == 1 ? "Insert File" : "Insert Files")
+        else { return false }
+        clearSelection()
+        reloadAndFocus(nil, selection: nil)
         return true
     }
 }
@@ -2441,19 +3590,50 @@ extension OutlineEditorController: NSDraggingSource {
 
 extension OutlineEditorController: BlockEditorActions {
 
+    func editorFinishedTypingGroup() {
+        editSession?.current.selection = editor.selectedRange()
+        editSession?.previousEdit = nil
+    }
+
+    func editorWillChangeText(_ edit: BlockTextEdit) {
+        guard let previousState = editSession?.current else { return }
+        let selection = editor.selectedRange()
+        if let previous = editSession?.previousEdit,
+           selection == previousState.selection, edit.continues(previous) {
+            editSession?.previousEdit = edit
+            return
+        }
+        if let entry = pendingTypingEntry(endingAt: previousState) {
+            app.pushUndo(entry)
+        }
+        editSession?.before = app.document(for: pageName)
+        editSession?.initial = previousState
+        editSession?.initial.selection = selection
+        editSession?.previousEdit = edit
+    }
+
     func editorTextDidChange(_ text: String) {
         guard let id = focusedBlockID,
               let index = rows.firstIndex(where: { $0.block.id == id }) else { return }
         var doc = app.document(for: pageName)
         guard let path = doc.blocks.path(to: id) else { return }
+        autocomplete.pagePropertyEditing = isEditingPageTags(text)
         // The editor text is the block's full source — re-split into content
         // and user properties (§3.2), preserving id/collapsed.
-        doc.blocks.update(at: path) { $0.setEditableSource(text) }
-        app.commit(doc) // content keystrokes: debounced save, no undo entry
+        let wasNumbered = rows[index].block.isNumbered
+        let snapshot = editSession?.current.numberingSnapshot ?? rows[index].block.numberingProperties
+        doc.blocks.update(at: path) { $0.setEditableSource(text, numberingSnapshot: snapshot) }
+        editSession?.current.text = text
+        editSession?.current.selection = editor.selectedRange()
+        app.commit(doc, numberingChanged: wasNumbered != doc.blocks.block(at: path)?.isNumbered)
         rows[index].block = doc.blocks.block(at: path) ?? rows[index].block
-        // No bullet toggle here: the focused block always shows its bullet, so
-        // emptying it mid-edit must not hide the dot. Unfocused empty leaves
-        // hide it at configure time (when focus moves away and the row reloads).
+        if let cell = tableView.view(atColumn: 0, row: index, makeIfNecessary: false) as? OutlineRowCell {
+            cell.updateMarker(rows[index].marker, geometry: rows[index].geometry, source: rows[index].block.content)
+        }
+        if wasNumbered != rows[index].block.isNumbered {
+            reloadAndFocus(id, selection: editor.selectedRange(), indenting: true)
+        }
+        // A focused block keeps its bullet when emptied. Check whether to hide it when the row loses focus.
         let current = tableView.rect(ofRow: index).height
         let updated = self.tableView(tableView, heightOfRow: index)
         if abs(current - updated) > 0.5 {
@@ -2465,67 +3645,109 @@ extension OutlineEditorController: BlockEditorActions {
     }
 
     func editorSplit(atUTF16Offset offset: Int) {
+        if offset == editor.string.utf16.count, promoteFirstPropertyLine() { return }
         guard let id = focusedBlockID else { return }
         var doc = app.document(for: pageName)
         guard let path = doc.blocks.path(to: id),
               let block = doc.blocks.block(at: path) else { return }
-        // The editor shows the full source (content + property lines). Splitting
-        // only ever divides the *content*; clamp the caret into the content
-        // region so properties always stay with the original block — Enter in
-        // the property area just makes a new empty block below.
+        if block.isNumbered, block.children.isEmpty, editor.string.isEmpty {
+            let parentPath = Array(path.dropLast())
+            let parentNumbered = doc.blocks.block(at: parentPath)?.isNumbered == true
+            if parentNumbered, id != zoom, doc.blocks.block(at: parentPath)?.id != zoom {
+                _ = OutlineOps.outdent(path, in: &doc.blocks)
+            } else {
+                doc.blocks.update(at: path) { $0.setNumbered(false) }
+            }
+            guard commitStructural(doc, label: "Numbered List") else { return }
+            reloadAndFocus(id, selection: NSRange(location: 0, length: 0))
+            return
+        }
+        // Split only the block content. Properties stay with the original block, so Enter
+        // in the property area creates an empty block below.
         let contentUTF16 = (block.content as NSString).length
         let caret = min(max(offset, 0), contentUTF16)
         let characterOffset = Self.characterOffset(forUTF16Offset: caret, in: block.content)
-        guard let newID = OutlineOps.split(path, at: characterOffset, in: &doc.blocks) else {
+        // The zoom root's new block goes inside it, so it stays in view.
+        let split = id == zoom ? OutlineOps.splitZoomRoot : OutlineOps.split
+        guard let newID = split(path, characterOffset, &doc.blocks) else {
             return
         }
-        commitStructural(doc, label: "New Block")
-        reloadAndFocus(newID, selection: NSRange(location: 0, length: 0))
+        guard commitStructural(doc, label: "New Block", focusAfter: newID,
+                               selectionAfter: NSRange(location: 0, length: 0)) else { return }
+        // Enter at the start inserts above and keeps focus on the original block.
+        let insertedID = newID == id ? doc.blocks.block(at: path)?.id : newID
+        animateStructuralEdit(insertedID: insertedID) {
+            reloadAndFocus(newID, selection: NSRange(location: 0, length: 0))
+        }
     }
 
     func editorIndent() {
-        structuralOnFocused(label: "Indent") { OutlineOps.indent($0, in: &$1) }
+        structuralOnFocused(label: "Indent", indenting: true) {
+            OutlineOps.indent($0, in: &$1)
+        }
     }
 
     func editorOutdent() {
-        structuralOnFocused(label: "Outdent") { OutlineOps.outdent($0, in: &$1) }
+        structuralOnFocused(label: "Outdent", indenting: true) {
+            OutlineOps.outdent($0, in: &$1)
+        }
     }
 
     func editorMoveBlock(by delta: Int) {
         structuralOnFocused(label: "Move Block") { OutlineOps.move($0, by: delta, in: &$1) }
     }
 
-    /// Cmd+Enter: cycle the focused block's task state — plain → TODO → DONE →
-    /// TODO. Caret shifts with the text when the keyword is added.
     func editorToggleTodo() {
         guard let id = focusedBlockID else { return }
-        var doc = app.document(for: pageName)
-        guard let path = doc.blocks.path(to: id),
-              let block = doc.blocks.block(at: path) else { return }
-        let old = block.content
-        let new: String
-        if let state = block.todoState {
-            new = state.toggled.rawValue + String(old.dropFirst(state.rawValue.count))
-        } else {
-            new = "TODO " + old
-        }
-        let delta = (new as NSString).length - (old as NSString).length
-        let caret = max(0, editor.selectedRange().location + delta)
-        doc.blocks.update(at: path) { $0.content = new }
-        commitStructural(doc, label: "Toggle Todo")
-        reloadAndFocus(id, selection: NSRange(location: caret, length: 0))
+        applyTaskAction(.toggle, to: id)
     }
 
-    private func structuralOnFocused(label: String, _ op: ([Int], inout [Block]) -> Bool) {
+    @objc private func cancelTask(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        applyTaskAction(.cancel, to: id)
+    }
+
+    @objc private func cancelQueryTask(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        app.applyTaskAction(.cancel, to: id)
+    }
+
+    private func applyTaskAction(_ action: TaskAction, to id: UUID) {
+        var doc = app.document(for: pageName)
+        guard let path = doc.blocks.path(to: id),
+              var block = doc.blocks.block(at: path),
+              let next = action.nextState(from: block.todoState) else { return }
+        let oldLength = block.content.utf16.count
+        block.setTodoState(next)
+        var selection = focusedBlockID == nil ? nil : editor.selectedRange()
+        if focusedBlockID == id {
+            let caret = max(0, editor.selectedRange().location + block.content.utf16.count - oldLength)
+            selection = NSRange(location: caret, length: 0)
+        }
+        doc.blocks.update(at: path) { $0 = block }
+        let label = action == .cancel ? L("Cancel Task") : "Toggle Todo"
+        guard commitStructural(doc, label: label, selectionAfter: selection) else { return }
+        reloadAndFocus(focusedBlockID, selection: selection)
+    }
+
+    private func structuralOnFocused(label: String, indenting: Bool = false,
+                                     _ op: ([Int], inout [Block]) -> Bool) {
         guard let id = focusedBlockID else { return }
         let selection = editor.selectedRange()
         var doc = app.document(for: pageName)
         guard let path = doc.blocks.path(to: id), op(path, &doc.blocks) else { return }
-        commitStructural(doc, label: label)
-        reloadAndFocus(id, selection: selection)
+        guard commitStructural(doc, label: label) else { return }
+        if indenting {
+            animateStructuralEdit(duration: BlockEditAnimation.indentationDuration) {
+                reloadAndFocus(id, selection: selection, indenting: true)
+            }
+        } else {
+            reloadAndFocus(id, selection: selection)
+        }
     }
 
     func editorDeleteEmptyBlock() {
+        if clearFocusedNumbering() { return }
         guard let id = focusedBlockID,
               let index = rows.firstIndex(where: { $0.block.id == id }),
               !rows[index].hasChildren else { return }
@@ -2534,6 +3756,7 @@ extension OutlineEditorController: BlockEditorActions {
     }
 
     func editorMergeWithPrevious() {
+        if clearFocusedNumbering() { return }
         guard let id = focusedBlockID,
               let index = rows.firstIndex(where: { $0.block.id == id }), index > 0 else {
             return
@@ -2546,10 +3769,15 @@ extension OutlineEditorController: BlockEditorActions {
               let (receiver, characterOffset) = OutlineOps.mergeWithPrevious(
                   path, in: &doc.blocks
               ) else { return }
-        commitStructural(doc, label: "Merge Blocks")
         let content = doc.blocks.block(id: receiver)?.content ?? ""
         let caret = Self.utf16Offset(forCharacterOffset: characterOffset, in: content)
-        reloadAndFocus(receiver, selection: NSRange(location: caret, length: 0))
+        guard commitStructural(doc, label: "Merge Blocks", focusAfter: receiver,
+                               selectionAfter: NSRange(location: caret, length: 0)) else { return }
+        let contentMove = rows[index - 1].block.editableSource.isEmpty
+            ? (from: id, to: receiver) : nil
+        animateStructuralEdit(removingIDs: [id], contentMove: contentMove) {
+            reloadAndFocus(receiver, selection: NSRange(location: caret, length: 0))
+        }
     }
 
     func editorMergeWithNext() {
@@ -2559,15 +3787,20 @@ extension OutlineEditorController: BlockEditorActions {
         let next = rows[index + 1]
         // Symmetric with backward merge: can't pull up a block that has children,
         // and won't silently drop a block's properties (merge only moves content).
-        guard !next.hasChildren, next.block.properties.isEmpty else { return }
+        guard !next.hasChildren, next.block.properties.allSatisfy({ Block.numberingPropertyKeys.contains($0.key) }) else { return }
         let caretOffset = (rows[index].block.content as NSString).length
         var doc = app.document(for: pageName)
         // Merging the next block "into its previous" (= this block) is exactly a
         // forward delete: its content appends here and the caret stays at the join.
         guard let nextPath = doc.blocks.path(to: next.block.id),
               OutlineOps.mergeWithPrevious(nextPath, in: &doc.blocks) != nil else { return }
-        commitStructural(doc, label: "Merge Blocks")
-        reloadAndFocus(id, selection: NSRange(location: caretOffset, length: 0))
+        guard commitStructural(doc, label: "Merge Blocks", focusAfter: id,
+                               selectionAfter: NSRange(location: caretOffset, length: 0)) else { return }
+        let contentMove = rows[index].block.editableSource.isEmpty
+            ? (from: next.block.id, to: id) : nil
+        animateStructuralEdit(removingIDs: [next.block.id], contentMove: contentMove) {
+            reloadAndFocus(id, selection: NSRange(location: caretOffset, length: 0))
+        }
     }
 
     func editorEndEditing() {
@@ -2580,11 +3813,8 @@ extension OutlineEditorController: BlockEditorActions {
         }
     }
 
-    /// `↑`/`↓` off the first/last visual line moves to the adjacent block, landing
-    /// in the same column the caret already occupied — the way a vertical move
-    /// behaves within one text view. The column is carried across consecutive
-    /// hops (a short block in between doesn't pull the caret to its end) and
-    /// dropped as soon as the caret moves for any other reason.
+    /// Carry the caret's horizontal position across consecutive ↑/↓ moves between blocks.
+    /// A shorter intervening line must not reset the column. Other caret moves clear it.
     func editorFocusAdjacent(by delta: Int) {
         guard let id = focusedBlockID,
               let index = rows.firstIndex(where: { $0.block.id == id }) else { return }
@@ -2604,10 +3834,8 @@ extension OutlineEditorController: BlockEditorActions {
 
     func editorCaretMoved() {
         verticalGoalX = nil
-        // Only for a caret move in a *focused* editor. `attachEditor` sets the
-        // selection before handing over first responder, and scrolling there
-        // re-lays out the table under the cell we are attaching to — which
-        // detaches the editor again and the block never takes focus at all.
+        // `attachEditor` sets the selection before making the editor first responder.
+        // Scrolling during attachment can trigger layout and detach the editor again.
         guard editor.window?.firstResponder === editor else { return }
         editor.revealCaret()
     }
@@ -2621,34 +3849,56 @@ extension OutlineEditorController: BlockEditorActions {
     func editorPasteBlocks(_ text: String) {
         guard let id = focusedBlockID else { return }
         var doc = app.document(for: pageName)
-        guard let path = doc.blocks.path(to: id),
-              let current = doc.blocks.block(at: path) else { return }
-        let pasted = OutlineOps.blocksFromPasted(text)
-        guard !pasted.isEmpty, let last = pasted.last else { return }
-        var insertAt = path
-        if current.content.isEmpty && current.children.isEmpty {
-            // Pasting into an empty block replaces it.
-            _ = doc.blocks.remove(at: path)
-        } else {
-            insertAt[insertAt.count - 1] += 1
-        }
-        for (i, block) in pasted.enumerated() {
-            var p = insertAt
-            p[p.count - 1] += i
-            doc.blocks.insert(block, at: p)
-        }
-        commitStructural(doc, label: "Paste") // one undo step (SPEC §13)
-        let caret = (last.content as NSString).length
-        reloadAndFocus(last.id, selection: NSRange(location: caret, length: 0))
+        guard let path = doc.blocks.path(to: id) else { return }
+        guard let focus = OutlineOps.paste(text, at: path, focusedSourceIsEmpty: editor.string.isEmpty,
+                                           zoomRoot: zoom, in: &doc.blocks) else { return }
+        let caret = (doc.blocks.block(id: focus)?.content ?? "").utf16.count
+        guard commitStructural(doc, label: "Paste", focusAfter: focus,
+                               selectionAfter: NSRange(location: caret, length: 0)) else { return }
+        reloadAndFocus(focus, selection: NSRange(location: caret, length: 0))
     }
 
-    func editorImportImageAssets(_ fileURLs: [URL]) -> String? {
-        let markdown = fileURLs.compactMap { url -> String? in
-            guard GraphStore.isImageFile(url),
-                  let name = try? app.store.importAsset(from: url) else { return nil }
-            return GraphStore.imageMarkdown(assetNamed: name)
-        }
+    func editorPersistPastedBlockReference(_ id: UUID) {
+        guard let target = app.store.resolveBlock(id), !target.block.idPersisted else { return }
+        try? app.persistBlockID(id, inPageNamed: target.pageName)
+        app.dataVersion += 1
+    }
+
+    func editorImportAssets(_ fileURLs: [URL]) -> String? {
+        let markdown = importAssetMarkdown(fileURLs.filter(GraphStore.isPreviewAssetFile))
         return markdown.isEmpty ? nil : markdown.joined(separator: " ")
+    }
+
+    private func importAssetMarkdown(_ fileURLs: [URL]) -> [String] {
+        var failures: [String] = []
+        let markdown = fileURLs.compactMap { url -> String? in
+            do {
+                let name = try app.store.importAsset(from: url)
+                return GraphStore.imageMarkdown(assetNamed: name)
+            } catch {
+                let reason = NSAlert(for: error).messageText
+                if reason.contains(url.lastPathComponent) {
+                    failures.append(reason)
+                } else {
+                    failures.append(String(localized: "\(url.lastPathComponent): \(reason)",
+                                           comment: "Failed asset import; filename followed by the error description"))
+                }
+                return nil
+            }
+        }
+        showAssetImportFailures(failures)
+        return markdown
+    }
+
+    private func showAssetImportFailures(_ failures: [String]) {
+        guard !failures.isEmpty else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = String(localized: "Some files could not be imported.",
+                                   comment: "Alert title after failed image or PDF imports")
+        alert.informativeText = failures.joined(separator: "\n\n")
+        alert.addButton(withTitle: L("OK"))
+        presentAssetImportAlert(alert)
     }
 
     func editorImportPastedImage(png data: Data) -> String? {
@@ -2656,10 +3906,13 @@ extension OutlineEditorController: BlockEditorActions {
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         let preferredName = "pasted-\(formatter.string(from: Date())).png"
-        guard let name = try? app.store.saveAsset(data, preferredName: preferredName) else {
+        do {
+            let name = try app.store.saveAsset(data, preferredName: preferredName)
+            return GraphStore.imageMarkdown(assetNamed: name, alt: "image")
+        } catch {
+            showAssetImportFailures([NSAlert(for: error).messageText])
             return nil
         }
-        return GraphStore.imageMarkdown(assetNamed: name, alt: "image")
     }
 
     func editorFocusLost() {

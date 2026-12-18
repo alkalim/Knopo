@@ -1,17 +1,22 @@
 import SwiftUI
 import KnopoCore
 
-/// A page: header, breadcrumbs (when zoomed), outline editor, linked and
-/// unlinked references (SPEC §6, §9).
+/// Page header, zoom breadcrumbs, outline editor and references.
 struct PageScreen: View {
     @EnvironmentObject var app: AppState
     @EnvironmentObject var nav: Navigator
     let pageName: String
     var zoom: UUID? = nil
     var inPane = false
+    var initialOutlineWidth: CGFloat? = nil
+    static let contentInset: CGFloat = 20
 
     @State private var renameSheetShown = false
     @State private var renameText = ""
+    var addPropertyRequest: UUID? = nil
+    var onPropertyRequestHandled: () -> Void = {}
+    @State private var localPropertyRequest: UUID?
+    @StateObject private var propertySession = PagePropertyEditSession()
 
     var body: some View {
         let _ = app.dataVersion
@@ -25,22 +30,23 @@ struct PageScreen: View {
             if zoom != nil {
                 BreadcrumbBar(pageName: pageName, zoom: zoom)
             }
-            // Leading content before the first bullet (e.g. a bare `# Heading`)
-            // lives in the page preamble: preserved byte-stably but not a block,
-            // so it can't be edited here. Render it read-only so it isn't hidden.
-            if zoom == nil, let preamble = preambleAttributed(doc.preamble) {
-                Text(AttributedString(preamble))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 0) {
+                if zoom == nil {
+                    PageMetadataView(pageName: pageName, session: propertySession, addRequest: localPropertyRequest ?? addPropertyRequest,
+                                     onRequestHandled: {
+                        localPropertyRequest = nil
+                        onPropertyRequestHandled()
+                    })
+                }
+                OutlineEditorView(pageName: pageName, zoom: zoom, inPane: inPane,
+                                  initialWidth: initialOutlineWidth, pagePropertySession: zoom == nil ? propertySession : nil)
             }
-            OutlineEditorView(pageName: pageName, zoom: zoom, inPane: inPane)
             if !inPane {
                 Divider().padding(.vertical, 8)
-                RelatedSection(pageName: pageName, blockID: zoom)
-                ReferencesSection(pageName: pageName)
+                ReferencesSection(pageName: doc.name, blockID: zoom)
             }
         }
-        .padding(20)
+        .padding(Self.contentInset)
         .frame(maxWidth: .infinity, alignment: .leading)
 
         return Group {
@@ -55,43 +61,9 @@ struct PageScreen: View {
         .sheet(isPresented: $renameSheetShown) { renameSheet }
     }
 
-    /// Renders the page preamble (lines before the first bullet) as read-only
-    /// markdown, one rendered line per source line so a leading `# Heading`
-    /// shows as a heading. Nil when the preamble is empty.
-    private func preambleAttributed(_ preamble: String) -> NSAttributedString? {
-        let lines = preamble.components(separatedBy: "\n")
-            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        guard !lines.isEmpty else { return nil }
-        let ctx = BlockRenderer.Context(
-            resolveBlockRef: { app.store.resolveBlock($0)?.block.content },
-            assetsDir: app.store.assetsDir)
-        // A `key:: value` line is a page property: render it dimmed as `key: value`
-        // like block properties (§3.2), not as plain body text. Other preamble
-        // lines (e.g. a leading `# Heading`) render as markdown.
-        let keyAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: BlockRenderer.baseFontSize, weight: .medium),
-            .foregroundColor: NSColor.tertiaryLabelColor,
-        ]
-        let valueAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: BlockRenderer.baseFontSize),
-            .foregroundColor: NSColor.secondaryLabelColor,
-        ]
-        let out = NSMutableAttributedString()
-        for line in lines {
-            if out.length > 0 { out.append(NSAttributedString(string: "\n")) }
-            if let prop = PageParser.matchProperty(line) {
-                out.append(NSAttributedString(string: "\(prop.key): ", attributes: keyAttrs))
-                out.append(NSAttributedString(string: prop.value, attributes: valueAttrs))
-            } else {
-                out.append(BlockRenderer.render(content: line, context: ctx))
-            }
-        }
-        return out
-    }
-
     private func header(_ doc: PageDocument) -> some View {
         HStack(spacing: 8) {
-            Text(doc.displayTitle)
+            Text(app.displayTitle(for: doc))
                 .font(.system(size: BlockRenderer.pageTitleFontSize, weight: .bold))
             if !doc.fileExists {
                 Text("stub")
@@ -112,9 +84,14 @@ struct PageScreen: View {
                     renameSheetShown = true
                 }
                 .disabled(doc.isJournal)
+                Button("Add Page Property") { localPropertyRequest = UUID() }
+                    .disabled(zoom != nil)
                 Button("Open in Sidebar") {
                     nav.openInRightSidebar(.page(name: pageName, zoom: zoom))
                 }
+                OpenInNewWindow(target: .page(name: pageName, zoom: zoom))
+                Button("Reveal in Finder") { PageActions.revealInFinder(pageName, app: app) }
+                    .disabled(PageActions.file(of: pageName, app: app) == nil)
                 Divider()
                 Button("Delete Page…", role: .destructive) { confirmDelete(doc) }
             }
@@ -140,15 +117,16 @@ struct PageScreen: View {
     }
 
     private func performRename() {
-        guard PageName.isValid(renameText), renameText != pageName else {
+        guard PageName.isValid(renameText), renameText != app.store.canonicalPageName(for: pageName) else {
             renameSheetShown = false
             return
         }
         do {
-            try nav.renamePage(from: pageName, to: renameText)
-            renameSheetShown = false
+            if try nav.renamePage(from: pageName, to: renameText, confirmMerge: PageActions.confirmMerge) {
+                renameSheetShown = false
+            }
         } catch {
-            NSAlert(error: error).runModal()
+            NSAlert(for: error).runModal()
         }
     }
 
@@ -167,24 +145,23 @@ struct BreadcrumbBar: View {
     var body: some View {
         let doc = app.document(for: pageName)
         HStack(spacing: 4) {
-            Button(doc.displayTitle) {
+            Button(app.displayTitle(for: doc)) {
                 nav.navigate(to: .page(name: pageName))
             }
             .buttonStyle(.link)
-            if let zoom, let path = doc.blocks.path(to: zoom) {
-                ForEach(1...path.count, id: \.self) { i in
+            // Ancestors only: the zoomed block itself is the outline's first row.
+            if let zoom, let path = doc.blocks.path(to: zoom), path.count > 1 {
+                ForEach(1..<path.count, id: \.self) { i in
                     let ancestorPath = Array(path.prefix(i))
                     if let block = doc.blocks.block(at: ancestorPath) {
-                        Text("›").foregroundStyle(.tertiary)
+                        Text(verbatim: "›").foregroundStyle(.tertiary)   // separator glyph
                         Button {
-                            if i == path.count { return }
                             nav.navigate(to: .page(name: pageName, zoom: block.id))
                         } label: {
                             Text(snippet(block.content))
                                 .lineLimit(1)
                         }
                         .buttonStyle(.link)
-                        .disabled(i == path.count)
                     }
                 }
             }
@@ -193,8 +170,7 @@ struct BreadcrumbBar: View {
     }
 
     private func snippet(_ content: String) -> String {
-        let plain = InlineParser.plainText(InlineParser.parse(
-            content.components(separatedBy: "\n").first ?? content))
+        let plain = BlockRenderer.plainPreview(content)
         return plain.count > 40 ? String(plain.prefix(40)) + "…" : plain
     }
 }

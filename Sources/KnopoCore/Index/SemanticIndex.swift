@@ -31,10 +31,28 @@ public struct EmbeddingIndexStatus: Equatable, Sendable {
 public struct SemanticHit: Equatable, Sendable {
     public var hit: SearchHit
     public var score: Float
+    let position: Int
 
-    public init(hit: SearchHit, score: Float) {
+    public init(hit: SearchHit, score: Float, position: Int = 0) {
         self.hit = hit
         self.score = score
+        self.position = position
+    }
+
+    /// Keep pages in order of their best match. Within each page, parents
+    /// must precede their children for reference rows to nest correctly.
+    public static func referenceGroups(_ ranked: [SemanticHit]) -> [(key: String, value: [BacklinkHit])] {
+        var groups = Dictionary(grouping: ranked, by: \.hit.pageDisplayName)
+        return ranked.compactMap { match in
+            let page = match.hit.pageDisplayName
+            guard let matches = groups.removeValue(forKey: page) else { return nil }
+            let rows = matches.sorted { $0.position < $1.position }.map { match in
+                let hit = match.hit
+                return BacklinkHit(blockID: hit.blockID, pageKey: hit.pageKey,
+                                   pageDisplayName: hit.pageDisplayName, content: hit.content)
+            }
+            return (page, rows)
+        }
     }
 }
 
@@ -71,21 +89,6 @@ public enum SemanticRanker {
         }
         .prefix(limit)
         .map { $0 }
-    }
-
-    /// Weighted reciprocal-rank fusion. Semantic matches carry slightly more
-    /// weight so Cmd+K can surface a strong meaning match without displacing a
-    /// clear lexical hit entirely.
-    public static func fuse<ID: Hashable>(
-        lexical: [ID], semantic: [ID], limit: Int,
-        lexicalWeight: Double = 1.0, semanticWeight: Double = 1.25
-    ) -> [ID] {
-        fuse(
-            rankedLists: [
-                (ids: lexical, weight: lexicalWeight),
-                (ids: semantic, weight: semanticWeight),
-            ],
-            limit: limit)
     }
 
     /// Reciprocal-rank fusion across an arbitrary number of independently

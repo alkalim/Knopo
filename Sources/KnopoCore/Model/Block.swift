@@ -86,8 +86,23 @@ public struct Block: Identifiable, Sendable {
         for child in children { child.forEachBlock(body) }
     }
 
-    /// The `TODO ` / `DONE ` keyword state, if the content starts with one. (SPEC §5.2)
+    /// Task marker at the start of the block (SPEC §5.2).
     public var todoState: TodoState? { TodoState(content: content) }
+
+    public mutating func setTodoState(_ state: TodoState) {
+        guard let marker = TodoState.marker(in: content) else {
+            content = state.rawValue + " " + content
+            return
+        }
+        let rest = content.dropFirst(marker.spelling.count)
+        if marker.spelling.first == "[", state != .cancelled {
+            content = (state == .todo ? "[ ]" : "[x]") + rest
+        } else {
+            // Keyword tasks need a space even when a bracket task used a tab or newline.
+            let separator = rest.isEmpty || rest.first == " " ? "" : " "
+            content = state.rawValue + separator + rest
+        }
+    }
 
     // MARK: - Editable source (properties as first-class, editable text)
 
@@ -95,7 +110,31 @@ public struct Block: Identifiable, Sendable {
     /// shown as editable `key:: value` text — set via UI (e.g. the bullet menu),
     /// like Logseq's hidden built-in properties. They round-trip in the file but
     /// stay out of the editor and the rendered body.
-    public static let hiddenPropertyKeys: Set<String> = ["background-color"]
+    public static let numberingPropertyKeys: Set<String> = ["knopo.list-type", "logseq.order-list-type"]
+    public static let hiddenPropertyKeys: Set<String> = [
+        "background-color", "knopo.list-type", "logseq.order-list-type"
+    ]
+
+    public var isNumbered: Bool {
+        properties.contains {
+            ($0.key == "knopo.list-type" && $0.value == "ordered")
+                || ($0.key == "logseq.order-list-type" && $0.value == "number")
+        }
+    }
+
+    public var numberingProperties: [BlockProperty] {
+        properties.filter { Self.numberingPropertyKeys.contains($0.key) }
+    }
+
+    public mutating func setNumbered(_ enabled: Bool) {
+        if enabled {
+            guard !isNumbered else { return }
+            properties.removeAll { $0.key == "knopo.list-type" }
+            properties.append(BlockProperty(key: "knopo.list-type", value: "ordered"))
+        } else {
+            properties.removeAll { Self.numberingPropertyKeys.contains($0.key) }
+        }
+    }
 
     /// Layout properties that are typed and edited as text, but are *not* part of
     /// the rendered body — they describe how the block is laid out, so showing
@@ -118,15 +157,33 @@ public struct Block: Identifiable, Sendable {
     /// Inverse of `editableSource`: re-splits edited text into content and user
     /// properties, preserving `id`/`collapsed` and the hidden display properties
     /// (none of which are shown in the editor).
-    public mutating func setEditableSource(_ text: String) {
-        let preserved = properties.filter { Self.hiddenPropertyKeys.contains($0.key) }
+    public mutating func setEditableSource(
+        _ text: String, numberingSnapshot: [BlockProperty]? = nil
+    ) {
+        let snapshot = numberingSnapshot ?? numberingProperties
+        let preserved = properties.filter {
+            Self.hiddenPropertyKeys.contains($0.key) && !Self.numberingPropertyKeys.contains($0.key)
+        }
         var newContent: [String] = []
         var newProps: [BlockProperty] = []
+        var numbering = snapshot
+        var fence: CodeFence?
         for line in text.components(separatedBy: "\n") {
+            guard !CodeFence.consume(line, active: &fence), let prop = PageParser.matchProperty(line) else {
+                newContent.append(line)
+                continue
+            }
+            if Self.numberingPropertyKeys.contains(prop.key) {
+                numbering.removeAll { $0.key == prop.key }
+                if prop.key == "knopo.list-type", prop.value != "ordered" {
+                    numbering.removeAll { $0.key == "logseq.order-list-type" }
+                }
+                numbering.append(prop)
+                continue
+            }
             // `id`/`collapsed`/hidden keys aren't shown in the editor; if typed,
             // leave them as content rather than hijacking the managed properties.
-            if let prop = PageParser.matchProperty(line),
-               prop.key != "id", prop.key != "collapsed",
+            if prop.key != "id", prop.key != "collapsed",
                !Self.hiddenPropertyKeys.contains(prop.key) {
                 newProps.append(prop)
             } else {
@@ -134,21 +191,55 @@ public struct Block: Identifiable, Sendable {
             }
         }
         content = newContent.joined(separator: "\n")
-        properties = newProps + preserved
+        // Keep property order when the editor has not changed their values.
+        let combined = newProps + preserved + numbering
+        if combined.count != properties.count || Set(combined) != Set(properties)
+            || newProps != properties.filter({ !Self.hiddenPropertyKeys.contains($0.key) }) {
+            properties = combined
+        }
     }
 }
 
 public enum TodoState: String, Sendable {
     case todo = "TODO"
     case done = "DONE"
+    case cancelled = "CANCELLED"
 
     public init?(content: String) {
-        if content.hasPrefix("TODO ") || content == "TODO" { self = .todo }
-        else if content.hasPrefix("DONE ") || content == "DONE" { self = .done }
-        else { return nil }
+        guard let marker = Self.marker(in: content) else { return nil }
+        self = marker.state
     }
 
-    public var toggled: TodoState { self == .todo ? .done : .todo }
+    public static func marker(in content: String) -> (state: TodoState, spelling: String)? {
+        if content.first == "[" {
+            let spelling = content.prefix(3)
+            guard content.dropFirst(3).first?.isWhitespace != false else { return nil }
+            switch spelling {
+            case "[ ]": return (.todo, "[ ]")
+            case "[x]", "[X]": return (.done, String(spelling))
+            default: return nil
+            }
+        }
+        for state in [TodoState.todo, .done, .cancelled] {
+            let word = state.rawValue
+            if content == word || content.hasPrefix(word + " ") { return (state, word) }
+        }
+        return nil
+    }
+
+    public var isClosed: Bool { self != .todo }
+    public var toggled: TodoState { isClosed ? .todo : .done }
+}
+
+public enum TaskAction: Sendable {
+    case toggle, cancel
+
+    public func nextState(from state: TodoState?) -> TodoState? {
+        switch self {
+        case .toggle: state?.toggled ?? .todo
+        case .cancel: state == .todo ? .cancelled : nil
+        }
+    }
 }
 
 // MARK: - Tree helpers

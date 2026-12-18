@@ -11,9 +11,16 @@ struct MainWindow: View {
     /// makes it scale with the window and restore correctly at any window size.
     @State private var rightFraction: CGFloat?
     @State private var dragStartWidth: CGFloat?
+    @GestureState private var isDraggingDivider = false
+    @StateObject private var sidebarTransition: SidebarTransition.State
 
-    private let mainMinWidth: CGFloat = 320
+    init(hideSidebar: Bool = false) {
+        _sidebarTransition = StateObject(wrappedValue: SidebarTransition.State(hideSidebar: hideSidebar))
+    }
+
+    static let mainMinWidth: CGFloat = 320
     private let rightMinWidth: CGFloat = 280
+    private let compactPaneWidth: CGFloat = 180
 
     var body: some View {
         // Read the history into body-level values so the toolbar's menus rebuild
@@ -21,9 +28,9 @@ struct MainWindow: View {
         // closure isn't enough; SwiftUI doesn't re-run it on every nav change.
         let backTitles = nav.backTitles
         let forwardTitles = nav.forwardTitles
-        // NavigationSplitView gives the left sidebar the native source-list
-        // material and the standard collapse toolbar button.
-        return NavigationSplitView {
+        let detailMinimum = Self.mainMinWidth + (nav.rightPanes.isEmpty ? 0 : compactPaneWidth + 1)
+        // Keep the native source-list material and resizable divider.
+        return NavigationSplitView(columnVisibility: sidebarTransition.visibility) {
             Sidebar()
                 .navigationSplitViewColumnWidth(min: 180, ideal: 220, max: 320)
         } detail: {
@@ -40,12 +47,16 @@ struct MainWindow: View {
                             // editor's table/scroll views are clear, so otherwise
                             // it shows the window's grey (notably heavier on macOS
                             // 15 than 26). White in light mode; window grey in dark
-                            // mode keeps the existing dark look.
-                            .background(Color(nsColor: .dynamic(
-                                light: .textBackgroundColor, dark: .windowBackgroundColor)))
+                            // mode keeps the existing dark look. It stops at the
+                            // toolbar, so the toolbar and tab bar keep one color.
+                            .background(
+                                Color(nsColor: .dynamic(
+                                    light: .textBackgroundColor, dark: .windowBackgroundColor)),
+                                ignoresSafeAreaEdges: [.horizontal, .bottom])
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .animation(.easeOut(duration: 0.18), value: nav.findActive)
+                    .animation(app.preferences.animationsEnabled ? .easeOut(duration: 0.18) : nil,
+                               value: nav.findActive)
                     if !nav.rightPanes.isEmpty {
                         resizeHandle(available: geo.size.width)
                         RightSidebar()
@@ -54,24 +65,25 @@ struct MainWindow: View {
                     }
                 }
             }
+            .frame(minWidth: detailMinimum)
         }
-        // A visible window-toolbar background gives the tab bar a proper opaque
-        // strip, so the system "+" button is centered in it rather than
-        // floating (asymmetrically clipped) over the content.
+        // A collapsed sidebar still contributes to the split view's measured minimum.
+        .frame(minWidth: sidebarTransition.visibility.wrappedValue == .detailOnly ? detailMinimum : nil)
+        .background(SidebarTransition.WindowAttachment(state: sidebarTransition,
+                                                       preferences: app.preferences))
+        // The system background frosts the toolbar and draws its bottom line.
+        // It also gives the tab bar a strip with a centered "+" button.
         .toolbarBackground(.visible, for: .windowToolbar)
         // Native-style Back/Forward in the toolbar's leading navigation area
         // (like Finder/Safari), mirroring the ⌘[ / ⌘] commands.
         .toolbar {
-            ToolbarItem(placement: .navigation) {
-                // The native control Finder uses: a two-segment NSSegmentedControl.
-                // Click steps once; press-and-hold shows history via a per-segment
-                // menu (AppKit's built-in behavior). Matches the system look exactly.
-                NavSegmentedControl(
-                    backTitles: backTitles, forwardTitles: forwardTitles,
-                    goBack: { nav.goBack(steps: $0) },
-                    goForward: { nav.goForward(steps: $0) })
-            }
+            NavigationHistoryItems(
+                backTitles: backTitles, forwardTitles: forwardTitles,
+                goBack: { nav.goBack(steps: $0) },
+                goForward: { nav.goForward(steps: $0) })
         }
+        // The window title shows the graph name. Hiding it would also turn off
+        // the toolbar's scroll edge effect and bottom line on macOS 26 and later.
         .sheet(isPresented: $nav.searchPresented) {
             SearchPalette()
                 .environmentObject(app)
@@ -83,7 +95,6 @@ struct MainWindow: View {
                 .environmentObject(nav)
         }
         .onAppear {
-            app.startLocalAI()
             // Restore the saved right-sidebar width fraction for this graph (§12).
             if rightFraction == nil, let saved = app.store.config.rightPaneFraction {
                 rightFraction = CGFloat(saved)
@@ -99,7 +110,7 @@ struct MainWindow: View {
     private func rightWidth(available: CGFloat) -> CGFloat {
         let desired = rightFraction.map { $0 * available }
             ?? min(max(available * 0.4, rightMinWidth), 520)
-        let maxRight = max(120, available - mainMinWidth)
+        let maxRight = max(compactPaneWidth, available - Self.mainMinWidth - 1)
         return min(max(desired, rightMinWidth), maxRight)
     }
 
@@ -124,10 +135,15 @@ struct MainWindow: View {
                         // against the screen, not the handle — which itself
                         // moves as the panel resizes (local space oscillates).
                         DragGesture(coordinateSpace: .global)
+                            .updating($isDraggingDivider) { _, dragging, _ in dragging = true }
                             .onChanged { value in
+                                let maxRight = available - Self.mainMinWidth - 1
+                                guard maxRight > rightMinWidth else { return }
                                 let base = dragStartWidth ?? rightWidth(available: available)
-                                if dragStartWidth == nil { dragStartWidth = base }
-                                let maxRight = max(rightMinWidth, available - mainMinWidth)
+                                if dragStartWidth == nil {
+                                    OutlineScrollAnchor.beginDividerResize(in: sidebarTransition.window)
+                                    dragStartWidth = base
+                                }
                                 // Dragging left (negative translation) grows the panel.
                                 let width = min(max(base - value.translation.width,
                                                     rightMinWidth), maxRight)
@@ -135,12 +151,18 @@ struct MainWindow: View {
                                 // later window resizes scale the panel with it.
                                 rightFraction = available > 0 ? width / available : nil
                             }
-                            .onEnded { _ in
-                                dragStartWidth = nil
-                                app.persistRightPaneFraction(rightFraction)
-                            }
                     )
             )
+            .onChange(of: isDraggingDivider) { _, dragging in
+                guard !dragging, dragStartWidth != nil else { return }
+                dragStartWidth = nil
+                OutlineScrollAnchor.endDividerResize(in: sidebarTransition.window)
+                app.persistRightPaneFraction(rightFraction)
+            }
+            .onDisappear {
+                dragStartWidth = nil
+                OutlineScrollAnchor.endDividerResize(in: sidebarTransition.window)
+            }
     }
 
     @ViewBuilder
@@ -159,72 +181,76 @@ struct MainWindow: View {
     }
 }
 
-/// The native Back/Forward control (as in Finder): a two-segment
-/// `NSSegmentedControl`. A click steps once in that direction; press-and-hold
-/// opens the history as a per-segment menu (AppKit shows it automatically). Each
-/// segment is disabled when there's no history that way. `goBack`/`goForward`
-/// take a step count (1 for a click, N for the Nth history entry).
-private struct NavSegmentedControl: NSViewRepresentable {
+/// Back/Forward with a history menu on press-and-hold. On macOS 26 and later
+/// the toolbar styles a navigation control group natively. Older systems draw
+/// that group with small, tightly spaced chevrons. There each button gets its
+/// own toolbar item, like in Finder and Safari.
+private struct NavigationHistoryItems: ToolbarContent {
     let backTitles: [String]
     let forwardTitles: [String]
     let goBack: (Int) -> Void
     let goForward: (Int) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
-
-    func makeNSView(context: Context) -> NSSegmentedControl {
-        let control = NSSegmentedControl()
-        control.segmentCount = 2
-        control.trackingMode = .momentary
-        control.setImage(NSImage(systemSymbolName: "chevron.backward",
-                                 accessibilityDescription: "Back"), forSegment: 0)
-        control.setImage(NSImage(systemSymbolName: "chevron.forward",
-                                 accessibilityDescription: "Forward"), forSegment: 1)
-        control.setShowsMenuIndicator(false, forSegment: 0)
-        control.setShowsMenuIndicator(false, forSegment: 1)
-        control.target = context.coordinator
-        control.action = #selector(Coordinator.clicked(_:))
-        return control
-    }
-
-    func updateNSView(_ control: NSSegmentedControl, context: Context) {
-        context.coordinator.parent = self
-        control.setEnabled(!backTitles.isEmpty, forSegment: 0)
-        control.setEnabled(!forwardTitles.isEmpty, forSegment: 1)
-        // Per-segment menu → press-and-hold shows history (Finder behavior).
-        control.setMenu(context.coordinator.historyMenu(backTitles, back: true), forSegment: 0)
-        control.setMenu(context.coordinator.historyMenu(forwardTitles, back: false), forSegment: 1)
-    }
-
-    final class Coordinator: NSObject {
-        var parent: NavSegmentedControl
-        init(_ parent: NavSegmentedControl) { self.parent = parent }
-
-        @objc func clicked(_ sender: NSSegmentedControl) {
-            switch sender.selectedSegment {
-            case 0: parent.goBack(1)
-            case 1: parent.goForward(1)
-            default: break
+    var body: some ToolbarContent {
+        if #available(macOS 26.0, *) {
+            ToolbarItem(placement: .navigation) {
+                ControlGroup {
+                    backMenu(icon: Image(systemName: "chevron.backward"))
+                    forwardMenu(icon: Image(systemName: "chevron.forward"))
+                }
+                .controlGroupStyle(.navigation)
+                .labelStyle(.iconOnly)
+                .menuIndicator(.hidden)
+            }
+        } else {
+            ToolbarItem(placement: .navigation) {
+                backMenu(icon: Self.backSymbol)
+                    .menuIndicator(.hidden)
+            }
+            ToolbarItem(placement: .navigation) {
+                forwardMenu(icon: Self.forwardSymbol)
+                    .menuIndicator(.hidden)
             }
         }
+    }
 
-        func historyMenu(_ titles: [String], back: Bool) -> NSMenu? {
-            guard !titles.isEmpty else { return nil }
-            let menu = NSMenu()
-            for (i, title) in titles.prefix(15).enumerated() {
-                let item = NSMenuItem(title: title,
-                                      action: #selector(pickHistory(_:)), keyEquivalent: "")
-                item.target = self
-                item.tag = i + 1                 // steps
-                item.representedObject = back
-                menu.addItem(item)
-            }
-            return menu
+    // Built once. A new NSImage on every pass would make SwiftUI redraw the icons.
+    private static let backSymbol = toolbarSymbol("chevron.backward")
+    private static let forwardSymbol = toolbarSymbol("chevron.forward")
+
+    /// AppKit toolbars before macOS 26 draw symbols at the large scale. SwiftUI
+    /// toolbar items there use the medium scale unless the image carries its own.
+    private static func toolbarSymbol(_ name: String) -> Image {
+        let symbol = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(scale: .large))
+        return symbol.map { Image(nsImage: $0) } ?? Image(systemName: name)
+    }
+
+    private func backMenu(icon: Image) -> some View {
+        Menu {
+            historyItems(backTitles, navigate: goBack)
+        } label: {
+            Label { Text("Back") } icon: { icon }
+        } primaryAction: {
+            goBack(1)
         }
+        .disabled(backTitles.isEmpty)
+    }
 
-        @objc func pickHistory(_ sender: NSMenuItem) {
-            let back = (sender.representedObject as? Bool) ?? true
-            if back { parent.goBack(sender.tag) } else { parent.goForward(sender.tag) }
+    private func forwardMenu(icon: Image) -> some View {
+        Menu {
+            historyItems(forwardTitles, navigate: goForward)
+        } label: {
+            Label { Text("Forward") } icon: { icon }
+        } primaryAction: {
+            goForward(1)
+        }
+        .disabled(forwardTitles.isEmpty)
+    }
+
+    private func historyItems(_ titles: [String], navigate: @escaping (Int) -> Void) -> some View {
+        ForEach(Array(titles.prefix(15).enumerated()), id: \.offset) { index, title in
+            Button { navigate(index + 1) } label: { Text(verbatim: title) }
         }
     }
 }

@@ -32,10 +32,15 @@ final class AutocompleteController: NSObject {
         case commandImage(label: String, hint: String)
         /// Opens the graphical date picker (§5.5.4); inserts nothing itself.
         case commandDatePicker(label: String, hint: String)
+        case commandProperty(label: String, hint: String)
     }
+
+    /// Page metadata permits tag completion without block-only slash commands.
+    var pagePropertyEditing = false
 
     // Data providers, injected by the outline controller.
     var fetchPages: (String) -> [String] = { _ in [] }
+    var pageExists: (String) -> Bool = { _ in false }
     var fetchBlocks: (String) -> [SearchHit] = { _ in [] }
     var fetchTags: (String) -> [String] = { _ in [] }
     /// Called after a `((uuid))` insert so the source page persists `id::` (§7.1).
@@ -49,6 +54,7 @@ final class AutocompleteController: NSObject {
     /// Called when `/date` is committed (trigger already removed); the host
     /// opens the date picker at the current caret (§5.5.4).
     var onDateCommand: () -> Void = {}
+    var onNumberedListCommand: (NSRange) -> Void = { _ in }
 
     private(set) var isActive = false
     /// Set just before a commit inserts its replacement, so the `textDidChange`
@@ -88,37 +94,79 @@ final class AutocompleteController: NSObject {
             return
         }
         guard selection.length == 0,
-              let trigger = Self.detectTrigger(
-                  in: textView.string as NSString, caret: selection.location
-              ) else {
+              let trigger = pagePropertyEditing
+                  ? Self.pageTagTrigger(in: textView.string as NSString, caret: selection.location)
+                  : Self.detectTrigger(in: textView.string as NSString, caret: selection.location) else {
             dismiss()
             return
         }
         mode = trigger.mode
         triggerLocation = trigger.location
+        if pagePropertyEditing, trigger.query.trimmingCharacters(in: .whitespaces).isEmpty {
+            dismiss()
+            return
+        }
         rebuildItems(query: trigger.query)
         if items.isEmpty {
             dismiss()
         } else {
             presentPanel(anchoredTo: textView)
             tableView.reloadData()
-            select(0)
+            if pagePropertyEditing {
+                selectedIndex = -1
+                tableView.deselectAll(nil)
+            } else {
+                select(0)
+            }
         }
+    }
+
+    private static func pageTagTrigger(in text: NSString, caret: Int) -> Trigger? {
+        let separator = text.range(of: "::")
+        guard separator.location != NSNotFound, caret >= NSMaxRange(separator),
+              text.substring(to: separator.location).trimmingCharacters(in: .whitespaces).lowercased() == "tags"
+        else { return nil }
+        let start = NSMaxRange(separator)
+        let prefix = text.substring(with: NSRange(location: start, length: caret - start)) as NSString
+        if let bracket = InlineReferenceEditing.trigger(open: "[[", close: "]]", in: text, caret: caret) {
+            let location = bracket.location > start && text.character(at: bracket.location - 1) == 0x23
+                ? bracket.location - 1 : bracket.location
+            return Trigger(mode: .tag, location: location, query: bracket.query)
+        }
+        if let tag = wordTrigger(0x23, mode: .tag, in: text, caret: caret) { return tag }
+        let comma = prefix.range(of: ",", options: .backwards)
+        let offset = comma.location == NSNotFound ? 0 : NSMaxRange(comma)
+        let fragment = prefix.substring(from: offset)
+        guard !fragment.contains("["), !fragment.contains("]"), !fragment.contains("#") else { return nil }
+        let leading = fragment.prefix(while: { $0.isWhitespace }).utf16.count
+        return Trigger(mode: .tag, location: start + offset + leading,
+                       query: fragment.trimmingCharacters(in: .whitespaces))
     }
 
     private static func detectTrigger(in text: NSString, caret: Int) -> Trigger? {
         guard caret > 0, caret <= text.length else { return nil }
         var candidates: [Trigger] = []
-        if let (location, query) = bracketTrigger(open: "[[", close: "]]", in: text, caret: caret) {
+        if let trigger = InlineReferenceEditing.trigger(
+            open: "[[", close: "]]", in: text, caret: caret
+        ) {
             // `#[[` is the bracketed *tag* form, not a page ref (SPEC §8.1).
-            if location > 0, text.character(at: location - 1) == 0x23 /* # */ {
-                candidates.append(Trigger(mode: .tag, location: location - 1, query: query))
+            if trigger.location > 0,
+               text.character(at: trigger.location - 1) == 0x23 /* # */ {
+                candidates.append(Trigger(
+                    mode: .tag, location: trigger.location - 1, query: trigger.query
+                ))
             } else {
-                candidates.append(Trigger(mode: .pageRef, location: location, query: query))
+                candidates.append(Trigger(
+                    mode: .pageRef, location: trigger.location, query: trigger.query
+                ))
             }
         }
-        if let (location, query) = bracketTrigger(open: "((", close: "))", in: text, caret: caret) {
-            candidates.append(Trigger(mode: .blockRef, location: location, query: query))
+        if let trigger = InlineReferenceEditing.trigger(
+            open: "((", close: "))", in: text, caret: caret
+        ) {
+            candidates.append(Trigger(
+                mode: .blockRef, location: trigger.location, query: trigger.query
+            ))
         }
         if let trigger = wordTrigger(0x23 /* # */, mode: .tag, in: text, caret: caret) {
             candidates.append(trigger)
@@ -128,23 +176,6 @@ final class AutocompleteController: NSObject {
         }
         // The trigger nearest the caret wins.
         return candidates.max { $0.location < $1.location }
-    }
-
-    /// An unclosed `[[` / `((` left of the caret, on the same line.
-    private static func bracketTrigger(
-        open: String, close: String, in text: NSString, caret: Int
-    ) -> (location: Int, query: String)? {
-        let windowStart = max(0, caret - 160)
-        let searchRange = NSRange(location: windowStart, length: caret - windowStart)
-        let openRange = text.range(of: open, options: .backwards, range: searchRange)
-        guard openRange.location != NSNotFound else { return nil }
-        // A backslash before the opener escapes it (`\[[`, `\((`) — no trigger.
-        if openRange.location > 0, text.character(at: openRange.location - 1) == 0x5C { return nil }
-        let queryStart = openRange.location + 2
-        guard caret >= queryStart else { return nil }
-        let query = text.substring(with: NSRange(location: queryStart, length: caret - queryStart))
-        guard !query.contains(close), !query.contains("\n"), query.count <= 80 else { return nil }
-        return (openRange.location, query)
     }
 
     /// A `#word` or `/word` trigger whose word the caret sits in.
@@ -190,6 +221,7 @@ final class AutocompleteController: NSObject {
             var out = fetchPages(query).prefix(12).map(Item.page)
             let trimmed = query.trimmingCharacters(in: .whitespaces)
             if !trimmed.isEmpty, PageName.isValid(trimmed),
+               !pageExists(trimmed),
                !out.contains(where: {
                    if case .page(let name) = $0 {
                        return PageName.key(name) == PageName.key(trimmed)
@@ -209,6 +241,8 @@ final class AutocompleteController: NSObject {
             items = fetchTags(query).prefix(12).map(Item.tag)
         case .command:
             // Slash commands (SPEC §5.5). Filter by command-name prefix.
+            // The `/name` triggers stay English: they are what the user types,
+            // and `matches` filters on them. Only the hints are localized.
             let today = JournalDate.today()
             let q = query.lowercased()
             func matches(_ name: String) -> Bool { q.isEmpty || name.hasPrefix(q) }
@@ -227,22 +261,25 @@ final class AutocompleteController: NSObject {
             }
             if matches("date") {
                 // Opens a calendar to reference *any* day (§5.5.4), not just today.
-                out.append(.commandDatePicker(label: "/date", hint: "pick a date"))
+                out.append(.commandDatePicker(label: "/date", hint: L("pick a date")))
             }
             // Block-level (§5.5).
+            if matches("numbered-list") {
+                out.append(.commandProperty(label: "/numbered-list", hint: L("Numbered List")))
+            }
             if matches("quote") {
-                out.append(.commandPrefix(label: "/quote", prefix: "> ", hint: "block quote"))
+                out.append(.commandPrefix(label: "/quote", prefix: "> ", hint: L("block quote")))
             }
             if matches("code-block") {
                 // ```\n\n``` with the caret at the end of the opening fence.
                 out.append(.commandInsertCaret(
-                    label: "/code-block", text: "```\n\n```", caretOffset: 3, hint: "fenced code"))
+                    label: "/code-block", text: "```\n\n```", caretOffset: 3, hint: L("fenced code")))
             }
             if matches("link") {
-                out.append(.commandLink(label: "/link", hint: "insert link"))
+                out.append(.commandLink(label: "/link", hint: L("insert link")))
             }
             if matches("image") {
-                out.append(.commandImage(label: "/image", hint: "insert image"))
+                out.append(.commandImage(label: "/image", hint: L("insert image")))
             }
             // Read-only transclusions (§7.6). Both insert a skeleton and drop
             // the caret inside the inner brackets so the page / block picker
@@ -251,18 +288,18 @@ final class AutocompleteController: NSObject {
             if matches("embed") || matches("page-embed") {
                 out.append(.commandInsertCaret(
                     label: "/page-embed", text: "{{embed [[]]}}", caretOffset: 10,
-                    hint: "embed a page"))
+                    hint: L("embed a page")))
             }
             if matches("embed") || matches("block-embed") {
                 out.append(.commandInsertCaret(
                     label: "/block-embed", text: "{{embed (())}}", caretOffset: 10,
-                    hint: "embed a block"))
+                    hint: L("embed a block")))
             }
             // Live query (§17): a `{{query }}` skeleton with the caret inside,
             // ready to type a filter (e.g. `#tag TODO` or `(and …)`).
             if matches("query") {
                 out.append(.commandInsertCaret(
-                    label: "/query", text: "{{query }}", caretOffset: 8, hint: "live query"))
+                    label: "/query", text: "{{query }}", caretOffset: 8, hint: L("live query")))
             }
             items = out
         }
@@ -273,12 +310,19 @@ final class AutocompleteController: NSObject {
     /// Returns true when the event was consumed by the popup.
     func handleKeyDown(_ event: NSEvent) -> Bool {
         guard isActive else { return false }
+        // Metadata Enter commits the typed value unless a suggestion was chosen.
+        // Tab always leaves completion to move between property rows.
+        if pagePropertyEditing,
+           event.keyCode == 48 || ([36, 76].contains(event.keyCode) && selectedIndex < 0) {
+            dismiss()
+            return false
+        }
         switch event.keyCode {
         case 125: // Down
             select(selectedIndex + 1)
             return true
         case 126: // Up
-            select(selectedIndex - 1)
+            select(selectedIndex < 0 ? items.count - 1 : selectedIndex - 1)
             return true
         case 36, 76, 48: // Return / keypad Enter / Tab
             commitSelected()
@@ -304,6 +348,14 @@ final class AutocompleteController: NSObject {
             return
         }
         let item = items[selectedIndex]
+        if let editor = textView as? BlockEditorTextView {
+            editor.finishTypingGroup { commit(item, in: editor) }
+        } else {
+            commit(item, in: textView)
+        }
+    }
+
+    private func commit(_ item: Item, in textView: NSTextView) {
         let insertion: String
         switch item {
         case .page(let name), .createPage(let name):
@@ -314,6 +366,12 @@ final class AutocompleteController: NSObject {
             insertion = name.contains(" ") ? "#[[\(name)]]" : "#\(name)"
         case .command(_, let text):
             insertion = text
+        case .commandProperty:
+            let range = NSRange(location: triggerLocation,
+                                length: max(0, textView.selectedRange().location - triggerLocation))
+            dismiss()
+            onNumberedListCommand(range)
+            return
         case .commandPrefix(_, let prefix, _):
             // Remove the trigger text, then prefix the whole block.
             let caret = textView.selectedRange().location
@@ -355,6 +413,25 @@ final class AutocompleteController: NSObject {
             }
             return
         }
+        if pagePropertyEditing, case .tag(let name) = item {
+            let source = textView.string as NSString
+            let caret = textView.selectedRange().location
+            guard triggerLocation <= caret, caret <= source.length else { dismiss(); return }
+            let prefix = source.substring(with: NSRange(location: triggerLocation, length: caret - triggerLocation))
+            let hash = prefix.hasPrefix("#") ? "#" : ""
+            let bracket = prefix.contains("[[") || name.contains(where: { $0.isWhitespace })
+            var spelling = bracket ? "\(hash)[[\(name)]]" : hash + name
+            let valueStart = NSMaxRange(source.range(of: "::"))
+            if triggerLocation == valueStart { spelling = " " + spelling }
+            let token = PageTagValue.tokens(in: source.substring(from: valueStart)).first {
+                $0.range.location + valueStart == triggerLocation
+            }
+            let end = max(caret, token.map { NSMaxRange($0.range) + valueStart } ?? caret)
+            dismiss()
+            suppressNextChange = true
+            textView.insertText(spelling, replacementRange: NSRange(location: triggerLocation, length: end - triggerLocation))
+            return
+        }
         let caret = textView.selectedRange().location
         var replaceRange = NSRange(
             location: triggerLocation, length: max(0, caret - triggerLocation)
@@ -364,19 +441,19 @@ final class AutocompleteController: NSObject {
         // the close. Absorb a matching close sitting right after the caret.
         let close = mode == .pageRef ? "]]" : mode == .blockRef ? "))" : ""
         var absorbedClose = false
-        if !close.isEmpty, insertion.hasSuffix(close) {
-            let ns = textView.string as NSString
-            let len = (close as NSString).length
-            if caret + len <= ns.length,
-               ns.substring(with: NSRange(location: caret, length: len)) == close {
-                replaceRange.length += len
-                absorbedClose = true
-            }
+        if !close.isEmpty,
+           let completion = InlineReferenceEditing.completion(
+               insertion: insertion, close: close, in: textView.string as NSString,
+               triggerLocation: triggerLocation,
+               selection: NSRange(location: caret, length: 0)
+           ) {
+            replaceRange = completion.replacementRange
+            absorbedClose = completion.absorbedClose
         }
         // After completing any reference/tag (`[[Page]]`, `#tag`, `((block))`),
         // add a trailing space so you can keep typing; it's removed if the very
-        // next key is Enter (see BlockEditorTextView). Skipped only when
-        // completing inside a pre-bracketed skeleton (`{{embed [[]]}}` /
+        // next key is Enter or closing punctuation (see BlockEditorTextView).
+        // Skip it inside a pre-bracketed skeleton (`{{embed [[]]}}` /
         // `{{embed (())}}`), where a space inside the braces would be wrong.
         let trailingSpace = absorbedClose ? "" : " "
         dismiss()
@@ -390,6 +467,11 @@ final class AutocompleteController: NSObject {
         if case .block(let hit) = item {
             onBlockRefInserted(hit)
         }
+    }
+
+    /// The caller is about to insert a complete reference and place its caret.
+    func suppressNextTextChange() {
+        suppressNextChange = true
     }
 
     // MARK: - Panel UI
@@ -467,6 +549,12 @@ final class AutocompleteController: NSObject {
         }
     }
 
+    /// Move the existing panel without rebuilding results or changing selection.
+    func reposition() {
+        guard isActive, let textView, textView.window != nil else { return }
+        presentPanel(anchoredTo: textView)
+    }
+
     func dismiss() {
         guard isActive else { return }
         isActive = false
@@ -526,12 +614,15 @@ extension AutocompleteController: NSTableViewDataSource, NSTableViewDelegate {
                 .font: mainFont, .foregroundColor: NSColor.labelColor,
             ])
         case .createPage(let name):
-            return NSAttributedString(string: "Create \u{201C}\(name)\u{201D}", attributes: [
+            return NSAttributedString(
+                string: String(localized: "Create \u{201C}\(name)\u{201D}",
+                               comment: "Autocomplete row that creates a page; placeholder is its name"),
+                attributes: [
                 .font: mainFont, .foregroundColor: NSColor.controlAccentColor,
             ])
         case .block(let hit):
             let out = NSMutableAttributedString(
-                string: hit.content.components(separatedBy: "\n").first ?? hit.content,
+                string: BlockRenderer.plainPreview(hit.content),
                 attributes: [.font: mainFont, .foregroundColor: NSColor.labelColor]
             )
             out.append(NSAttributedString(string: "  \u{2014}  \(hit.pageDisplayName)",
@@ -551,7 +642,8 @@ extension AutocompleteController: NSTableViewDataSource, NSTableViewDelegate {
              .commandInsertCaret(let label, _, _, let hint),
              .commandLink(let label, let hint),
              .commandImage(let label, let hint),
-             .commandDatePicker(let label, let hint):
+             .commandDatePicker(let label, let hint),
+             .commandProperty(let label, let hint):
             let out = NSMutableAttributedString(string: label, attributes: [
                 .font: mainFont, .foregroundColor: NSColor.labelColor,
             ])

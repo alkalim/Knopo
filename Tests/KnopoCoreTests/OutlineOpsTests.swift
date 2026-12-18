@@ -20,10 +20,53 @@ import Foundation
         let blocks = forest("- a\n  - a1\n    - deep\n  - a2\n- b\n")
         let zoomID = blocks[0].id
         let rows = OutlineOps.visibleRows(in: blocks, zoomRoot: zoomID)
-        expectEqual(rows.map(\.block.content), ["a1", "deep", "a2"])
+        // The root is the first row, its subtree one level in.
+        expectEqual(rows.map(\.block.content), ["a", "a1", "deep", "a2"])
+        expectEqual(rows.map(\.depth), [0, 1, 2, 1])
         // Paths remain absolute so edits write to the right place.
-        expectEqual(rows[0].path, [0, 0])
-        expectEqual(rows[1].path, [0, 0, 0])
+        expectEqual(rows[0].path, [0])
+        expectEqual(rows[1].path, [0, 0])
+        expectEqual(rows[2].path, [0, 0, 0])
+    }
+
+    @Test func zoomIntoAChildlessOrCollapsedBlockShowsTheBlock() {
+        var blocks = forest("- a\n  - a1\n- leaf\n")
+        expectEqual(OutlineOps.visibleRows(in: blocks, zoomRoot: blocks[1].id).map(\.block.content),
+                    ["leaf"])
+        blocks[0].collapsed = true
+        expectEqual(OutlineOps.visibleRows(in: blocks, zoomRoot: blocks[0].id).map(\.block.content),
+                    ["a", "a1"])
+    }
+
+    @Test func splitZoomRootKeepsTheNewBlockInside() {
+        var blocks = forest("- a\n- root text\n- b\n")
+        let mid = OutlineOps.splitZoomRoot([1], at: 4, in: &blocks)
+        expectEqual(blocks.map(\.content), ["a", "root", "b"])
+        expectEqual(blocks[1].children.map(\.content), [" text"])
+        expectEqual(blocks[1].children[0].id, mid)
+
+        // At the start the root keeps its text and gets an empty first child.
+        let start = OutlineOps.splitZoomRoot([1], at: 0, in: &blocks)
+        expectEqual(blocks[1].content, "root")
+        expectEqual(blocks[1].children.map(\.content), ["", " text"])
+        expectEqual(blocks[1].children[0].id, start)
+    }
+
+    @Test func zoomScopeRejectsEditsThatLeaveTheSubtree() {
+        let before = forest("- a\n- root\n  - c1\n  - c2\n- b\n")
+        let root = before[1].id
+        func check(_ edit: (inout [Block]) -> Void) -> Bool {
+            var after = before
+            edit(&after)
+            return OutlineOps.keepsZoomScope(before: before, after: after, root: root)
+        }
+        expectTrue(check { OutlineOps.indent([1, 1], in: &$0) })      // c2 under c1
+        expectTrue(check { _ = OutlineOps.delete([1, 0], in: &$0) })  // delete c1
+        expectTrue(check { _ = OutlineOps.split([1, 0], at: 1, in: &$0) })
+        expectFalse(check { OutlineOps.outdent([1, 0], in: &$0) })    // c1 leaves
+        expectFalse(check { OutlineOps.indent([1], in: &$0) })        // the root moves
+        expectFalse(check { _ = OutlineOps.delete([1], in: &$0) })    // the root goes
+        expectFalse(check { $0.insert(Block(content: "new"), at: [2]) }) // new sibling of root
     }
 
     @Test func splitMidContent() {
@@ -271,6 +314,91 @@ import Foundation
     @Test func pasteSplitsByLinesWithoutMarkers() {
         let pasted = OutlineOps.blocksFromPasted("alpha\nbeta\n\ngamma")
         expectEqual(pasted.map(\.content), ["alpha", "beta", "gamma"])
+    }
+
+    @Test(arguments: ["\n", "\r\n", "\r"], ["", "  "])
+    func pasteKeepsLeadingTextBeforeNestedList(newline: String, indent: String) throws {
+        let text = "# Heading\n\nIntroduction\n\n1. First step\n2. Second step\n\n\(indent)- parent\n\(indent)  - child\n\(indent)- last\n"
+        let pasted = OutlineOps.blocksFromPasted(text.replacingOccurrences(of: "\n", with: newline))
+        expectEqual(pasted.map(\.content),
+                    ["# Heading", "Introduction", "First step", "Second step", "parent", "last"])
+        expectTrue(pasted[2].isNumbered)
+        expectTrue(pasted[3].isNumbered)
+        let parent = try #require(pasted.first { $0.content == "parent" })
+        expectEqual(parent.children.map(\.content), ["child"])
+        expectTrue(pasted.allSatisfy { $0.raw == nil })
+        expectTrue(parent.children.allSatisfy { $0.raw == nil })
+    }
+
+    @Test(arguments: ["```swift", "~~~swift"], ["", "- last\n"])
+    func pasteKeepsLeadingFencesTogether(opening: String, tail: String) throws {
+        let code = opening + "\n  let value = 1\n\n- literal bullet\nstatus:: literal\n" + opening.prefix(3)
+        let pasted = OutlineOps.blocksFromPasted("# Heading\n\n" + code + "\n\n" + tail)
+        let expected = ["# Heading", code] + (tail.isEmpty ? [] : ["last"])
+        expectEqual(pasted.map(\.content), expected)
+        let fence = try #require(pasted.first { $0.content == code })
+        expectTrue(fence.properties.isEmpty)
+        expectPasteSurvivesReload(pasted)
+    }
+
+    @Test(arguments: ["# Heading\n\n```swift\n  let value = 1", "- ```swift\n    let value = 1"])
+    func pasteClosesAnUnfinishedFence(text: String) {
+        let pasted = OutlineOps.blocksFromPasted(text)
+        expectEqual(pasted.last?.content, "```swift\n  let value = 1\n```")
+        expectPasteSurvivesReload(pasted)
+    }
+
+    @Test func pasteParsesLeadingProperties() {
+        let pasted = OutlineOps.blocksFromPasted("title:: Guide\nstatus:: draft\n\n- item\n")
+        expectEqual(pasted.map(\.content), ["", "item"])
+        expectEqual(pasted.first?.properties,
+                    [BlockProperty(key: "title", value: "Guide"), BlockProperty(key: "status", value: "draft")])
+        expectPasteSurvivesReload(pasted)
+    }
+
+    @Test func pasteKeepsTextBetweenAndAfterLists() {
+        let examples: [(String, [String])] = [
+            ("1. First\n   - child\n2. Second\n   - other", ["First", "Second"]),
+            ("Intro\n\n- item\n\nClosing paragraph", ["Intro", "item", "Closing paragraph"]),
+            ("# First\n- one\n# Second\n- two", ["# First", "one", "# Second", "two"]),
+            ("- item\n\n```sh\n  echo hello\n```", ["item", "```sh\n  echo hello\n```"]),
+        ]
+        for (text, expected) in examples {
+            let pasted = OutlineOps.blocksFromPasted(text)
+            expectEqual(pasted.map(\.content), expected)
+            expectPasteSurvivesReload(pasted)
+        }
+    }
+
+    @Test func pasteKeepsIndentedContinuationsAndProperties() {
+        let pasted = OutlineOps.blocksFromPasted("Notes\n  owner:: Example\n- item\n  continuation\n  - child")
+        expectEqual(pasted.map(\.content), ["Notes", "item\ncontinuation"])
+        expectEqual(pasted.first?.properties, [BlockProperty(key: "owner", value: "Example")])
+        expectEqual(pasted.last?.children.map(\.content), ["child"])
+        expectPasteSurvivesReload(pasted)
+    }
+
+    @Test func pasteGivesBlocksFreshIDs() {
+        let id = UUID()
+        let pasted = OutlineOps.blocksFromPasted("id:: \(id)\n- item\n  id:: \(id)")
+        expectEqual(pasted.count, 2)
+        expectEqual(Set(pasted.map(\.id)).count, pasted.count)
+        expectTrue(pasted.allSatisfy { $0.id != id && !$0.idPersisted })
+    }
+
+    @Test func pasteRemovesTheOpeningFenceIndentation() {
+        let pasted = OutlineOps.blocksFromPasted("Intro\n\n   ```sh\n   echo hello\n   ```\n- item")
+        expectEqual(pasted.map(\.content), ["Intro", "```sh\necho hello\n```", "item"])
+        expectPasteSurvivesReload(pasted)
+    }
+
+    private func expectPasteSurvivesReload(_ pasted: [Block]) {
+        let existing = Block(content: "Existing block", idPersisted: true)
+        let blocks = pasted + [existing]
+        let reloaded = PageParser.parse(PageSerializer.serialize(ParsedPage(blocks: blocks))).blocks
+        expectEqual(reloaded.map(\.content), blocks.map(\.content))
+        expectEqual(reloaded.map(\.properties), blocks.map(\.properties))
+        expectEqual(reloaded.last?.id, existing.id)
     }
 
     @Test func insertAfterLeafIsSibling() {

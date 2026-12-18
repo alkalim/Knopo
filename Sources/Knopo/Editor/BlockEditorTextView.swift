@@ -1,10 +1,25 @@
 import AppKit
 import KnopoCore
 
+/// Adjacent inserts share a word. A run of spaces belongs to the following word.
+enum BlockTextEdit {
+    case insertion, whitespace, backwardDeletion, forwardDeletion, separate
+
+    func continues(_ previous: Self) -> Bool {
+        switch self {
+        case .insertion: previous == .insertion || previous == .whitespace
+        case .separate: false
+        default: self == previous
+        }
+    }
+}
+
 /// Actions the focused-block editor forwards to the outline controller
 /// (SPEC §5.4, §13). The editor itself never mutates documents.
 @MainActor
 protocol BlockEditorActions: AnyObject {
+    func editorFinishedTypingGroup()
+    func editorWillChangeText(_ edit: BlockTextEdit)
     func editorTextDidChange(_ text: String)
     func editorSplit(atUTF16Offset offset: Int)
     func editorIndent()
@@ -21,9 +36,15 @@ protocol BlockEditorActions: AnyObject {
     func editorCaretMoved()
     func editorCopySubtreeMarkdown() -> String?
     func editorPasteBlocks(_ text: String)
-    func editorImportImageAssets(_ fileURLs: [URL]) -> String?
+    func editorPersistPastedBlockReference(_ id: UUID)
+    func editorImportAssets(_ fileURLs: [URL]) -> String?
     func editorImportPastedImage(png data: Data) -> String?
     func editorFocusLost()
+    func editorNumberedShortcut()
+}
+
+extension BlockEditorActions {
+    func editorNumberedShortcut() {}
 }
 
 /// The single shared NSTextView (TextKit 2) that moves into the focused row —
@@ -53,12 +74,15 @@ final class BlockEditorTextView: NSTextView {
     /// when that actually changes (TextKit repaints glyphs without calling `draw`).
     private var didDrawHint = false
 
-    /// Caret position right after a `[[Page]]` completion's auto-inserted
-    /// trailing space. Consumed on the next keystroke: a plain Enter there
-    /// removes the space before splitting; anything else keeps it.
+    /// Caret position after a completion's auto-inserted space. Consumed on
+    /// the next keystroke. Enter or closing punctuation removes the space.
     var pendingTrailingSpaceCaret: Int?
 
     private var isSettingContent = false
+    private var isFinishingTypingGroup = false
+    private var isPasting = false
+    private var isDirectTyping = false
+    private var numberedTypingPrefix = false
 
     /// Proportional, matching the rendered rows — the focused block shows raw
     /// Markdown source, but it shouldn't feel like a different document.
@@ -145,7 +169,7 @@ final class BlockEditorTextView: NSTextView {
         needsDisplay = true
     }
 
-    /// Keep file drops on the outline table, which inserts each image as a new
+    /// Keep file drops on the outline table, which inserts each image or PDF as a new
     /// block at the drop point. Ordinary string drags still edit this block.
     override func updateDragTypeRegistration() {
         registerForDraggedTypes([.string])
@@ -211,17 +235,20 @@ final class BlockEditorTextView: NSTextView {
         if selectedRange().length > 0 {
             let selected = (string as NSString).substring(with: selectedRange())
             let short = selected.count > 24 ? selected.prefix(24) + "…" : selected[...]
-            let lookUp = NSMenuItem(title: "Look Up “\(short)”",
-                                    action: #selector(lookUpSelection), keyEquivalent: "")
+            let lookUp = NSMenuItem(
+                title: String(localized: "Look Up “\(short)”",
+                              comment: "Text menu; the placeholder is the selected text"),
+                action: #selector(lookUpSelection), keyEquivalent: ""
+            )
             lookUp.target = self
             menu.addItem(lookUp)
             menu.addItem(.separator())
         }
-        menu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "")
-        menu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "")
-        menu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: L("Cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: L("Copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: L("Paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "")
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Select All",
+        menu.addItem(withTitle: L("Select All"),
                      action: #selector(NSText.selectAll(_:)), keyEquivalent: "")
         return menu
     }
@@ -258,20 +285,27 @@ final class BlockEditorTextView: NSTextView {
             + view.textContainerInset.height * 2
     }
 
-    /// Replaces the content without notifying the controller (used when the
-    /// editor moves into a newly focused block). No-op when the text already
-    /// matches, preserving caret and selection across reloads.
-    /// Deletes the auto-inserted trailing space if the caret is still right
-    /// after it (guards against the caret having moved, e.g. a click elsewhere).
+    /// Generated edits belong to the trigger that produced them.
+    func finishTypingGroup(_ change: () -> Void) {
+        isFinishingTypingGroup = true
+        change()
+        isFinishingTypingGroup = false
+        actions?.editorFinishedTypingGroup()
+    }
+
+    /// Remove the automatically inserted space only if the caret is still immediately after it.
     private func removePendingTrailingSpace(at expected: Int?) {
         guard let expected, expected > 0, selectedRange().location == expected else { return }
         let ns = string as NSString
         guard expected <= ns.length, ns.character(at: expected - 1) == 0x20 /* space */ else { return }
-        insertText("", replacementRange: NSRange(location: expected - 1, length: 1))
+        finishTypingGroup { insertText("", replacementRange: NSRange(location: expected - 1, length: 1)) }
     }
 
+    /// Load the block text without notifying the controller. When the text matches,
+    /// preserve the selection and refresh highlighting and the empty-block hint.
     func setContent(_ text: String) {
         pendingTrailingSpaceCaret = nil // editor reused for another block
+        numberedTypingPrefix = false
         guard string != text else {
             applyHighlighting()
             invalidateHintIfNeeded()
@@ -292,11 +326,19 @@ final class BlockEditorTextView: NSTextView {
     /// inner text stays selected, so pressing the key again doubles the marker:
     /// `[` `[` → `[[Page]]`, `*` `*` → `**bold**`, `~` `~` → `~~strike~~`.
     private static let wrapMarkers: [String: String] = [
-        "[": "]", "`": "`", "*": "*", "~": "~", "=": "=", "$": "$",
+        "[": "]", "`": "`", "*": "*", "_": "_", "~": "~", "=": "=", "$": "$",
     ]
 
     override func insertText(_ insertString: Any, replacementRange: NSRange) {
         let sel = selectedRange()
+        let numberedShortcut = numberedTypingPrefix && isDirectTyping && !hasMarkedText() && string == "1."
+            && sel == NSRange(location: 2, length: 0) && (insertString as? String) == " "
+            && (replacementRange.location == NSNotFound || replacementRange == sel)
+        let directInsertion = isDirectTyping && !hasMarkedText() && sel.length == 0
+            && (replacementRange.location == NSNotFound || replacementRange == sel)
+        numberedTypingPrefix = directInsertion && (
+            (string.isEmpty && sel.location == 0 && (insertString as? String) == "1")
+                || (numberedTypingPrefix && string == "1" && sel.location == 1 && (insertString as? String) == "."))
         if sel.length > 0, !hasMarkedText(),
            let typed = insertString as? String, let close = Self.wrapMarkers[typed],
            // Not inside a fenced code block: there these markers are literal
@@ -308,9 +350,11 @@ final class BlockEditorTextView: NSTextView {
             // Re-select the inner text (not the markers) for repeat presses.
             setSelectedRange(NSRange(
                 location: sel.location + (typed as NSString).length, length: sel.length))
+            actions?.editorFinishedTypingGroup()
             return
         }
         super.insertText(insertString, replacementRange: replacementRange)
+        if numberedShortcut, string == "1. " { actions?.editorNumberedShortcut() }
     }
 
     override func keyDown(with event: NSEvent) {
@@ -319,24 +363,23 @@ final class BlockEditorTextView: NSTextView {
             return
         }
         if let autocomplete, autocomplete.handleKeyDown(event) { return }
-        // The auto-space from a `[[Page]]` completion is one-shot: any key clears
-        // it; a plain Enter at that caret removes it before splitting.
+        // Remember the completion's auto-space for this keystroke only.
         let pendingSpaceCaret = pendingTrailingSpaceCaret
         pendingTrailingSpaceCaret = nil
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        // The auto-space after a `[[Page]]` completion helps when the next thing
-        // is a word, but not when it's closing punctuation — drop it so the mark
-        // sits against the reference ("[[Page]]," not "[[Page]] ,"). `super`
-        // then types the punctuation at the reclaimed caret.
+        isDirectTyping = flags.isSubset(of: [.shift, .capsLock, .numericPad])
+        defer { isDirectTyping = false }
+        // Keep the completion's space before a word, but remove it before
+        // closing punctuation. The normal key handler then inserts the mark.
         if let spaceCaret = pendingSpaceCaret,
-           flags.isSubset(of: [.shift]),
-           let chars = event.characters, chars.count == 1, ",.;:!?".contains(chars) {
+           flags.isSubset(of: [.shift, .capsLock]),
+           let chars = event.characters, chars.count == 1, ",.;:!?)".contains(chars) {
             removePendingTrailingSpace(at: spaceCaret)
         }
         switch event.keyCode {
         case 36, 76: // Return / keypad Enter
             if flags.contains(.command) {
-                // Cmd+Enter: toggle the block's TODO/DONE state (§5.2).
+                // Cmd+Enter toggles the task (§5.2).
                 actions?.editorToggleTodo()
             } else if flags.contains(.shift) {
                 // Shift+Enter: newline inside the block.
@@ -403,7 +446,7 @@ final class BlockEditorTextView: NSTextView {
               caret.location > 0, string.hasSuffix("\n"),
               BlockKind.classify(String(string.dropLast())).isTable
         else { return }
-        insertText("", replacementRange: NSRange(location: caret.location - 1, length: 1))
+        finishTypingGroup { insertText("", replacementRange: NSRange(location: caret.location - 1, length: 1)) }
     }
 
     /// Wraps the selection in a Markdown emphasis marker (`**` bold, `*` italic),
@@ -607,48 +650,56 @@ final class BlockEditorTextView: NSTextView {
     }
 
     override func paste(_ sender: Any?) {
-        if pasteKnopoContent() { return }
-        super.paste(sender)
+        performPaste { super.paste(sender) }
     }
 
-    /// Plain-text text views can receive Cmd+V through this selector instead of
-    /// `paste(_:)`. Keep both responder paths behaviorally identical.
+    /// Plain-text text views can receive Cmd+V through either selector.
     override func pasteAsPlainText(_ sender: Any?) {
-        if pasteKnopoContent() { return }
-        super.pasteAsPlainText(sender)
+        performPaste { super.pasteAsPlainText(sender) }
     }
 
-    /// Handles Knopo's structured/image clipboard forms. Returns false for an
+    func performPaste(from pasteboard: NSPasteboard = .general, fallback: () -> Void) {
+        isPasting = true
+        defer { isPasting = false }
+        if !pasteKnopoContent(from: pasteboard) { fallback() }
+    }
+
+    /// Handles Knopo's structured and asset clipboard forms. Returns false for an
     /// ordinary single-line string so AppKit can perform its normal paste.
-    private func pasteKnopoContent() -> Bool {
-        let pasteboard = NSPasteboard.general
+    func pasteKnopoContent(from pasteboard: NSPasteboard = .general) -> Bool {
         let fileURLs = pasteboard.readObjects(
             forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]
         )?.compactMap { ($0 as? NSURL).map { $0 as URL } } ?? []
-        if !fileURLs.isEmpty,
-           let markdown = actions?.editorImportImageAssets(fileURLs) {
-            insertText(markdown, replacementRange: selectedRange())
+        if fileURLs.contains(where: GraphStore.isPreviewAssetFile), let actions {
+            if let markdown = actions.editorImportAssets(fileURLs) {
+                insertText(markdown, replacementRange: selectedRange())
+            }
             return true
         }
-        // Inside a code block, multi-line text stays in the block verbatim —
-        // splitting it would let lines "escape" the fence (§5.5.1). Same for a
-        // quote block: it is one multi-line block by design (§5.2), so pasted
-        // lines become continuation lines instead of separate blocks.
-        let isQuote: Bool = {
-            if case .quote = BlockKind.classify(string) { return true }
-            return false
-        }()
         let text = pasteboard.string(forType: .string)
-        // A table is one block as well — both when pasting into one and when the
-        // pasted text is itself a table (the common case: a table copied from a
-        // page into an empty block). Splitting it by lines would shred the grid
-        // into a block per row.
-        let isTable = BlockKind.classify(string).isTable
-            || (text.map { BlockKind.classify($0).isTable } ?? false)
-        if let text, text.contains("\n"),
-           !isQuote, !isTable,
-           !BlockKind.caretInsideFence(string, utf16Caret: selectedRange().location) {
-            actions?.editorPasteBlocks(text)
+        if let text,
+           let completion = InlineReferenceEditing.pastedReference(
+               text, in: string, replacing: selectedRange()
+           ) {
+            autocomplete?.suppressNextTextChange()
+            insertText(completion.insertion, replacementRange: completion.replacementRange)
+            setSelectedRange(NSRange(location: completion.caretLocation, length: 0))
+            actions?.editorFinishedTypingGroup()
+            if let id = completion.blockID {
+                actions?.editorPersistPastedBlockReference(id)
+            }
+            return true
+        }
+        if let text, text.contains("\n"), let actions {
+            // Keep quotes, code and tables together, including a pasted table.
+            switch BlockKind.classify(string) {
+            case .quote, .table: return false
+            case .fence where BlockKind.caretInsideFence(string, utf16Caret: selectedRange().location):
+                return false
+            default: break
+            }
+            guard !BlockKind.classify(text).isTable else { return false }
+            actions.editorPasteBlocks(text)
             return true
         }
         if text == nil {
@@ -661,8 +712,10 @@ final class BlockEditorTextView: NSTextView {
             } else {
                 png = nil
             }
-            if let png, let markdown = actions?.editorImportPastedImage(png: png) {
-                insertText(markdown, replacementRange: selectedRange())
+            if let png, let actions {
+                if let markdown = actions.editorImportPastedImage(png: png) {
+                    insertText(markdown, replacementRange: selectedRange())
+                }
                 return true
             }
         }
@@ -670,6 +723,27 @@ final class BlockEditorTextView: NSTextView {
     }
 
     // MARK: - Change notifications
+
+    override func shouldChangeText(in affectedCharRange: NSRange, replacementString: String?) -> Bool {
+        guard super.shouldChangeText(in: affectedCharRange, replacementString: replacementString) else { return false }
+        guard !isSettingContent, !hasMarkedText(), !isFinishingTypingGroup,
+              let replacementString else { return true }
+        let selection = selectedRange()
+        let edit: BlockTextEdit
+        if isPasting || selection.length > 0 {
+            edit = .separate
+        } else if replacementString.isEmpty && affectedCharRange.length > 0 {
+            edit = affectedCharRange.location == selection.location ? .forwardDeletion : .backwardDeletion
+        } else if affectedCharRange != selection {
+            edit = .separate
+        } else if replacementString.first?.isWhitespace == true {
+            edit = .whitespace
+        } else {
+            edit = .insertion
+        }
+        actions?.editorWillChangeText(edit)
+        return true
+    }
 
     override func didChangeText() {
         super.didChangeText()
@@ -714,72 +788,47 @@ final class BlockEditorTextView: NSTextView {
 
     // MARK: - Syntax highlighting (SPEC §15)
 
-    private struct Rule {
-        enum FontStyle { case none, bold, mono }
-        let regex: NSRegularExpression
-        let attributes: [NSAttributedString.Key: Any]
-        var fontStyle: FontStyle = .none
+    private func highlight(_ span: MarkdownSyntax.Span, in storage: NSTextStorage) {
+        let (syntax, range) = span
+        let color: NSColor
+        func font() -> NSFont {
+            storage.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont ?? Self.editorFont
+        }
+        switch syntax {
+        case .marker: color = .tertiaryLabelColor
+        case .quote: color = .secondaryLabelColor
+        case .task(let state):
+            storage.addAttribute(.font, value: BlockRenderer.bolder(font()), range: range)
+            color = state.isClosed ? .secondaryLabelColor : .controlAccentColor
+        case .bold:
+            storage.addAttribute(.font, value: BlockRenderer.bolder(font()), range: range)
+            return
+        case .italic:
+            storage.addAttribute(.obliqueness, value: 0.18, range: range)
+            return
+        case .strike:
+            storage.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: range)
+            return
+        case .highlight:
+            storage.addAttribute(.backgroundColor, value: NSColor.systemYellow.withAlphaComponent(0.3), range: range)
+            return
+        case .code:
+            let mono = NSFont.monospacedSystemFont(ofSize: font().pointSize - 1, weight: .regular)
+            storage.addAttributes([.font: mono, .backgroundColor: NSColor.quaternarySystemFill], range: range)
+            color = .systemOrange
+        case .link: color = .linkColor
+        case .blockRef:
+            let dotted = NSUnderlineStyle.single.rawValue | NSUnderlineStyle.patternDot.rawValue
+            storage.addAttribute(.underlineStyle, value: dotted, range: range)
+            color = .systemTeal
+        case .tag: color = .systemPurple
+        }
+        storage.addAttribute(.foregroundColor, value: color, range: range)
     }
 
-    private static let rules: [Rule] = {
-        func rule(_ pattern: String, _ attributes: [NSAttributedString.Key: Any],
-                  options: NSRegularExpression.Options = [],
-                  fontStyle: Rule.FontStyle = .none) -> Rule? {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else {
-                return nil
-            }
-            return Rule(regex: regex, attributes: attributes, fontStyle: fontStyle)
-        }
-        return [
-            // Block-level prefixes (SPEC §5.2). Heading text gets its real
-            // size from the base-font pass (Logseq-style: big text with the
-            // `#` marks visible); this rule just dims the marks.
-            rule("^#{1,6}(?= )", [.foregroundColor: NSColor.tertiaryLabelColor],
-                 options: [.anchorsMatchLines]),
-            rule("^> ", [.foregroundColor: NSColor.secondaryLabelColor],
-                 options: [.anchorsMatchLines]),
-            // Logseq/org-mode quote container markers.
-            rule("^#\\+(?:BEGIN|END)_[A-Za-z_]+.*$",
-                 [.foregroundColor: NSColor.tertiaryLabelColor],
-                 options: [.anchorsMatchLines, .caseInsensitive]),
-            rule("^TODO(?= |$)", [.foregroundColor: NSColor.controlAccentColor],
-                 fontStyle: .bold),
-            rule("^DONE(?= |$)", [.foregroundColor: NSColor.secondaryLabelColor],
-                 fontStyle: .bold),
-            rule("^[A-Za-z][\\w-]*:: ", [.foregroundColor: NSColor.tertiaryLabelColor],
-                 options: [.anchorsMatchLines]),
-            // Inline grammar (SPEC §5.1). A leading `(?<!\\)` keeps a backslash-
-            // escaped opener (`\#`, `\[[`, `` \` ``, `\*`, …) from highlighting,
-            // matching how the rendered view treats the escape (§5.1).
-            rule("(?<!\\\\)\\*\\*[^\\n]+?\\*\\*", [:], fontStyle: .bold),
-            rule("(?<![\\*\\w\\\\])\\*[^\\*\\n]+\\*(?![\\*\\w])",
-                 [.obliqueness: 0.18]),
-            rule("(?<!\\\\)~~[^~\\n]+~~",
-                 [.strikethroughStyle: NSUnderlineStyle.single.rawValue]),
-            rule("(?<!\\\\)==[^=\\n]+==",
-                 [.backgroundColor: NSColor.systemYellow.withAlphaComponent(0.3)]),
-            rule("(?<!\\\\)`[^`\\n]+`",
-                 [.backgroundColor: NSColor.quaternarySystemFill,
-                  .foregroundColor: NSColor.systemOrange],
-                 fontStyle: .mono),
-            rule("(?<!\\\\)\\[[^\\]\\n]*\\]\\([^)\\n]*\\)", [.foregroundColor: NSColor.linkColor]),
-            rule("(?<!\\\\)\\[\\[[^\\[\\]\\n]+\\]\\]",
-                 [.foregroundColor: NSColor.controlAccentColor]),
-            rule("(?<!\\\\)\\(\\([0-9a-fA-F-]{36}\\)\\)",
-                 [.foregroundColor: NSColor.systemTeal,
-                  .underlineStyle: NSUnderlineStyle.single.rawValue
-                      | NSUnderlineStyle.patternDot.rawValue]),
-            rule("(?<![\\w#\\\\])#(?:\\[\\[[^\\[\\]\\n]+\\]\\]|[\\w-]+)",
-                 [.foregroundColor: NSColor.systemPurple]),
-        ].compactMap { $0 }
-    }()
-
-    /// The base font for the whole raw source: a heading block edits at its
-    /// rendered size, so focusing never changes row height (no "vibration").
-    private static func baseFont(for source: String) -> NSFont {
-        switch BlockKind.classify(source) {
-        case .heading(let level, _):
-            return BlockRenderer.headingFont(level: level)
+    /// The base font for the raw source. Heading fonts are applied per paragraph.
+    private static func baseFont(for kind: BlockKind) -> NSFont {
+        switch kind {
         case .fence:
             // Editing a fenced code block shows it monospaced, matching the
             // rendered view's code font (same size, so the pinned line height
@@ -790,46 +839,19 @@ final class BlockEditorTextView: NSTextView {
         }
     }
 
-    /// Dims a table's cell separators and its whole delimiter row (the second
-    /// line, which has no rendered counterpart). An escaped `\|` is cell content,
-    /// not a separator, so it stays as typed.
-    private func dimTableSyntax(_ storage: NSTextStorage, source: String) {
-        let dim = [NSAttributedString.Key.foregroundColor: NSColor.tertiaryLabelColor]
-        let ns = source as NSString
-        var offset = 0
-        for (index, line) in source.components(separatedBy: "\n").enumerated() {
-            let length = (line as NSString).length
-            if index == 1 {
-                storage.addAttributes(dim, range: NSRange(location: offset, length: length))
-            } else {
-                var search = NSRange(location: offset, length: length)
-                while search.length > 0 {
-                    let pipe = ns.range(of: "|", range: search)
-                    guard pipe.location != NSNotFound else { break }
-                    if pipe.location == offset
-                        || ns.substring(with: NSRange(location: pipe.location - 1, length: 1)) != "\\" {
-                        storage.addAttributes(dim, range: pipe)
-                    }
-                    let next = NSMaxRange(pipe)
-                    search = NSRange(location: next, length: max(0, NSMaxRange(search) - next))
-                }
-            }
-            offset += length + 1 // + the "\n"
-        }
-    }
-
     /// Full re-highlight of the (single-paragraph) block source. Attribute-only
     /// edits, so this never re-enters `didChangeText`.
     private func applyHighlighting() {
         guard !hasMarkedText(), let storage = textStorage else { return }
         let full = NSRange(location: 0, length: storage.length)
         let source = storage.string
-        let base = Self.baseFont(for: source)
+        let (kind, spans) = BlockKind.parseSource(source)
+        let base = Self.baseFont(for: kind)
         // Pin the line height to match the rendered view, so emoji (whose
         // substituted font carries extra leading) don't make the focused row
         // taller than the rendered one — no vertical jitter on focus (§5.4).
         let paragraph = NSMutableParagraphStyle()
-        let lineHeight = BlockRenderer.lineHeight(forSource: source)
+        let lineHeight = BlockRenderer.lineHeight(forSource: "")
         paragraph.minimumLineHeight = lineHeight
         paragraph.maximumLineHeight = lineHeight
         // Match the rendered view's wrapped-line spacing so the row height (and
@@ -840,38 +862,27 @@ final class BlockEditorTextView: NSTextView {
             [.font: base, .foregroundColor: BlockRenderer.bodyColor, .paragraphStyle: paragraph],
             range: full
         )
-        // Inside a fenced code block the content is code, not markdown, so skip
-        // the inline rules: it stays plain monospace, and a `#`/`>`-prefixed
-        // code line isn't dimmed like a heading or quote.
-        let isFence: Bool
-        if case .fence = BlockKind.classify(source) { isFence = true } else { isFence = false }
-        for rule in Self.rules where !isFence {
-            var attrs = rule.attributes
-            switch rule.fontStyle {
-            case .none:
-                break
-            case .bold:
-                attrs[.font] = BlockRenderer.bolder(base)
-            case .mono:
-                attrs[.font] = NSFont.monospacedSystemFont(
-                    ofSize: base.pointSize - 1, weight: .regular)
-            }
-            rule.regex.enumerateMatches(in: source, options: [], range: full) { match, _, _ in
-                guard let match else { return }
-                storage.addAttributes(attrs, range: match.range)
-            }
+        if full.length > 0, case .heading(let level, _) = kind {
+            let first = (source as NSString).paragraphRange(for: NSRange(location: 0, length: 0))
+            storage.addAttribute(.font, value: BlockRenderer.headingFont(level: level), range: first)
         }
-        // A table's pipes and delimiter row are structure, not content: dim them
-        // so the focused source reads as the grid it renders to (§5.2). Cell text
-        // keeps the inline highlighting above.
-        if case .table = BlockKind.classify(source) {
-            dimTableSyntax(storage, source: source)
-        }
+        BlockRenderer.pinBlockLineHeights(storage, kind: kind, lineSpacing: BlockRenderer.lineSpacing)
+        for span in spans { highlight(span, in: storage) }
         // Match the rendered view's emoji size so they don't grow on focus.
         BlockRenderer.shrinkEmoji(storage, scale: BlockRenderer.emojiScale)
         storage.endEditing()
-        typingAttributes = [
-            .font: base, .foregroundColor: BlockRenderer.bodyColor, .paragraphStyle: paragraph,
-        ]
+        let caret = min(selectedRange().location, storage.length)
+        let firstEnd = (source as NSString).range(of: "\n").location
+        let inHeading = firstEnd == NSNotFound || caret <= firstEnd
+        let typingFont: NSFont
+        if inHeading, case .heading(let level, _) = kind {
+            typingFont = BlockRenderer.headingFont(level: level)
+            let height = BlockRenderer.lineHeight(for: typingFont)
+            paragraph.minimumLineHeight = height
+            paragraph.maximumLineHeight = height
+        } else {
+            typingFont = base
+        }
+        typingAttributes = [.font: typingFont, .foregroundColor: BlockRenderer.bodyColor, .paragraphStyle: paragraph]
     }
 }

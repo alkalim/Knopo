@@ -18,7 +18,7 @@ import KnopoCore
 
     private func render(_ content: String, tables: Bool = true) -> NSAttributedString {
         BlockRenderer.render(content: content,
-                             context: BlockRenderer.Context(tables: tables))
+                             context: BlockRenderer.Context(journalDateFormat: .default, tables: tables))
     }
 
     private func tabStops(_ rendered: NSAttributedString, line: Int) -> [CGFloat] {
@@ -124,8 +124,8 @@ import KnopoCore
         #expect(rendered.attribute(.link, at: range.location, effectiveRange: nil) != nil)
     }
 
-    /// Where nothing can draw a grid (reference rows, previews, embeds), the raw
-    /// pipe source shows instead of a half-rendered table.
+    /// Where nothing can draw a grid, the raw pipe source shows instead of a
+    /// half-rendered table. This includes reference rows, previews, and queries.
     @Test func constrainedContextsShowRawSource() {
         let rendered = render(source, tables: false)
         #expect(rendered.string == source)

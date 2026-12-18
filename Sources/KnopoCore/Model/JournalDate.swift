@@ -42,6 +42,10 @@ public struct JournalDate: Equatable, Hashable, Comparable, Sendable {
     /// Parses the display form `Jun 10th, 2026` (also Logseq's default journal
     /// reference format) back to its date. Month is case-insensitive and may be
     /// abbreviated or full; the ordinal suffix and comma are optional.
+    ///
+    /// **Stays English whatever the UI language.** This reads a foreign file
+    /// format - what Logseq writes into note text - in the same category as
+    /// `2026_06_10`, not the user's display setting.
     static func parseFriendly(_ s: String) -> (year: Int, month: Int, day: Int)? {
         let months = ["jan", "feb", "mar", "apr", "may", "jun",
                       "jul", "aug", "sep", "oct", "nov", "dec"]
@@ -68,18 +72,32 @@ public struct JournalDate: Equatable, Hashable, Comparable, Sendable {
     public static func today() -> JournalDate { JournalDate(date: Date()) }
 
     /// The canonical page name: `2026-06-10`.
+    ///
+    /// Hand-padded rather than `String(format:)`, which measured ~1.4 µs and is
+    /// on every page-key, filename, index and journal-reference lookup. Falls
+    /// back for values outside the four-digit range, so the output is identical
+    /// either way.
     public var pageName: String {
-        String(format: "%04d-%02d-%02d", year, month, day)
+        guard (0...9999).contains(year), (1...12).contains(month), (1...31).contains(day) else {
+            return String(format: "%04d-%02d-%02d", year, month, day)
+        }
+        let zero = UInt8(ascii: "0"), dash = UInt8(ascii: "-")
+        let bytes: [UInt8] = [
+            zero + UInt8(year / 1000), zero + UInt8(year / 100 % 10),
+            zero + UInt8(year / 10 % 10), zero + UInt8(year % 10), dash,
+            zero + UInt8(month / 10), zero + UInt8(month % 10), dash,
+            zero + UInt8(day / 10), zero + UInt8(day % 10),
+        ]
+        return String(decoding: bytes, as: UTF8.self)
     }
 
-    /// Default display format: `Jun 10th, 2026`.
-    public var displayName: String {
-        let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
-                      "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-        return "\(months[month - 1]) \(day)\(Self.ordinalSuffix(day)), \(year)"
+    public func displayName(using format: JournalDateFormat, locale: Locale = .current) -> String {
+        format.string(from: self, locale: locale)
     }
 
-    public static func ordinalSuffix(_ n: Int) -> String {
+    /// English ordinal suffix, for `parseFriendly`'s format only. Display goes
+    /// through `JournalDateFormat`, which asks Foundation for the locale's own.
+    static func ordinalSuffix(_ n: Int) -> String {
         let tens = n % 100
         if (11...13).contains(tens) { return "th" }
         switch n % 10 {

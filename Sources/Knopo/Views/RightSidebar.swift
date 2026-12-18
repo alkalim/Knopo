@@ -9,45 +9,91 @@ struct RightSidebar: View {
     @EnvironmentObject var nav: Navigator
 
     private let cardCorner: CGFloat = 10
+    private static let cardInset: CGFloat = 10
+    private enum ScrollAnchor: Hashable { case top }
+    @State private var scrollerStyle = NSScroller.preferredScrollerStyle
+    @State private var propertyRequests: [String: UUID] = [:]
 
     var body: some View {
-        paneList
-            // Recessed column so the lighter cards read as elevated documents.
-            // Crucially, DON'T let the grey bleed up into the top safe area
-            // (under the window toolbar) — otherwise the recessed grey and the
-            // toolbar merge into one mass running to the window's top border.
-            // Respecting the top edge stops the grey at the toolbar's bottom; a
-            // separator there makes the boundary crisp.
-            .background(Self.columnColor, ignoresSafeAreaEdges: [.horizontal, .bottom])
-            .safeAreaInset(edge: .top, spacing: 0) {
-                Color(nsColor: .separatorColor)
-                    .frame(height: 1)
-                    .frame(maxWidth: .infinity)
+        columnSurface
+            .onReceive(NotificationCenter.default.publisher(for: NSScroller.preferredScrollerStyleDidChangeNotification)) { _ in
+                scrollerStyle = NSScroller.preferredScrollerStyle
             }
+    }
+
+    /// Recessed column so the lighter cards read as elevated documents.
+    /// The grey stops at the toolbar's bottom edge. Under the toolbar it would
+    /// show through the tab bar on 26 and merge with the toolbar on 15.
+    @ViewBuilder
+    private var columnSurface: some View {
+        let column = paneList
+            .background(Self.columnColor, ignoresSafeAreaEdges: [.horizontal, .bottom])
+        if #available(macOS 26.0, *) {
+            // The system toolbar background draws the line. Without an explicit
+            // style, cards scrolled under the toolbar here stay sharp.
+            column.scrollEdgeEffectStyle(.hard, for: .top)
+        } else {
+            column
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    Color(nsColor: .separatorColor)
+                        .frame(height: 1)
+                        .frame(maxWidth: .infinity)
+                }
+        }
     }
 
     private var paneList: some View {
         // Bulk close actions live in each card's ⋯ menu ("Close Other Panes")
         // and the menu bar ("Close All Right Panes") — no fixed in-pane bar.
-        ScrollView {
-            LazyVStack(spacing: 10) {
-                ForEach(Array(nav.rightPanes.enumerated()), id: \.offset) { (i, pane) in
-                    card(index: i, pane: pane)
+        GeometryReader { viewport in
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: 10) {
+                        ForEach(Array(nav.rightPanes.enumerated()), id: \.element.target) { (i, pane) in
+                            // A rename or zoom changes the target and recreates the card.
+                            // Moving another card preserves this card's editor.
+                            card(index: i, pane: pane, outlineWidth: Self.outlineWidth(
+                                in: viewport.size, scrollerStyle: scrollerStyle))
+                                .id(pane.target)
+                        }
+                    }
+                    .padding(.horizontal, Self.cardInset)
+                    .padding(.top, 8)
+                    .padding(.bottom, 10)
+                    .id(ScrollAnchor.top)
+                }
+                .onChange(of: nav.rightPaneRevealToken) {
+                    proxy.scrollTo(ScrollAnchor.top, anchor: .top)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.top, 8)
-            .padding(.bottom, 10)
         }
     }
 
-    private func card(index i: Int, pane: RightPane) -> some View {
+    static func outlineWidth(in viewport: CGSize, scrollerStyle: NSScroller.Style) -> CGFloat {
+        // Reserve the legacy gutter for initial layout of long panes.
+        // Attached outlines use their actual width if the scroller is hidden.
+        let content = NSScrollView.contentSize(forFrameSize: viewport,
+            horizontalScrollerClass: nil, verticalScrollerClass: NSScroller.self,
+            borderType: .noBorder, controlSize: .regular, scrollerStyle: scrollerStyle)
+        return max(100, content.width - 2 * (cardInset + PageScreen.contentInset))
+    }
+
+    private func card(index i: Int, pane: RightPane, outlineWidth: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             header(index: i, pane: pane)
-            if !pane.collapsed {
-                Divider().padding(.horizontal, 12)
-                paneContent(pane.target)
+            VStack(spacing: 0) {
+                if !pane.collapsed {
+                    VStack(spacing: 0) {
+                        Divider().padding(.horizontal, 12)
+                        paneContent(pane.target, outlineWidth: outlineWidth)
+                    }
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                }
             }
+            // Keep the moving body below the header.
+            // Clipping alone would still let it intercept header clicks.
+            .clipped()
+            .contentShape(Rectangle())
         }
         // Clip content to the rounded shape so opaque panes (e.g. All Pages'
         // List background) don't bleed white into the corners. Page panes are
@@ -56,13 +102,14 @@ struct RightSidebar: View {
         .background(
             RoundedRectangle(cornerRadius: cardCorner, style: .continuous)
                 .fill(Self.cardColor)
-                // A soft, diffuse shadow carries the elevation; the border is
-                // just a whisper so it doesn't read as a hard outline.
-                .shadow(color: .black.opacity(0.10), radius: 4, y: 1.5)
+                // Use a lighter, broader shadow on 26 to soften the card edge.
+                .shadow(color: .black.opacity(Self.isMacOS26OrLater ? 0.06 : 0.10),
+                        radius: Self.isMacOS26OrLater ? 6 : 4,
+                        y: Self.isMacOS26OrLater ? 1 : 1.5)
         )
         .overlay(
             RoundedRectangle(cornerRadius: cardCorner, style: .continuous)
-                .strokeBorder(Self.cardBorder, lineWidth: 1)
+                .strokeBorder(Self.cardBorder, lineWidth: Self.isMacOS26OrLater ? 0.5 : 1)
         )
     }
 
@@ -71,15 +118,16 @@ struct RightSidebar: View {
             // The disclosure + title is one big hit target (click anywhere on
             // the title row toggles), with separate menu / close buttons.
             Button {
-                nav.toggleRightPaneCollapsed(at: i)
+                withAnimation(app.preferences.animationsEnabled ? .easeOut(duration: 0.16) : nil) {
+                    nav.toggleRightPaneCollapsed(at: i)
+                }
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.secondary)
                         .rotationEffect(.degrees(pane.collapsed ? 0 : 90))
-                        .animation(.easeInOut(duration: 0.15), value: pane.collapsed)
-                    Text(paneTitle(pane.target))
+                    Text(app.heading(for: pane.target))
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -116,8 +164,8 @@ struct RightSidebar: View {
         if hasTypeActions || nav.rightPanes.count > 1 {
             menuButton {
                 switch target {
-                case .page(let name, _): pageMenuItems(name)
-                case .journalHome: pageMenuItems(JournalDate.today().pageName)
+                case .page(let name, let zoom): pageMenuItems(name, zoom: zoom)
+                case .journalHome: pageMenuItems(JournalDate.today().pageName, zoom: nil)
                 case .tag(let tag): tagMenuItems(tag)
                 case .allPages: EmptyView()
                 }
@@ -134,12 +182,19 @@ struct RightSidebar: View {
     }
 
     @ViewBuilder
-    private func pageMenuItems(_ name: String) -> some View {
+    private func pageMenuItems(_ name: String, zoom: UUID?) -> some View {
         Button(app.store.config.isFavourite(name)
             ? "Remove from Favourites" : "Add to Favourites") {
             app.toggleFavourite(name)
         }
         Button("Open in Main View") { nav.navigate(to: .page(name: name)) }
+        OpenInNewWindow(target: .page(name: name, zoom: zoom))
+        Button("Add Page Property") {
+            nav.openInRightSidebar(.page(name: name))
+            propertyRequests[PageName.key(name)] = UUID()
+        }
+        Button("Reveal in Finder") { PageActions.revealInFinder(name, app: app) }
+            .disabled(PageActions.file(of: name, app: app) == nil)
         Divider()
         Button("Rename Page…") { PageActions.promptRename(name, nav: nav) }
             .disabled(app.document(for: name).isJournal)
@@ -160,31 +215,23 @@ struct RightSidebar: View {
     }
 
     @ViewBuilder
-    private func paneContent(_ target: NavTarget) -> some View {
+    private func paneContent(_ target: NavTarget, outlineWidth: CGFloat) -> some View {
         switch target {
         case .page(let name, let zoom):
             // Page panes size to content (no inner ScrollView), so the whole
             // pane stack scrolls together — no nested/double scrolling.
-            PageScreen(pageName: name, zoom: zoom, inPane: true)
+            PageScreen(pageName: name, zoom: zoom, inPane: true, initialOutlineWidth: outlineWidth,
+                       addPropertyRequest: propertyRequests[PageName.key(name)],
+                       onPropertyRequestHandled: { propertyRequests[PageName.key(name)] = nil })
         case .journalHome:
-            // In a pane, the journal is just today's page — not the full
-            // infinite-scroll home — and sizes to content like other pages.
-            PageScreen(pageName: JournalDate.today().pageName, inPane: true)
+            // The navigator opens the journal home as today's page, so a pane
+            // never holds this target. Show today's page if one does.
+            PageScreen(pageName: JournalDate.today().pageName, inPane: true, initialOutlineWidth: outlineWidth)
         case .tag(let tag):
-            // These bring their own ScrollView, so bound their height here.
-            TagViewScreen(tag: tag, inPane: true).frame(height: 420)
+            TagViewScreen(tag: tag, inPane: true)
         case .allPages:
+            // All Pages has its own scroll view, so bound its height here.
             AllPagesView(inPane: true).frame(height: 420)
-        }
-    }
-
-    private func paneTitle(_ target: NavTarget) -> String {
-        switch target {
-        case .page(let name, _):
-            return JournalDate(pageName: name)?.displayName ?? name
-        case .tag(let tag): return "#\(tag)"
-        case .journalHome: return "Journal"
-        case .allPages: return "All Pages"
         }
     }
 
@@ -215,10 +262,9 @@ struct RightSidebar: View {
         dark: NSColor(white: 0.21, alpha: 1)))     // clearly above the column
 
     static let cardBorder = Color(nsColor: .dynamic(
-        // 26's cards wear a thin, luminous hairline: a softer, cooler rim in
-        // dark; light keeps its faint hairline.
-        light: NSColor.separatorColor.withAlphaComponent(isMacOS26OrLater ? 0.12 : 0.25),
-        dark: NSColor(white: 1, alpha: isMacOS26OrLater ? 0.10 : 0.14)))
+        // Keep a faint edge on 26; retain the stronger outline on 15.
+        light: NSColor.separatorColor.withAlphaComponent(isMacOS26OrLater ? 0.05 : 0.25),
+        dark: NSColor(white: 1, alpha: isMacOS26OrLater ? 0.05 : 0.14)))
 }
 
 extension NSColor {

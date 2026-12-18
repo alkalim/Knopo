@@ -9,6 +9,7 @@ import KnopoCore
 @MainActor
 final class AppState: ObservableObject {
     let store: GraphStore
+    let preferences: Preferences
 
     /// Bumped whenever index/page data changes so derived views refetch.
     @Published var dataVersion = 0
@@ -18,24 +19,15 @@ final class AppState: ObservableObject {
     /// Nil until the background semantic model starts; then tracks its
     /// rebuildable, per-block cache progress for Related/search UI.
     @Published private(set) var embeddingIndexStatus: EmbeddingIndexStatus?
-    /// Bumped when the semantic index *finishes* filling, not per batch. Related
-    /// keys its refresh on this: a bump per 24-block batch re-ran the whole scan
-    /// every half second during a backfill and flashed a spinner each time.
+    /// Refresh Related when the index first becomes available or finishes
+    /// a rebuild. Ordinary edits do not warrant another graph scan.
     @Published private(set) var semanticIndexGeneration = 0
     @Published private(set) var semanticUnavailableReason: String?
     /// Shared by every All Pages view for this graph and persisted in config.
     @Published private(set) var allPagesCollapsedSections: Set<String> = []
 
-    /// Show faint `[[ ]]` around page references (per-app viewing preference).
-    /// Mirrors UserDefaults, which `BlockRenderer` reads.
-    @Published var showPageRefBrackets: Bool = UserDefaults.standard.bool(
-        forKey: BlockRenderer.pageRefBracketsKey
-    ) {
-        didSet {
-            UserDefaults.standard.set(showPageRefBrackets, forKey: BlockRenderer.pageRefBracketsKey)
-            dataVersion += 1
-        }
-    }
+    private var preferenceObservers: Set<AnyCancellable> = []
+    var sourceNumberingCache: [String: SourceNumbering.Cached] = [:]
 
     private var watcher: FileWatcher?
     private let pageSaveQueue = DispatchQueue(
@@ -48,7 +40,8 @@ final class AppState: ObservableObject {
     private var saveGenerations: [String: UInt64] = [:]
     private var internallySavedStamps: [String: CacheDB.FileStamp] = [:]
     private let localAI: OnDeviceAIService
-    private var localAIStarted = false
+    private var modelObservation: AnyCancellable?
+    private var embeddingModel: E5Encoder?
     private var embeddingBackfillTask: Task<Void, Never>?
     private var embeddingBackfillGeneration = 0
 
@@ -65,22 +58,27 @@ final class AppState: ObservableObject {
 
     // Global undo (SPEC §13): snapshots of whole-page states; a multi-page
     // operation (rename) is one entry.
-    private struct UndoEntry {
+    private static let undoLimit = 200
+
+    struct UndoEntry {
         var label: String
         var before: [PageDocument]
         var after: [PageDocument]
+        var editor: OutlineEditorUndo? = nil
+        var typingSession: UUID? = nil
+        var merge: PageMerge? = nil
     }
     private var undoStack: [UndoEntry] = []
     private var redoStack: [UndoEntry] = []
 
-    /// Closes the focused block's in-progress typing into an undo entry.
-    /// Keystrokes coalesce into one entry per edit session (SPEC §13) and that
-    /// entry doesn't exist until the session closes — which normally happens when
-    /// focus leaves the block. Undo has to close it first, or it steps past the
-    /// edit you just made (and does nothing at all when it's the first edit).
+    /// Records pending edits from the focused block.
+    /// Undo closes pending typing before popping the newest entry.
     /// Registered by whichever outline holds focus; a stale registration is
     /// harmless, since closing a session with no open session does nothing.
     var closePendingEdit: (() -> Void)?
+    weak var activeMetadataSession: PagePropertyEditSession?
+    var metadataDrafts: [String: PagePropertyDraft] = [:]
+    weak var focusedOutline: OutlineEditorController?
 
     /// Quiet period after the last keystroke before a page is written, and the
     /// longest a page may stay unwritten while editing continues (SPEC §9.3).
@@ -88,12 +86,37 @@ final class AppState: ObservableObject {
     /// steady typing could defer a save indefinitely; and typing just slower than
     /// the debounce used to write and reindex the page on *every* character.
     /// Overridable so tests don't have to sleep for seconds.
-    init(store: GraphStore, saveDebounce: TimeInterval = 2, saveCeiling: TimeInterval = 10) {
+    convenience init(
+        store: GraphStore,
+        saveDebounce: TimeInterval = 2,
+        saveCeiling: TimeInterval = 10
+    ) {
+        self.init(
+            store: store, preferences: .standard,
+            saveDebounce: saveDebounce, saveCeiling: saveCeiling)
+    }
+
+    init(
+        store: GraphStore,
+        preferences: Preferences,
+        saveDebounce: TimeInterval = 2,
+        saveCeiling: TimeInterval = 10
+    ) {
         self.store = store
+        self.preferences = preferences
         self.saveDebounce = saveDebounce
         self.saveCeiling = saveCeiling
         self.localAI = OnDeviceAIService(cache: store.cache)
         allPagesCollapsedSections = Set(store.config.allPagesCollapsedSections)
+        preferences.$renderRevision
+            .dropFirst()
+            .sink { [weak self] _ in self?.dataVersion += 1 }
+            .store(in: &preferenceObservers)
+        // Animation changes refresh the UI without invalidating document renders.
+        preferences.$animationsEnabled
+            .dropFirst()
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &preferenceObservers)
         store.onExternalChange = { [weak self] _ in
             self?.dataVersion += 1
             self?.restartEmbeddingBackfillIfStarted()
@@ -117,6 +140,9 @@ final class AppState: ObservableObject {
     /// flush unsaved edits and stop watching the old directory.
     func shutdown() {
         flushPendingSaves()
+        modelObservation = nil
+        embeddingModel = nil
+        embeddingBackfillGeneration += 1
         embeddingBackfillTask?.cancel()
         embeddingBackfillTask = nil
         watcher?.stop()
@@ -129,29 +155,32 @@ final class AppState: ObservableObject {
 
     // MARK: - On-device AI
 
-    /// Starts the potentially slow first-run embedding fill. MainWindow calls
-    /// this after appearing so GraphStore construction and app launch remain
-    /// synchronous and fast; all model work stays off the main actor.
-    func startLocalAI() {
-        guard !localAIStarted else { return }
-        localAIStarted = true
-        restartEmbeddingBackfillIfStarted()
+    /// The publisher also delivers the current state to graphs opened after
+    /// the download finished. Until verification succeeds, search uses FTS.
+    func startLocalAI(download: E5Download) {
+        guard modelObservation == nil else { return }
+        modelObservation = download.$state.first { $0 == .installed }
+            .sink { [weak self, encoder = download.encoder] _ in
+                self?.embeddingModel = encoder
+                self?.restartEmbeddingBackfillIfStarted()
+            }
     }
 
     private func restartEmbeddingBackfillIfStarted() {
-        guard localAIStarted else { return }
+        guard let embeddingModel else { return }
         embeddingBackfillTask?.cancel()
         embeddingBackfillGeneration += 1
         let generation = embeddingBackfillGeneration
         let service = localAI
         semanticUnavailableReason = nil
         embeddingBackfillTask = Task { [weak self] in
-            let unavailableReason = await service.backfill { [weak self] status in
-                guard let self, self.embeddingBackfillGeneration == generation else { return }
-                let wasIncomplete = self.embeddingIndexStatus?.isComplete == false
+            let unavailableReason = await service.backfill(using: embeddingModel) { [weak self] status in
+                guard let self, self.embeddingBackfillGeneration == generation,
+                      self.embeddingIndexStatus != status else { return }
+                let wasIncomplete = self.embeddingIndexStatus?.isComplete != true
+                // Only initial indexing and explicit rebuilds refresh all open pages.
+                if !wasIncomplete, !status.isComplete { return }
                 self.embeddingIndexStatus = status
-                // Only when it crosses into being complete — that is the moment
-                // Related can show something it could not show before.
                 if wasIncomplete, status.isComplete { self.semanticIndexGeneration += 1 }
             }
             guard let self, self.embeddingBackfillGeneration == generation else { return }
@@ -160,15 +189,18 @@ final class AppState: ObservableObject {
         }
     }
 
-    func retrieve(_ query: String, limit: Int = 20) async -> [SearchHit] {
-        startLocalAI()
-        return await localAI.retrieve(query, limit: limit)
+    func retrieve(_ query: String) async -> [SearchHit] {
+        await localAI.retrieve(query)
     }
 
     func related(
         toPageNamed name: String, blockID: UUID? = nil, limit: Int = 6
     ) async -> [SemanticHit] {
-        startLocalAI()
+        guard !Task.isCancelled else { return [] }
+        // Page queries read indexed text. Zoomed blocks already use live text.
+        if blockID == nil, dirtySaveNames[PageName.key(name)] != nil {
+            flushPendingSave(forPage: name)
+        }
         let blockText = blockID.flatMap { store.resolveBlock($0)?.block.content }
         return await localAI.related(
             toPageKey: PageName.key(name), blockID: blockID,
@@ -187,7 +219,6 @@ final class AppState: ObservableObject {
         AIPerformanceLog.emit(
             requestID: requestID, event: "request.submitted",
             fields: ["question_utf8=\(question.utf8.count)"])
-        startLocalAI()
         return try await localAI.answer(
             question, requestID: requestID, submittedAt: submittedAt, phase: phase)
     }
@@ -273,23 +304,41 @@ final class AppState: ObservableObject {
         store.page(named: name)
     }
 
+    /// Applies page metadata to the latest document so concurrent block edits survive.
+    @discardableResult
+    func commitPagePreamble(_ preamble: String, for name: String, expected: String) -> Bool {
+        closePendingEdit?()
+        var doc = document(for: name)
+        guard doc.preamble == expected else { return false }
+        guard doc.preamble != preamble else { return true }
+        doc.preamble = preamble
+        commit(doc, undoLabel: L("Edit Page Properties"), numberingChanged: false)
+        closePendingEdit?()
+        dataVersion += 1
+        return true
+    }
+
     /// Commits an edited document: updates memory, schedules the save
     /// (`saveDebounce`, bounded by `saveCeiling` — SPEC §9.3), and records undo
     /// state.
-    func commit(_ doc: PageDocument, undoLabel: String? = nil) {
+    func commit(_ doc: PageDocument, undoLabel: String? = nil, numberingChanged: Bool = true) {
         if let undoLabel {
             let before = store.page(named: doc.name)
             pushUndo(UndoEntry(label: undoLabel, before: [before], after: [doc]))
         }
-        store.updatePage(doc)
+        store.updatePage(doc, numberingChanged: numberingChanged)
         scheduleSave(doc.name)
     }
 
-    /// Commit with explicit before-state (callers that batch many keystrokes
-    /// into one undo step capture `before` when the edit session starts).
-    func commit(_ doc: PageDocument, undoLabel: String, before: PageDocument) {
-        pushUndo(UndoEntry(label: undoLabel, before: [before], after: [doc]))
-        store.updatePage(doc)
+    /// Commits an action with its original document and editor state.
+    func commit(_ doc: PageDocument, undoLabel: String, before: PageDocument,
+                editor: OutlineEditorUndo? = nil, numberingChanged: Bool = true,
+                replacingTyping session: UUID? = nil) {
+        if let session, let start = typingStartIndex(for: session) {
+            undoStack.removeSubrange(start...)
+        }
+        pushUndo(UndoEntry(label: undoLabel, before: [before], after: [doc], editor: editor))
+        store.updatePage(doc, numberingChanged: numberingChanged)
         scheduleSave(doc.name)
     }
 
@@ -304,24 +353,23 @@ final class AppState: ObservableObject {
             of: document, stamp: GraphStore.stamp(of: store.fileURL(forPageNamed: name)))
     }
 
-    /// Toggles a block's TODO/DONE state wherever the block lives — the block
-    /// clicked in a query result or embed may belong to another page. Saves
-    /// immediately (not on the debounce) so `cache.runQuery` reflects the change
-    /// before the caller re-renders. Returns false if the block can't be
-    /// resolved or carries no task marker.
-    @discardableResult
-    func toggleTodo(blockID: UUID) -> Bool {
-        // `resolveBlock` relocates volatile query-result ids to the live block,
-        // so use *its* id (matches the loaded doc), not the passed-in one.
+    /// Save the source task immediately so queries reflect its new state.
+    func applyTaskAction(_ action: TaskAction, to blockID: UUID) {
         guard let resolved = store.resolveBlock(blockID),
-              let state = resolved.block.todoState else { return false }
+              let current = resolved.block.todoState,
+              let next = action.nextState(from: current) else { return }
         var doc = document(for: resolved.pageName)
-        guard let path = doc.blocks.path(to: resolved.block.id) else { return false }
-        let rest = String(resolved.block.content.dropFirst(state.rawValue.count))
-        doc.blocks.update(at: path) { $0.content = state.toggled.rawValue + rest }
-        commit(doc, undoLabel: state == .todo ? "Mark Done" : "Mark Todo")
+        guard let path = doc.blocks.path(to: resolved.block.id) else { return }
+        closePendingEdit?()
+        doc.blocks.update(at: path) { $0.setTodoState(next) }
+        let label = switch next {
+        case .todo: "Mark Todo"
+        case .done: "Mark Done"
+        case .cancelled: L("Cancel Task")
+        }
+        commit(doc, undoLabel: label)
+        focusedOutline?.rebaseEditSession()
         flushPendingSave(forPage: doc.name)
-        return true
     }
 
 
@@ -404,6 +452,7 @@ final class AppState: ObservableObject {
     }
 
     func flushPendingSaves() {
+        activeMetadataSession?.saveDraft()
         flushSaveKeys(Set(dirtySaveNames.keys))
     }
 
@@ -479,57 +528,139 @@ final class AppState: ObservableObject {
 
     // MARK: - Undo / redo
 
-    private func pushUndo(_ entry: UndoEntry) {
+    /// The unbroken run of typing that can be promoted to one page property.
+    private func typingStartIndex(for session: UUID) -> Int? {
+        guard undoStack.last?.typingSession == session else { return nil }
+        return undoStack.lastIndex { $0.typingSession != session }.map { $0 + 1 } ?? 0
+    }
+
+    func firstTypingEntry(for session: UUID) -> UndoEntry? {
+        typingStartIndex(for: session).map { undoStack[$0] }
+    }
+
+    func pushUndo(_ entry: UndoEntry) {
         undoStack.append(entry)
-        if undoStack.count > 200 { undoStack.removeFirst() }
         redoStack.removeAll()
+        guard undoStack.count > Self.undoLimit else { return }
+        // Keep recent words separate. Combine older words from one typing session
+        // before evicting an action such as a block move.
+        if let i = undoStack.indices.prefix(Self.undoLimit / 2).first(where: {
+            undoStack[$0].typingSession != nil && undoStack[$0].typingSession == undoStack[$0 + 1].typingSession
+        }) {
+            let oldest = undoStack.remove(at: i)
+            undoStack[i].before = oldest.before
+            undoStack[i].editor?.before = oldest.editor?.before
+        } else {
+            undoStack.removeFirst()
+        }
     }
 
     func undo() {
+        _ = activeMetadataSession?.finish()
         closePendingEdit?()
-        guard let entry = undoStack.popLast() else { return }
-        for doc in entry.before {
-            store.updatePage(doc)
-            scheduleSave(doc.name)
-        }
-        flushPendingSaves()
+        guard let entry = undoStack.last, activeMetadataSession?.canApplyUndo(entry.before) != false else { return }
+        guard restoreDocuments(entry, undo: true) else { return }
+        undoStack.removeLast()
         redoStack.append(entry)
+        restoreEditor(entry.editor, undo: true)
         dataVersion += 1
         restartEmbeddingBackfillIfStarted()
     }
 
     func redo() {
+        _ = activeMetadataSession?.finish()
         closePendingEdit?()
-        guard let entry = redoStack.popLast() else { return }
-        for doc in entry.after {
-            store.updatePage(doc)
-            scheduleSave(doc.name)
-        }
-        flushPendingSaves()
+        guard let entry = redoStack.last, activeMetadataSession?.canApplyUndo(entry.after) != false else { return }
+        guard restoreDocuments(entry, undo: false) else { return }
+        redoStack.removeLast()
         undoStack.append(entry)
+        restoreEditor(entry.editor, undo: false)
         dataVersion += 1
         restartEmbeddingBackfillIfStarted()
+    }
+
+    private func restoreDocuments(_ entry: UndoEntry, undo: Bool) -> Bool {
+        if let merge = entry.merge {
+            do {
+                try restoreMerge(merge, undo: undo)
+            } catch {
+                let alert = NSAlert(for: error)
+                if error is GraphError {
+                    let remainingUndo = String(localized: "You can still undo earlier edits on pages the merge didn’t change.",
+                                               comment: "Explains which edits can still be undone after a merge conflict")
+                    alert.informativeText = [alert.messageText, remainingUndo].joined(separator: "\n\n")
+                    alert.messageText = undo
+                        ? String(localized: "Can’t undo this merge", comment: "Merge undo alert title")
+                        : String(localized: "Can’t redo this merge", comment: "Merge redo alert title")
+                }
+                alert.runModal()
+                return false
+            }
+        } else {
+            for doc in undo ? entry.before : entry.after {
+                store.updatePage(doc)
+                scheduleSave(doc.name)
+            }
+            flushPendingSaves()
+        }
+        return true
+    }
+
+    func restoreMerge(_ merge: PageMerge, undo: Bool) throws {
+        try flushMergeInputs()
+        do {
+            try store.apply(merge, undo: undo)
+        } catch let error as GraphError {
+            // Older snapshots of either page could overwrite the merged outline.
+            // Keep undo available for edits to independent pages.
+            let pages = Set(merge.before.map(\.nameKey)).union([merge.source.nameKey])
+            func touchesMerge(_ entry: UndoEntry) -> Bool {
+                entry.before.contains { pages.contains($0.nameKey) }
+                    || entry.after.contains { pages.contains($0.nameKey) }
+            }
+            undoStack.removeAll(where: touchesMerge)
+            redoStack.removeAll(where: touchesMerge)
+            throw error
+        }
+    }
+
+    private func restoreEditor(_ state: OutlineEditorUndo?, undo: Bool) {
+        if let state {
+            let snapshot = undo ? state.before : state.after
+            if let restore = state.restore { restore(snapshot) }
+            else { state.owner?.restoreEditing(snapshot, onPage: state.page) }
+        }
+        focusedOutline?.rebaseEditSession()
     }
 
     // MARK: - Page operations
 
-    /// Renames a page across the graph. Returns true so callers (the focused
-    /// window) can update their own current target; navigation isn't this
-    /// object's concern.
-    @discardableResult
-    func renamePage(from old: String, to new: String) throws -> Bool {
-        // Flush debounced edits first: the rewrite picks its targets from the
-        // index (`cache.pagesReferencing`), so an unsaved page that just gained
-        // a `[[old]]` reference would otherwise be skipped.
-        flushPendingSaves()
-        _ = try store.renamePage(from: old, to: new)
+    func renamePage(from old: String, to new: String) throws {
+        try store.renamePage(from: old, to: new)
         dataVersion += 1
         restartEmbeddingBackfillIfStarted()
-        return true
     }
 
-    /// Renames a tag across the graph. Flushes pending edits first for the same
-    /// reason as `renamePage` (the rewrite is index-driven).
+    private func flushMergeInputs() throws {
+        closePendingEdit?()
+        flushPendingSaves()
+        // A failed debounced save can leave the backlink index behind the editor.
+        for name in Array(dirtySaveNames.values) {
+            try store.savePage(named: name)
+            dirtySaveNames[PageName.key(name)] = nil
+        }
+    }
+
+    func mergePage(from old: String, into destination: String) throws {
+        try flushMergeInputs()
+        let merge = try store.mergePage(from: old, into: destination)
+        pushUndo(UndoEntry(label: L("Merge Pages"), before: merge.before + [merge.source],
+                           after: merge.after, merge: merge))
+        dataVersion += 1
+        restartEmbeddingBackfillIfStarted()
+    }
+
+    /// Flushes pending edits so the index includes newly typed tags.
     func renameTag(from old: String, to new: String) throws {
         flushPendingSaves()
         _ = try store.renameTag(from: old, to: new)
@@ -552,48 +683,74 @@ final class AppState: ObservableObject {
         dataVersion += 1
     }
 
+    func moveFavourites(_ visible: [Favourite], from: IndexSet, to: Int) throws {
+        var reordered = visible
+        reordered.move(fromOffsets: from, toOffset: to)
+        let shown = Set(visible)
+        try store.updateConfig { config in
+            let hidden = config.orderedFavourites.filter { !shown.contains($0) }
+            config.orderedFavourites = reordered + hidden
+        }
+        dataVersion += 1
+    }
+
+    // MARK: - Graph display settings
+
+    var journalDateFormat: JournalDateFormat { preferences.defaultDateFormat }
+
+    func displayTitle(for pageName: String) -> String {
+        JournalDate(pageName: pageName)?.displayName(using: journalDateFormat) ?? pageName
+    }
+
+    func displayTitle(for document: PageDocument) -> String {
+        document.displayTitle(using: journalDateFormat)
+    }
+
+    func heading(for target: NavTarget) -> String {
+        switch target {
+        case .page(let name, _): return displayTitle(for: document(for: name))
+        case .tag(let tag): return "#\(tag)"
+        case .journalHome: return SectionName.journal
+        case .allPages: return SectionName.allPages
+        }
+    }
+
+    func rebuildIndex() async throws {
+        closePendingEdit?()
+        flushPendingSaves()
+        let maintenance = store.indexMaintenance
+        let onDisk = try await withCheckedThrowingContinuation { continuation in
+            pageSaveQueue.async {
+                continuation.resume(with: Result { try maintenance.rebuild() })
+            }
+        }
+        store.pruneStaleFavourites(onDisk: onDisk)
+        dataVersion += 1
+        embeddingIndexStatus = nil
+        restartEmbeddingBackfillIfStarted()
+    }
+
     // MARK: - Content zoom (Cmd +/−/0)
 
     /// Bumping `dataVersion` makes every open outline (main view + panes) notice
     /// the new `BlockRenderer.zoom` and re-render at the new size.
     func adjustZoom(by step: CGFloat) {
-        let next = (BlockRenderer.zoom + step)
-        BlockRenderer.zoom = min(max(next, BlockRenderer.minZoom), BlockRenderer.maxZoom)
-        dataVersion += 1
+        preferences.zoom += step
     }
 
     func resetZoom() {
-        guard BlockRenderer.zoom != 1 else { return }
-        BlockRenderer.zoom = 1
-        dataVersion += 1
+        preferences.zoom = 1
     }
 
     /// Text density (View ▸ Line Spacing): scales the vertical breathing room
     /// within and between blocks in 10% steps. Like zoom, a `dataVersion` bump
     /// makes every open outline re-render and re-measure at the new spacing.
     func adjustDensity(by step: CGFloat) {
-        let next = (BlockRenderer.density + step)
-        BlockRenderer.density = min(max(next, BlockRenderer.minDensity), BlockRenderer.maxDensity)
-        dataVersion += 1
+        preferences.density += step
     }
 
     func resetDensity() {
-        guard BlockRenderer.density != 1 else { return }
-        BlockRenderer.density = 1
-        dataVersion += 1
-    }
-
-    /// Body-text font weight (View ▸ Font Weight). Stored (not a passthrough to
-    /// the `BlockRenderer` global) so the menu's radio state is observable and
-    /// its checkmark tracks the selection; the didSet feeds the render-time
-    /// global and, like zoom/density, bumps `dataVersion` so every open outline
-    /// re-renders at the new weight.
-    @Published var contentWeight: BlockRenderer.ContentWeight = BlockRenderer.contentWeight {
-        didSet {
-            guard contentWeight != oldValue else { return }
-            BlockRenderer.contentWeight = contentWeight   // persists + render source
-            dataVersion += 1
-        }
+        preferences.density = 1
     }
 
     // MARK: - Persisted view layout (SPEC §12)
@@ -623,10 +780,6 @@ final class AppState: ObservableObject {
 
     // MARK: - Derived lists (sidebar)
 
-    var favourites: [String] { store.config.favourites }
-
-    var favouriteTags: [String] { store.config.favouriteTags }
-
     var recents: [String] {
         let keys = (try? store.cache.recentPageKeys()) ?? []
         return keys.compactMap { key in
@@ -639,8 +792,8 @@ final class AppState: ObservableObject {
         (try? store.cache.allTags()) ?? []
     }
 
-    /// Journal home days: today first, then existing non-empty days, newest
-    /// first (SPEC §10). Memoized — the (relatively expensive) `journalPages()`
+    /// Journal home days: today and existing non-empty days, newest first
+    /// (SPEC §10). Memoized — the (relatively expensive) `journalPages()`
     /// scan runs only when the day *set* changes (a day added, deleted, or
     /// crossing empty↔non-empty), detected via a cheap signature, rather than on
     /// every keystroke. Also rebuilds when the calendar day rolls over.
@@ -654,7 +807,7 @@ final class AppState: ObservableObject {
             for key in existing where key != today {
                 names.append(key)
             }
-            journalDayCache = names
+            journalDayCache = names.sorted(by: >)
         }
         return journalDayCache
     }
@@ -679,13 +832,19 @@ final class AppState: ObservableObject {
         }
     }
 
+    func pageExists(named name: String) -> Bool {
+        (try? store.cache.hasPage(named: name)) ?? false
+    }
+
     /// Fuzzy page-name match for `[[` autocomplete and Cmd+K, ordered by
     /// recency of access (SPEC §6.1).
     func pageNames(matching query: String) -> [String] {
-        let listings = allPages()
+        let listings = allPages() + (query.isEmpty ? [] : ((try? store.cache.aliasListings()) ?? []))
         let recentKeys = (try? store.cache.recentPageKeys()) ?? []
+        // SQLite can store Unicode spellings that Swift treats as equal keys.
+        // Keep the newest visit when those keys coincide.
         let recencyRank: [String: Int] = Dictionary(
-            uniqueKeysWithValues: recentKeys.enumerated().map { ($1, $0) }
+            recentKeys.enumerated().map { ($1, $0) }, uniquingKeysWith: min
         )
         func recency(_ key: String) -> Int { recencyRank[key] ?? Int.max }
         if query.isEmpty {
@@ -702,7 +861,12 @@ final class AppState: ObservableObject {
         // (e.g. `[[Mar 1st, 2026]]` stubs from an unconverted Logseq import).
         // Then recency, then alphabetically.
         func demoted(_ l: PageListing) -> Bool { l.isJournal || !l.fileExists }
-        return listings.compactMap { l in matchTier(query: query, in: l.displayName).map { (l, $0) } }
+        let dateKey = JournalDate(pageName: query)?.pageName
+        return listings.compactMap { l in
+            let sameDate = dateKey != nil && l.nameKey == dateKey && PageName.key(l.displayName) == dateKey
+            let tier = sameDate ? 0 : matchTier(query: query, in: l.displayName)
+            return tier.map { (l, $0) }
+        }
             .sorted { a, b in
                 if a.1 != b.1 { return a.1 < b.1 }
                 if demoted(a.0) != demoted(b.0) { return !demoted(a.0) }
@@ -714,20 +878,32 @@ final class AppState: ObservableObject {
     }
 }
 
-/// Match closeness of `query` against `candidate`, case-insensitive; nil if no
-/// match. Lower is closer: 0 exact, 1 prefix, 2 substring, 3 loose subsequence.
+/// Fold case and accents for page-name search. This matches block search with FTS5's
+/// `remove_diacritics 2`, so `cafe` also finds the page named Café.
+func searchFolded(_ text: String) -> String {
+    // Folding costs ~5x lowercasing, and page names are usually plain ASCII,
+    // where the two agree. This is on every row of every keystroke.
+    guard text.utf8.contains(where: { $0 >= 0x80 }) else { return text.lowercased() }
+    return text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+}
+
+/// Match ranks are 0 for exact, 1 for prefix, 2 for substring, and 3 for subsequence.
+/// Returns nil if none match.
 func matchTier(query: String, in candidate: String) -> Int? {
-    let q = query.lowercased(), c = candidate.lowercased()
+    let q = searchFolded(query), c = searchFolded(candidate)
     if c == q { return 0 }
     if c.hasPrefix(q) { return 1 }
     if c.contains(q) { return 2 }
-    return fuzzyMatch(query: q, in: c) ? 3 : nil
+    return fuzzySubsequence(query: q, in: c) ? 3 : nil
 }
 
-/// Subsequence fuzzy match, case-insensitive.
+/// Subsequence fuzzy match, case- and accent-insensitive.
 func fuzzyMatch(query: String, in candidate: String) -> Bool {
-    let q = query.lowercased()
-    let c = candidate.lowercased()
+    fuzzySubsequence(query: searchFolded(query), in: searchFolded(candidate))
+}
+
+/// The subsequence test itself, on already-folded input.
+private func fuzzySubsequence(query q: String, in c: String) -> Bool {
     var qi = q.startIndex
     for ch in c {
         guard qi < q.endIndex else { return true }

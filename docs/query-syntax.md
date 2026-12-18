@@ -37,15 +37,16 @@ for explicit and nested logic.
 | Tag | `#urgent` | `(tag urgent)` |
 | Multi-word tag | `#[[in progress]]` | `(tag "in progress")` |
 | Link to a page | `[[Project Knopo]]` | `(page "Project Knopo")` |
-| One task state | `TODO` or `DONE` | `(task TODO)` |
-| Either task state | n/a | `(task TODO DONE)` |
+| One task state | `TODO`, `DONE`, or `CANCELLED` | `(task TODO)` |
+| Either closed state | n/a | `(task DONE CANCELLED)` |
 | Property with an exact value | `status:: open` or `status::open` | `(property "status" "open")` |
 | Property exists, any value | `status::` | `(property "status")` |
 
 ### Tags
 
-`#tag` matches blocks carrying that tag. Tag matching is case-insensitive because
-Knopo normalizes tags to lowercase.
+`#work` matches blocks tagged `#work` and pages with `work` in their `tags::`
+property above the outline. A page tag applies to the page as a whole. Tag
+matching is case-insensitive.
 
 ```markdown
 {{query #work}}
@@ -57,8 +58,8 @@ A tag filter matches a tag token, not plain text containing the same word.
 
 ### Page references
 
-`[[Page Name]]` matches blocks that link to that page. Page identity is
-case-insensitive.
+`[[Page Name]]` matches blocks that link to the page by its name or an alias.
+You can use either name in the query. Page identity is case-insensitive.
 
 ```markdown
 {{query [[Project Knopo]]}}
@@ -76,17 +77,18 @@ particular block reference.
 
 ### Task state
 
-`TODO` and `DONE` match a task marker at the beginning of a block. The structured
-`task` form accepts one or both states:
+`TODO`, `DONE`, and `CANCELLED` match a task marker at the beginning of a block.
+The structured `task` form matches any of the listed states.
 
 ```markdown
 {{query TODO}}
-{{query (task TODO DONE)}}
+{{query CANCELLED}}
+{{query (task DONE CANCELLED)}}
 {{query (and #work (not DONE))}}
 ```
 
-`(not DONE)` includes both `TODO` blocks and blocks with no task marker. To ask
-for unfinished tasks specifically, use `TODO` rather than `(not DONE)`.
+`(not DONE)` includes open tasks, cancelled tasks, and blocks with no task marker.
+Use `TODO` to find open tasks.
 
 ### Properties
 
@@ -136,10 +138,11 @@ only properties:
              (property "status" "active"))}}
 ```
 
-Page properties remain separate from block properties. Page-level matching is
-available only when the whole expression consists of property filters combined
-with `and` or `or`. If an expression also contains a tag, page reference, task,
-or `not`, Knopo evaluates it only against blocks.
+Page-level matches can combine tag and property filters with `and` or `or`.
+For example, `{{query (and #work (property "status" "active"))}}` can find a
+page with both `tags:: work` and `status:: active` above its outline. Knopo
+tests each block against its own tags and properties. Expressions containing
+a page reference, task, or `not` return only blocks.
 
 ## Boolean operators
 
@@ -192,13 +195,14 @@ An informal grammar for the supported language is:
 
 ```text
 query       = expression { expression }       # adjacent expressions imply AND
-expression  = tag | page-ref | task | property | compound
+expression  = tag | page-ref | task-state | property | compound
 compound    = "(" (and | or) expression { expression } ")"
             | "(" not expression ")"
             | "(" tag string ")"
             | "(" page string ")"
-            | "(" task (TODO | DONE) { TODO | DONE } ")"
+            | "(" task task-state { task-state } ")"
             | "(" property string [string] ")"
+task-state  = TODO | DONE | CANCELLED
 ```
 
 Keywords such as `and`, `or`, `not`, `tag`, `page`, `task`, and `property` are
@@ -245,12 +249,12 @@ ordinary pages sort alphabetically, with blocks in document order. Results are
 capped at 50, with a footer when more matches exist.
 
 - Click a row to navigate to its source block.
-- Click a result's `TODO`/`DONE` checkbox to update the source block.
+- Click a result's checkbox to complete or reopen its source task.
+- Right-click a TODO result and choose **Cancel Task** to mark its source as `CANCELLED`.
 - The query's own host block is always excluded.
 - Results update when the graph index changes. A source block that no longer
   matches disappears on re-evaluation.
-- Results are read-only apart from task checkboxes; edit other content at the
-  source.
+- Edit the text of a result on its source page.
 
 A malformed or empty query is shown literally instead of executing. Knopo does
 not rewrite or discard it, so you can focus the block and repair the expression.

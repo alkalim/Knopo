@@ -55,18 +55,6 @@ import Foundation
         expectTrue(QueryParser.parse("bogusword") == nil)    // unknown bare word
         expectTrue(QueryParser.parse("(unknown #a)") == nil) // unknown head
     }
-
-    @Test func inlineParserRecognizesQuery() {
-        let nodes = InlineParser.parse("see {{query #work TODO}} here")
-        expectTrue(nodes.contains { if case .query = $0 { return true }; return false })
-    }
-
-    @Test func inlineMalformedQueryStaysLiteral() {
-        // `{{query}}` with nothing parseable round-trips as literal text.
-        let nodes = InlineParser.parse("{{query }}")
-        expectTrue(nodes.allSatisfy { if case .query = $0 { return false }; return true })
-        expectEqual(InlineParser.plainText(nodes), "{{query }}")
-    }
 }
 
 @Suite struct QueryRunTests {
@@ -180,6 +168,29 @@ import Foundation
         expectTrue(open.hits.first?.content.isEmpty == true)
         expectEqual(try run(store, "status:: closed").hits.map(\.content), ["first"]) // block prop → its owner
         expectEqual(try run(store, "status:: pending").total, 0)                      // neither
+    }
+
+    @Test func editedLogseqPagePropertiesStayPageScopedAfterSaving() throws {
+        let store = try makeGraph([
+            "Alpha": "status:: open\n# Heading\nstatus:: closed\n- body\n",
+        ])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        var doc = store.page(named: "Alpha")
+        expectTrue(doc.setPreambleProperty(at: 0, to: BlockProperty(key: "status", value: "pending")))
+        store.updatePage(doc)
+        try store.savePage(named: "Alpha")
+        expectEqual(try run(store, "status:: open").total, 0)
+        let pending = try run(store, "status:: pending")
+        expectEqual(pending.hits.map(\.pageDisplayName), ["Alpha"])
+        expectTrue(pending.hits.first?.content.isEmpty == true)
+        expectEqual(try run(store, "status:: closed").hits.map(\.content), ["# Heading"])
+        expectEqual(try String(contentsOf: store.fileURL(forPageNamed: "Alpha"), encoding: .utf8),
+                    "status:: pending\n# Heading\nstatus:: closed\n- body\n")
+        expectTrue(doc.setPreambleProperty(at: 0, to: nil))
+        store.updatePage(doc)
+        try store.savePage(named: "Alpha")
+        expectEqual(try run(store, "status:: pending").total, 0)
+        expectEqual(try run(store, "status:: closed").hits.map(\.content), ["# Heading"])
     }
 
     @Test func notAndOr() throws {

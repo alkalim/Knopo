@@ -76,6 +76,7 @@ import Foundation
             """))
         expectEqual(parsed.rows[0], ["`a | b`", "alternation"])
         expectEqual(parsed.rows[1], ["a | b", "a pipe"])
+        expectEqual(BlockKind.tableCells("| ``a ` | b`` | explanation |"), ["``a ` | b``", "explanation"])
     }
 
     /// Other escapes belong to the inline parser and must survive the split

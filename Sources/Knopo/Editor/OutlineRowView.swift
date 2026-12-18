@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import KnopoCore
 
 /// Per-row callbacks supplied by the outline controller (captured by block id,
@@ -15,10 +16,13 @@ struct OutlineRowCallbacks {
     var selectBlock: (_ extend: Bool, _ toggle: Bool) -> Void = { _, _ in }
     /// Renders a page's first ~10 blocks for the hover preview (SPEC §6.1).
     var pagePreview: (String) -> NSAttributedString? = { _ in nil }
+    /// The same for a `#tag`: its first ~10 blocks (SPEC §8.2).
+    var tagPreview: (String) -> NSAttributedString? = { _ in nil }
     /// Bullet drag: starts a block-move drag session (event, source view).
     var beginDrag: (NSEvent, NSView) -> Void = { _, _ in }
     /// Resizes the n-th image token in this block to the given display width.
     var resizeImage: (_ imageIndex: Int, _ width: CGFloat) -> Void = { _, _ in }
+    var animationsEnabled: () -> Bool = { true }
 }
 
 /// One outline row (SPEC §5.4): indentation by depth, fold triangle, bullet
@@ -32,16 +36,17 @@ final class OutlineRowCell: NSTableCellView {
     static var indentPerDepth: CGFloat { (22 * BlockRenderer.zoom).rounded() }
     /// Space before a block's text, holding the fold chevron and bullet. Scales
     /// with zoom so the bullet-to-text gap grows with the text size.
-    static var gutterWidth: CGFloat { (34 * BlockRenderer.zoom).rounded() }
+    static var gutterWidth: CGFloat {
+        OutlineMarkerLayout.gutterWidth(slot: 0)
+    }
     static let trailingPad: CGFloat = 6
     /// Row top/bottom padding — the gap *between* blocks. Scales with the
     /// text-density control (View menu); 2 at 100%. The swing around that default
     /// is amplified (slope 2.4 instead of 2) so block separation responds more
     /// strongly to the control than the raw multiplier would.
     static var verticalPadding: CGFloat { max(0, 2 + 2.4 * (BlockRenderer.density - 1)) }
-    /// Vertical text inset inside the content container — identical for the
-    /// rendered view and the shared editor so focusing a block never changes
-    /// its row height (bullets/lines must not shift).
+    /// Base text inset, shared with the editor. Rendered tables need extra
+    /// space for their rules and backgrounds.
     static let contentInsetV: CGFloat = 4
     static let minRowHeight: CGFloat = 24
 
@@ -53,15 +58,18 @@ final class OutlineRowCell: NSTableCellView {
     private let codeBackground = CodeBackgroundView(frame: .zero)
     private let embedBackground = EmbedBackgroundView(frame: .zero)
     private let colorBackground = ColorBoxView(frame: .zero)  // background-color:: box
+    // The selection stays still while the content slides.
+    var indentationAnimationViews: [NSView] { [foldButton, bullet, container] }
     private var blockColor: NSColor?
     private var depth = 0
+    private var markerGeometry: OutlineMarkerLayout.Geometry?
     private var isQuote = false
     private var isCode = false
     private var isEmbed = false
     /// First line's pinned height, so the bullet/fold center against it.
     private var firstLineHeight: CGFloat = 17
-    private var isSelectedBlock = false
-    private var previewPopover: NSPopover?
+    private(set) var isSelectedBlock = false
+    private(set) var previewPopover: NSPopover?
     /// The fold chevron only appears while the pointer is over the row (like
     /// Logseq) — otherwise it's visual noise. These track the two inputs.
     private var rowHasChildren = false
@@ -105,8 +113,8 @@ final class OutlineRowCell: NSTableCellView {
         renderedView.onFocusRequest = { [weak self] index in
             self?.callbacks.focusContent(index)
         }
-        renderedView.onHoverPageLink = { [weak self] name, rect in
-            self?.showPreview(forPage: name, near: rect)
+        renderedView.onHoverRef = { [weak self] ref, rect in
+            self?.showPreview(of: ref, near: rect)
         }
         renderedView.onHoverEnded = { [weak self] in self?.closePreview() }
         renderedView.onImageResize = { [weak self] index, width in
@@ -146,7 +154,7 @@ final class OutlineRowCell: NSTableCellView {
         self.blockColor = blockColor
         colorBackground.color = blockColor ?? .clear
         colorBackground.isHidden = blockColor == nil
-        if isSelectedBlock != selected { isSelectedBlock = selected; needsDisplay = true }
+        setBlockSelected(selected)
         renderedView.onSelectRequest = { [weak self] extend, toggle in
             self?.callbacks.selectBlock(extend, toggle)
         }
@@ -159,13 +167,34 @@ final class OutlineRowCell: NSTableCellView {
             hovering = bounds.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil))
         }
         updateFoldVisibility()
+        updateFoldState(collapsed: collapsed)
+        // An empty leaf block hides its bullet (nothing to zoom/fold/reference);
+        // the gutter space stays so text never shifts horizontally.
+        bullet.isHidden = isEmptyLeaf
+        needsLayout = true
+    }
+
+    func setBlockSelected(_ selected: Bool) {
+        guard isSelectedBlock != selected else { return }
+        isSelectedBlock = selected
+        needsDisplay = true
+    }
+
+    func updateFoldState(collapsed: Bool) {
         let symbol = collapsed ? "chevron.right" : "chevron.down"
         foldButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 8 * BlockRenderer.zoom, weight: .bold))
         foldButton.contentTintColor = .tertiaryLabelColor
         bullet.isCollapsed = collapsed
-        // An empty leaf block hides its bullet (nothing to zoom/fold/reference);
-        // the gutter space stays so text never shifts horizontally.
+    }
+
+    /// Indenting keeps the text and its editor in place. Only geometry changes.
+    func updateStructure(depth: Int, hasChildren: Bool, collapsed: Bool, isEmptyLeaf: Bool) {
+        self.depth = depth
+        rowHasChildren = hasChildren
+        closePreview()
+        updateFoldVisibility()
+        updateFoldState(collapsed: collapsed)
         bullet.isHidden = isEmptyLeaf
         needsLayout = true
     }
@@ -223,6 +252,12 @@ final class OutlineRowCell: NSTableCellView {
         if editor.superview !== container {
             editor.removeFromSuperview()
             container.addSubview(editor)
+            // Re-parenting stops the caret's blink, and a move is none of the
+            // things AppKit restarts it for (focus, text, selection). Newly
+            // inserted rows get their cell after the editor is already in one.
+            if editor.window?.firstResponder === editor {
+                editor.updateInsertionPointStateAndRestartTimer(true)
+            }
         }
         editor.frame = container.bounds
         editor.autoresizingMask = [.width, .height]
@@ -233,6 +268,25 @@ final class OutlineRowCell: NSTableCellView {
     /// without a full reconfigure.
     func setBulletHidden(_ hidden: Bool) {
         bullet.isHidden = hidden
+    }
+
+    func updateMarker(_ marker: OutlineNumbering.Marker?, geometry: OutlineMarkerLayout.Geometry,
+                      source: String) {
+        let height = BlockRenderer.lineHeight(forSource: source)
+        guard markerGeometry != geometry || bullet.label != marker?.label || firstLineHeight != height else { return }
+        markerGeometry = geometry
+        firstLineHeight = height
+        bullet.label = marker?.label
+        bullet.setAccessibilityElement(true)
+        bullet.setAccessibilityRole(.button)
+        if let marker {
+            bullet.setAccessibilityLabel(String(localized: "Item \(marker.label), zoom into block",
+                comment: "Accessible action for a numbered outline marker"))
+            bullet.isHidden = false
+        } else {
+            bullet.setAccessibilityLabel(L("Zoom into block"))
+        }
+        needsLayout = true
     }
 
     /// Nearest text position for a point in this cell's coordinates — the row's
@@ -267,19 +321,26 @@ final class OutlineRowCell: NSTableCellView {
         callbacks.focusContent(index)
     }
 
+    private var selectionIsActive: Bool {
+        guard let window, window.isKeyWindow,
+              let table = window.firstResponder as? OutlineTableView else { return false }
+        return isDescendant(of: table)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         if isSelectedBlock {
+            var rect = bounds.insetBy(dx: 3, dy: 1)
+            let color: NSColor
             if isEmbed {
-                // A block whose body is a generated region (embed/query results)
-                // would otherwise become a giant blue blob. Mark selection with a
-                // slim leading accent bar instead — the read-only results keep
-                // their own grey region.
-                NSColor.selectedContentBackgroundColor.setFill()
-                NSRect(x: 0, y: 0, width: 3, height: bounds.height).fill()
+                // Keep generated results on their own background.
+                rect.size.width = 3
+                color = selectionIsActive ? .selectedContentBackgroundColor : .secondaryLabelColor
             } else {
-                NSColor.selectedContentBackgroundColor.withAlphaComponent(0.25).setFill()
-                bounds.fill()
+                color = selectionIsActive ? .selectedContentBackgroundColor.withAlphaComponent(0.25)
+                    : .unemphasizedSelectedContentBackgroundColor
             }
+            color.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6).fill()
         }
         super.draw(dirtyRect)
     }
@@ -315,34 +376,60 @@ final class OutlineRowCell: NSTableCellView {
         updateFoldVisibility()
     }
 
-    /// Briefly washes the row in a warm highlight, then fades out — used to draw
-    /// the eye to a block just navigated to (from a query/backlink/tag result).
-    /// The overlay sits behind the text (which is on a clear background), so the
-    /// content stays readable through the wash.
-    func flash() {
+    /// Cancel the flash when the cell is reused so it cannot highlight a different block.
+    private var flashOverlay: NSView?
+    private var flashFade: DispatchWorkItem?
+
+    /// Whether a flash is on this cell right now.
+    var isFlashing: Bool { flashOverlay != nil }
+
+    func flash(animationsEnabled: (() -> Bool)? = nil) {
+        let animationsEnabled = animationsEnabled ?? callbacks.animationsEnabled
+        cancelFlash()
         let overlay = NSView(frame: bounds)
         overlay.wantsLayer = true
         overlay.layer?.backgroundColor = NSColor.systemYellow.withAlphaComponent(0.45).cgColor
         overlay.layer?.cornerRadius = 4
         overlay.autoresizingMask = [.width, .height]
         addSubview(overlay, positioned: .below, relativeTo: container)
+        flashOverlay = overlay
         // Hold at full briefly so the eye catches it, then fade out.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+        let fade = DispatchWorkItem { [weak self, weak overlay] in
+            guard let overlay, self?.flashOverlay === overlay else { return }
             NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 1.0
+                ctx.duration = animationsEnabled() ? 1.0 : 0
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
                 overlay.animator().alphaValue = 0
-            }, completionHandler: { overlay.removeFromSuperview() })
+            }, completionHandler: {
+                overlay.removeFromSuperview()
+                if self?.flashOverlay === overlay {
+                    self?.flashOverlay = nil
+                    self?.flashFade = nil
+                }
+            })
         }
+        flashFade = fade
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: fade)
+    }
+
+    /// Takes the flash off now — when the cell is handed a different row, or when a
+    /// later reveal flashes somewhere else.
+    func cancelFlash() {
+        flashFade?.cancel()
+        flashFade = nil
+        flashOverlay?.removeFromSuperview()
+        flashOverlay = nil
     }
 
     // MARK: - Layout (manual; matches the static height calculation)
 
     override func layout() {
         super.layout()
-        let indent = CGFloat(depth) * Self.indentPerDepth
+        let indent = markerGeometry?.gutterOrigin ?? CGFloat(depth) * Self.indentPerDepth
+        let gutter = markerGeometry?.gutterWidth ?? Self.gutterWidth
         // Center the bullet/fold on the first line's vertical midpoint.
-        let firstLineCenter = Self.verticalPadding + Self.contentInsetV + firstLineHeight / 2
+        let inset = renderedView.isHidden ? Self.contentInsetV : renderedView.textContainerInset.height
+        let firstLineCenter = Self.verticalPadding + inset + firstLineHeight / 2
         // Fold chevron and bullet sit in the gutter with offsets scaled by zoom,
         // so the whole gutter — and the bullet-to-text gap — grows with the text.
         let z = BlockRenderer.zoom
@@ -350,12 +437,20 @@ final class OutlineRowCell: NSTableCellView {
         foldButton.frame = NSRect(
             x: indent + (7 * z).rounded() - foldSize / 2, y: firstLineCenter - foldSize / 2,
             width: foldSize, height: foldSize)
-        let bulletBox = BulletView.dotDiameter() + 8
-        bullet.frame = NSRect(
-            x: indent + (22 * z).rounded() - bulletBox / 2, y: firstLineCenter - bulletBox / 2,
-            width: bulletBox, height: bulletBox)
+        if bullet.label != nil {
+            let font = OutlineMarkerLayout.font
+            let height = ceil(font.ascender - font.descender)
+            bullet.frame = NSRect(x: indent + (14 * z).rounded(), y: 0,
+                                  width: gutter - (14 * z).rounded() - OutlineMarkerLayout.gap, height: height)
+        } else {
+            let bulletBox = BulletView.dotDiameter() + 8
+            bullet.frame = NSRect(
+                x: indent + gutter - OutlineMarkerLayout.gap - OutlineMarkerLayout.bulletCenterOffset - bulletBox / 2,
+                y: firstLineCenter - bulletBox / 2,
+                width: bulletBox, height: bulletBox)
+        }
         bullet.needsDisplay = true
-        let contentX = indent + Self.gutterWidth
+        let contentX = indent + gutter
         container.frame = NSRect(
             x: contentX,
             y: Self.verticalPadding,
@@ -376,6 +471,12 @@ final class OutlineRowCell: NSTableCellView {
         )
         codeBackground.frame = boxFrame
         colorBackground.frame = boxFrame
+        if blockColor != nil, !renderedView.isHidden,
+           let grid = renderedView.tableGridRect() {
+            // Leave room for the rounded fill beyond all four grid corners.
+            let padded = container.convert(grid, from: renderedView).insetBy(dx: -2, dy: -2)
+            colorBackground.frame = boxFrame.union(padded)
+        }
         // The embed background hugs only the transcluded line fragments (so a
         // block mixing its own text with an embed greys just the embed), full
         // content width, with a couple px of vertical breathing room.
@@ -390,6 +491,22 @@ final class OutlineRowCell: NSTableCellView {
         } else {
             embedBackground.isHidden = true
         }
+        if bullet.label != nil {
+            bullet.frame.origin.y = firstBodyBaseline(fallback: Self.verticalPadding + inset
+                + BlockRenderer.firstBaselineOffset()) - OutlineMarkerLayout.font.ascender
+        }
+    }
+
+    private func firstBodyBaseline(fallback: CGFloat) -> CGFloat {
+        let text: NSTextView? = renderedView.isHidden
+            ? container.subviews.compactMap { $0 as? BlockEditorTextView }.first : renderedView
+        guard let text, let layout = text.textLayoutManager else { return fallback }
+        layout.ensureLayout(for: NSTextRange(location: layout.documentRange.location))
+        guard let fragment = layout.textLayoutFragment(for: layout.documentRange.location),
+              let line = fragment.textLineFragments.first else { return fallback }
+        let y = text.textContainerOrigin.y + fragment.layoutFragmentFrame.minY
+            + line.typographicBounds.minY + line.glyphOrigin.y
+        return convert(NSPoint(x: 0, y: y), from: text).y
     }
 
     /// Content width available at a given depth — the controller measures row
@@ -398,39 +515,72 @@ final class OutlineRowCell: NSTableCellView {
         max(40, rowWidth - CGFloat(depth) * indentPerDepth - gutterWidth - trailingPad)
     }
 
-    /// Twin of `renderedView` used for height measurement with the same
-    /// TextKit 2 layout the row actually draws with (`boundingRect`
-    /// under-measures and made rows shift when focus moved).
-    private static let measuringView = RenderedTextView.create()
+    /// Use the same TextKit 2 engine as the row without an NSTextView's
+    /// selection, display, and view-layout work for every measurement.
+    private static let measuringContent = NSTextContentStorage()
+    private static let measuringLayout: NSTextLayoutManager = {
+        let layout = NSTextLayoutManager()
+        let container = NSTextContainer(size: .zero)
+        container.lineFragmentPadding = 0
+        layout.textContainer = container
+        measuringContent.textStorage = NSTextStorage()
+        measuringContent.addTextLayoutManager(layout)
+        return layout
+    }()
 
     static func height(for attributed: NSAttributedString, contentWidth: CGFloat) -> CGFloat {
-        let view = measuringView
-        view.frame = NSRect(x: 0, y: 0, width: contentWidth, height: 10)
-        view.textContainer?.size = NSSize(width: contentWidth, height: .greatestFiniteMagnitude)
+        let text: NSAttributedString
         if attributed.length > 0 {
-            view.textStorage?.setAttributedString(attributed)
+            text = attributed
         } else {
-            // Empty block: measure a single space at the base line height —
-            // same as the focused editor reports — so an empty row is exactly
-            // as tall as a one-line row and doesn't jump when focused (§5.4).
             let space = NSMutableAttributedString(
-                string: " ",
-                attributes: [.font: NSFont.systemFont(ofSize: BlockRenderer.baseFontSize)]
-            )
+                string: " ", attributes: [.font: NSFont.systemFont(ofSize: BlockRenderer.baseFontSize)])
             BlockRenderer.pinLineHeight(space, BlockRenderer.lineHeight(forSource: ""))
-            view.textStorage?.setAttributedString(space)
+            text = space
         }
-        guard let layoutManager = view.textLayoutManager else { return minRowHeight }
-        layoutManager.ensureLayout(for: layoutManager.documentRange)
-        let textHeight = ceil(layoutManager.usageBoundsForTextContainer.height)
-        return max(minRowHeight, textHeight + contentInsetV * 2 + verticalPadding * 2)
+        return max(minRowHeight, textHeight(for: text, contentWidth: contentWidth)
+                   + contentInset(for: text) * 2 + verticalPadding * 2)
+    }
+
+    /// Measure without changing a text view or contacting its input method.
+    static func textHeight(for text: NSAttributedString, contentWidth: CGFloat) -> CGFloat {
+        let layout = measuringLayout
+        layout.textContainer?.size = NSSize(width: contentWidth, height: .greatestFiniteMagnitude)
+        measuringContent.textStorage?.setAttributedString(text)
+        layout.ensureLayout(for: layout.documentRange)
+        return ceil(layout.usageBoundsForTextContainer.height)
+    }
+
+    /// Leave room for table rules and backgrounds in both measured and displayed rows.
+    static func contentInset(for text: NSAttributedString) -> CGFloat {
+        var inset = contentInsetV
+        text.enumerateAttribute(BlockRenderer.tableKey, in: NSRange(location: 0, length: text.length)) { value, _, stop in
+            if value != nil {
+                inset = max(contentInsetV, BlockRenderer.tableRowPad + 3)
+                stop.pointee = true
+            }
+        }
+        return inset
     }
 
     // MARK: - Hover preview (SPEC §6.1)
 
-    private func showPreview(forPage name: String, near rect: NSRect) {
+    private func showPreview(of ref: RenderedTextView.HoverRef, near rect: NSRect) {
         closePreview()
-        guard let content = callbacks.pagePreview(name) else { return }
+        let content: NSAttributedString?
+        switch ref {
+        case .page(let name): content = callbacks.pagePreview(name)
+        case .tag(let tag): content = callbacks.tagPreview(tag)
+        }
+        guard let content else { return }
+        // A page with nothing in it previews as one chip. Give that a small
+        // popover with the chip centred.
+        if content.length == 1,
+           let chip = (content.attribute(.attachment, at: 0, effectiveRange: nil)
+               as? NSTextAttachment)?.image {
+            showChipPreview(chip, near: rect)
+            return
+        }
         let width: CGFloat = 360
         let measured = content.boundingRect(
             with: NSSize(width: width - 24, height: .greatestFiniteMagnitude),
@@ -453,7 +603,11 @@ final class OutlineRowCell: NSTableCellView {
         let controller = NSViewController()
         controller.view = scroll
         let popover = NSPopover()
-        popover.behavior = .transient
+        popover.animates = callbacks.animationsEnabled()
+        // Not `.transient`: that closes on the next click and swallows it, so
+        // the link you are hovering never gets clicked. This one is closed by
+        // the hover ending, or by the click, which then lands.
+        popover.behavior = .applicationDefined
         popover.contentViewController = controller
         popover.contentSize = NSSize(width: width, height: height)
         let anchor = rect.isEmpty
@@ -463,7 +617,32 @@ final class OutlineRowCell: NSTableCellView {
         previewPopover = popover
     }
 
+    private func showChipPreview(_ chip: NSImage, near rect: NSRect) {
+        let margin = NSSize(width: 20, height: 12)
+        let box = NSSize(width: chip.size.width + margin.width * 2,
+                         height: chip.size.height + margin.height * 2)
+        let view = NSView(frame: NSRect(origin: .zero, size: box))
+        let imageView = NSImageView(image: chip)
+        imageView.frame = NSRect(x: margin.width, y: margin.height,
+                                 width: chip.size.width, height: chip.size.height)
+        imageView.autoresizingMask = [.minXMargin, .maxXMargin, .minYMargin, .maxYMargin]
+        view.addSubview(imageView)
+        let controller = NSViewController()
+        controller.view = view
+        let popover = NSPopover()
+        popover.animates = callbacks.animationsEnabled()
+        popover.behavior = .applicationDefined
+        popover.contentViewController = controller
+        popover.contentSize = box
+        let anchor = rect.isEmpty
+            ? NSRect(x: 0, y: 0, width: max(renderedView.bounds.width, 1), height: 4)
+            : rect
+        popover.show(relativeTo: anchor, of: renderedView, preferredEdge: .maxY)
+        previewPopover = popover
+    }
+
     private func closePreview() {
+        previewPopover?.animates = callbacks.animationsEnabled()
         previewPopover?.close()
         previewPopover = nil
     }
@@ -479,23 +658,35 @@ extension NSAttributedString.Key {
     /// box behind just those line fragments — not the host block's own text or
     /// the whole cell (SPEC §7.6).
     static let embedRegion = NSAttributedString.Key("knopoEmbedRegion")
+    static let queryResultBlockID = NSAttributedString.Key("knopoQueryResultBlockID")
 }
 
 final class RenderedTextView: NSTextView {
+    var allowsTextSelection = false
 
     var onLinkClick: (URL, Bool) -> Void = { _, _ in }
     var onFocusRequest: (Int) -> Void = { _ in }
     /// Shift/Cmd+click → node selection (extend / toggle), not editing.
     var onSelectRequest: (_ extend: Bool, _ toggle: Bool) -> Void = { _, _ in }
-    var onHoverPageLink: (String, NSRect) -> Void = { _, _ in }
+    var onHoverRef: (HoverRef, NSRect) -> Void = { _, _ in }
     var onHoverEnded: () -> Void = {}
+    var hoverHint: String?
+    /// What the pointer is resting on: both get a preview.
+    enum HoverRef: Equatable {
+        case page(String)
+        case tag(String)
+    }
+    /// How long a link is hovered before its preview opens. Long enough that a
+    /// pause on the way to clicking it opens nothing.
+    static let hoverPreviewDelay: TimeInterval = 0.7
     var onImageResize: (_ imageIndex: Int, _ width: CGFloat) -> Void = { _, _ in }
-    /// Right-click shows the block context menu (Copy as Markdown, etc.), not the
-    /// stock text-view menu — whose Copy would serialize the *rendered* attributed
-    /// string (image/checkbox attachments as `U+FFFC`, `↗` on links, display-title
-    /// refs). Handled here (no `super`) so the view also never steals first
-    /// responder, which would then route a following Cmd+C to that same junk copy.
-    var onContextMenu: (NSEvent) -> Void = { _ in }
+    /// Off in read-only lists: no handle, no hover bar, no resize cursor.
+    var allowsImageResize = true {
+        didSet { window?.invalidateCursorRects(for: self) }
+    }
+    /// Block menus copy Markdown instead of rendered attachments and link labels.
+    /// Without a callback, forward context clicks to the enclosing view's menu.
+    var onContextMenu: ((NSEvent) -> Void)?
 
     private var hoverWork: DispatchWorkItem?
     private var hoverRange: NSRange?
@@ -515,7 +706,7 @@ final class RenderedTextView: NSTextView {
         view.isEditable = false
         view.isSelectable = true
         view.drawsBackground = false
-        // Matches the shared editor's inset so focusing doesn't shift rows.
+        // Ordinary text matches the editor. Tables add space when content changes.
         view.textContainerInset = NSSize(width: 0, height: OutlineRowCell.contentInsetV)
         view.textContainer?.lineFragmentPadding = 0
         view.textContainer?.widthTracksTextView = true
@@ -523,6 +714,9 @@ final class RenderedTextView: NSTextView {
         view.isVerticallyResizable = false
         view.autoresizingMask = [.width, .height]
         view.linkTextAttributes = [.cursor: NSCursor.pointingHand]
+        // `knopo://page/…` as a tooltip helps nobody. `mouseMoved` supplies
+        // one for external links instead.
+        view.displaysLinkToolTips = false
         view.delegate = view
         view.resizeOverlay.frame = view.bounds
         view.resizeOverlay.autoresizingMask = [.width, .height]
@@ -555,44 +749,101 @@ final class RenderedTextView: NSTextView {
 
     /// The grid and header band of a rendered table (SPEC §5.2). TextKit 2 has
     /// no `NSTextTable`, so `BlockRenderer` lays the cells out on tab stops and
-    /// hands us the column geometry; the rules are ours to draw. A table starts
-    /// the block and each of its rows is its own paragraph, so the first
-    /// `rowCount` layout fragments are the rows — anything after them (the
-    /// block's visible `key:: value` property lines) gets no rules.
+    /// hands us the column geometry; the rules are ours to draw. Each table run
+    /// records its row count. This also supports tables inside generated embed
+    /// regions, where a table can start after a bullet and another block.
     private func drawTableGrid() {
-        guard let storage = textStorage, storage.length > 0,
-              let geometry = storage.attribute(BlockRenderer.tableKey, at: 0, effectiveRange: nil)
-                as? BlockRenderer.TableGeometry,
-              geometry.columnEdges.count >= 2, geometry.rowCount > 0,
-              let tlm = textLayoutManager else { return }
-        let edges = geometry.columnEdges
-        tlm.ensureLayout(for: tlm.documentRange)
-        var rows: [CGRect] = []
-        tlm.enumerateTextLayoutFragments(from: nil, options: []) { fragment in
-            rows.append(fragment.layoutFragmentFrame)
-            return rows.count < geometry.rowCount
+        for table in tableLayouts() {
+            drawTableGrid(table)
         }
-        guard let first = rows.first, let last = rows.last else { return }
+    }
+
+    private struct TableLayout {
+        let range: NSRange
+        let geometry: BlockRenderer.TableGeometry
+        let rows: [CGRect]
+        /// Includes the one-point rules at the bottom and right edges.
+        let bounds: CGRect
+    }
+
+    /// Bounds of all drawn table rules, including their outer padding.
+    func tableGridRect() -> NSRect? {
+        let bounds = tableGridRects().reduce(NSRect.null) { $0.union($1) }
+        return bounds.isNull ? nil : bounds
+    }
+
+    /// Each table's drawn bounds, in document order.
+    func tableGridRects() -> [NSRect] {
+        tableLayouts().map(\.bounds)
+    }
+
+    /// Shared by grid drawing and backgrounds so their bounds agree.
+    private func tableLayouts() -> [TableLayout] {
+        guard let storage = textStorage, storage.length > 0,
+              let tlm = textLayoutManager else { return [] }
+        var tables: [(NSRange, BlockRenderer.TableGeometry)] = []
+        storage.enumerateAttribute(
+            BlockRenderer.tableKey,
+            in: NSRange(location: 0, length: storage.length)
+        ) { value, range, _ in
+            guard let geometry = value as? BlockRenderer.TableGeometry,
+                  geometry.columnEdges.count >= 2, geometry.rowCount > 0 else { return }
+            tables.append((range, geometry))
+        }
+        guard !tables.isEmpty else { return [] }
+        tlm.ensureLayout(for: tlm.documentRange)
+        var fragments: [(range: NSRange, band: CGRect)] = []
+        tlm.enumerateTextLayoutFragments(from: nil, options: []) { fragment in
+            guard let manager = tlm.textContentManager else { return false }
+            let start = manager.offset(from: manager.documentRange.location,
+                                       to: fragment.rangeInElement.location)
+            let length = manager.offset(from: fragment.rangeInElement.location,
+                                        to: fragment.rangeInElement.endLocation)
+            let band = fragment.textLineFragments.reduce(CGRect.null) {
+                $0.union($1.typographicBounds)
+            }.offsetBy(dx: fragment.layoutFragmentFrame.minX,
+                       dy: fragment.layoutFragmentFrame.minY)
+            fragments.append((NSRange(location: start, length: length), band))
+            return true
+        }
         let origin = textContainerOrigin
-        // A row's breathing room is paragraph spacing, and TextKit drops the
-        // leading spacing of the first paragraph and the trailing spacing of the
-        // last — so the outer rules are pushed out by that much themselves,
-        // keeping the gap around the text even on all four sides. The room comes
-        // from the container's own vertical inset, so nothing is clipped.
-        let outerPad = BlockRenderer.tableRowPad
-        let top = first.minY + origin.y - outerPad
-        let bottom = last.maxY + origin.y + outerPad
-        let left = edges[0] + origin.x
-        let right = edges[edges.count - 1] + origin.x
+        var layouts: [TableLayout] = []
+        for (range, geometry) in tables {
+            let rows = Array(fragments.filter {
+                NSIntersectionRange($0.range, range).length > 0
+            }.prefix(geometry.rowCount).map(\.band))
+            guard rows.count == geometry.rowCount,
+                  let first = rows.first, let last = rows.last else { continue }
+            let edges = geometry.columnEdges
+            // Line bounds exclude paragraph spacing, even in the middle of an embed.
+            let pad = BlockRenderer.tableRowPad
+            let bounds = CGRect(
+                x: edges[0] + origin.x, y: first.minY + origin.y - pad,
+                width: edges[edges.count - 1] - edges[0] + 1,
+                height: last.maxY - first.minY + pad * 2 + 1)
+            layouts.append(TableLayout(range: range, geometry: geometry,
+                                       rows: rows, bounds: bounds))
+        }
+        return layouts
+    }
+
+    private func drawTableGrid(_ table: TableLayout) {
+        let edges = table.geometry.columnEdges
+        let rows = table.rows
+        let first = rows[0]
+        let origin = textContainerOrigin
+        let top = table.bounds.minY
+        let bottom = table.bounds.maxY - 1
+        let left = table.bounds.minX
+        let right = table.bounds.maxX - 1
 
         BlockRenderer.tableHeaderFill.setFill()
         NSRect(x: left, y: top, width: right - left,
-               height: first.maxY + origin.y - top).fill()
+               height: first.maxY + origin.y + BlockRenderer.tableRowPad - top).fill()
 
         NSColor.separatorColor.setFill()
-        // A rule above the first row, below each row, and the bottom border.
         var horizontals = [top]
-        horizontals += rows.dropLast().map { $0.maxY + origin.y }
+        horizontals += rows.dropLast().map { $0.maxY + origin.y + BlockRenderer.tableRowPad }
         horizontals.append(bottom)
         for y in horizontals {
             NSRect(x: left, y: y, width: right - left, height: 1).fill()
@@ -632,15 +883,9 @@ final class RenderedTextView: NSTextView {
             guard let start = tcs.location(tcs.documentRange.location, offsetBy: range.location),
                   let end = tcs.location(start, offsetBy: range.length),
                   let textRange = NSTextRange(location: start, end: end) else { continue }
-            // `.standard` segments hug their own line's glyphs, so a wrapped run
-            // hugs the text on every line (no fill to the trailing margin) and
-            // each line stays vertically aligned. But one line can yield several
-            // segments (the mono code and the proportional padding split at the
-            // font boundary); merge each line's into one rect before filling, or
-            // the translucent fill would darken where overlapping pills seam.
-            // Track whether each line carries any non-whitespace: a wrap can
-            // strand a run's leading/trailing padding space alone on a line
-            // (even the tall image line), and that line shouldn't get a pill.
+            // TextKit can split one line at a font change, such as the padding beside inline code.
+            // Merge the segments before drawing so translucent fills don't darken where they overlap.
+            // Skip lines that contain only wrapped padding.
             var lines: [(rect: CGRect, content: Bool)] = []
             tlm.enumerateTextSegments(in: textRange, type: .standard, options: []) { segRange, frame, _, _ in
                 guard frame.width > 0 else { return true }
@@ -660,13 +905,8 @@ final class RenderedTextView: NSTextView {
             }
             for line in lines where line.content {
                 let rect = line.rect
-                // A `.standard` segment is the full line-fragment height. Only a
-                // line made tall by something like a big inline image exceeds a
-                // normal fragment (line height + inter-line spacing); there,
-                // clamp the pill to the run's own line height and anchor it to
-                // the baseline band (bottom), where the text sits. Every normal
-                // line — including wrapped and high-spacing ones — is left
-                // exactly as it was, so this can't shift existing pills.
+                // An inline image can increase the line fragment height. On tall lines, keep the pill
+                // at the text baseline and limit it to the run's line height.
                 let hugged: CGRect
                 if rect.height > lineHeight + spacing + 2 {
                     hugged = CGRect(x: rect.minX, y: rect.maxY - lineHeight,
@@ -707,6 +947,13 @@ final class RenderedTextView: NSTextView {
     // MARK: Clicks
 
     override func mouseDown(with event: NSEvent) {
+        // Take the preview down first. The click then does its own job.
+        cancelHover()
+        onHoverEnded()
+        if event.modifierFlags.contains(.control) {
+            rightMouseDown(with: event)
+            return
+        }
         let point = convert(event.locationInWindow, from: nil)
         let imageHit = imageHandle(at: point)
         if let image = imageHit {
@@ -722,6 +969,10 @@ final class RenderedTextView: NSTextView {
             onLinkClick(url, wantsSidebar)
             return
         }
+        if allowsTextSelection {
+            super.mouseDown(with: event)
+            return
+        }
         // On non-link text, Shift/Cmd+click is node selection, not editing.
         if wantsSidebar {
             onSelectRequest(flags.contains(.shift), flags.contains(.command))
@@ -733,7 +984,9 @@ final class RenderedTextView: NSTextView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        onContextMenu(event) // block menu; deliberately no super (see onContextMenu)
+        if allowsTextSelection { super.rightMouseDown(with: event); return }
+        if let onContextMenu { onContextMenu(event) }
+        else { nextResponder?.rightMouseDown(with: event) }
     }
 
     /// Insertion index for a point that may lie outside the text — a click in the
@@ -749,11 +1002,34 @@ final class RenderedTextView: NSTextView {
     }
 
     private func imageHandle(at point: NSPoint) -> (index: Int, frame: NSRect)? {
-        imageHit(at: point) { imageHandleRect(for: $0).contains(point) }
+        guard allowsImageResize else { return nil }
+        return imageHit(at: point) { imageHandleRect(for: $0).contains(point) }
     }
 
     private func image(at point: NSPoint) -> (index: Int, frame: NSRect)? {
         imageHit(at: point) { $0.contains(point) }
+    }
+
+    /// The file of the image under `point`, for the context menu. Unlike resizing,
+    /// this includes images inside an embed.
+    func imageFile(at point: NSPoint) -> URL? {
+        guard let storage = textStorage, storage.length > 0 else { return nil }
+        var found: URL?
+        storage.enumerateAttribute(
+            BlockRenderer.imageFileKey,
+            in: NSRange(location: 0, length: storage.length)
+        ) { value, range, stop in
+            guard let url = value as? URL else { return }
+            // Adjacent images of the same file share one run, so check each
+            // attachment in it, not just the first.
+            for index in range.location..<NSMaxRange(range) {
+                guard let frame = imageFrame(at: index), frame.contains(point) else { continue }
+                found = url
+                stop.pointee = true
+                return
+            }
+        }
+        return found
     }
 
     /// Finds attachments by their rendered frames instead of asking TextKit for
@@ -863,14 +1139,25 @@ final class RenderedTextView: NSTextView {
     }
 
     func renderedContentDidChange() {
+        updateContentInsets()
         hoverImageIndex = nil
         updateResizeOverlay(hoverFrame: nil, preview: nil)
         window?.invalidateCursorRects(for: self)
     }
 
+    /// Reserve space for table rules and rounded backgrounds inside the row.
+    /// Plain text and the raw-source editor keep their usual inset.
+    func updateContentInsets() {
+        let inset = textStorage.map { OutlineRowCell.contentInset(for: $0) }
+            ?? OutlineRowCell.contentInsetV
+        if textContainerInset.height != inset {
+            textContainerInset = NSSize(width: 0, height: inset)
+        }
+    }
+
     override func resetCursorRects() {
         super.resetCursorRects()
-        guard let storage = textStorage, storage.length > 0 else { return }
+        guard allowsImageResize, let storage = textStorage, storage.length > 0 else { return }
         storage.enumerateAttribute(
             BlockRenderer.imageIndexKey,
             in: NSRange(location: 0, length: storage.length)
@@ -916,34 +1203,50 @@ final class RenderedTextView: NSTextView {
         }
     }
 
-    private func linkValue(at point: NSPoint) -> URL? {
+    /// The character the point lands on, or nil for empty space.
+    /// `characterIndexForInsertion` snaps to the nearest position instead, which
+    /// past the end of a line is a neighbouring row's link.
+    ///
+    /// Check the *line* fragment, not the layout fragment. A wrapped link is one
+    /// fragment as wide as its longest line, so the short last line's empty gap
+    /// would map to the link.
+    func characterIndex(hitting point: NSPoint) -> Int? {
         guard let storage = textStorage, storage.length > 0 else { return nil }
-        // A click in the empty space past a line's text isn't a link (it falls
-        // through to focusing the block); only a hit on actual glyphs counts.
-        // Check the specific *line* fragment, not the whole layout fragment: a
-        // wrapped link is one multi-line fragment whose width is the long first
-        // line's, so the short trailing line's empty gap would otherwise map to
-        // the link.
         let container = NSPoint(x: point.x - textContainerInset.width,
                                 y: point.y - textContainerInset.height)
         if let lm = textLayoutManager, let frag = lm.textLayoutFragment(for: container) {
             let origin = frag.layoutFragmentFrame.origin
+            var onALine = false
             var pastLineText = container.x > frag.layoutFragmentFrame.maxX
             for line in frag.textLineFragments {
                 let bounds = line.typographicBounds.offsetBy(dx: origin.x, dy: origin.y)
                 if container.y >= bounds.minY, container.y < bounds.maxY {
+                    onALine = true
                     pastLineText = container.x > bounds.maxX
                     break
                 }
             }
-            if pastLineText { return nil }
+            if !onALine || pastLineText { return nil }
         }
         let index = min(characterIndexForInsertion(at: point), storage.length - 1)
-        guard index >= 0 else { return nil }
-        let value = storage.attribute(.link, at: index, effectiveRange: nil)
-        if let url = value as? URL { return url }
-        if let string = value as? String { return URL(string: string) }
-        return nil
+        return index >= 0 ? index : nil
+    }
+
+    func queryResultBlockID(at point: NSPoint) -> UUID? {
+        guard let storage = textStorage, let index = characterIndex(hitting: point),
+              let rowID = storage.attribute(.queryResultBlockID, at: index, effectiveRange: nil) as? UUID
+        else { return nil }
+        if let link = linkURL(storage.attribute(.link, at: index, effectiveRange: nil)),
+           let taskID = KnopoURL.checkboxBlockID(from: link) {
+            return taskID
+        }
+        return rowID
+    }
+
+    private func linkValue(at point: NSPoint) -> URL? {
+        guard let storage = textStorage, let index = characterIndex(hitting: point)
+        else { return nil }
+        return linkURL(storage.attribute(.link, at: index, effectiveRange: nil))
     }
 
     private func linkURL(_ value: Any?) -> URL? {
@@ -953,7 +1256,7 @@ final class RenderedTextView: NSTextView {
     }
 
     /// Bounding rect (in this view's coordinates) of all text carrying
-    /// `.embedRegion`, so the row can grey-box only the transcluded lines.
+    /// `.embedRegion`, including the outer rules of any embedded tables.
     /// Returns nil when there is no embed.
     func embedRegionRect() -> NSRect? {
         guard let storage = textStorage, storage.length > 0,
@@ -973,6 +1276,11 @@ final class RenderedTextView: NSTextView {
                 union = union.isNull ? r : union.union(r)
                 return true
             }
+        }
+        for table in tableLayouts() {
+            guard storage.attribute(.embedRegion, at: table.range.location,
+                                    effectiveRange: nil) as? Bool == true else { continue }
+            union = union.isNull ? table.bounds : union.union(table.bounds)
         }
         return union.isNull ? nil : union
     }
@@ -996,7 +1304,13 @@ final class RenderedTextView: NSTextView {
         super.mouseMoved(with: event)
         let point = convert(event.locationInWindow, from: nil)
         let handle = imageHandle(at: point)
-        let hoveredImage = handle ?? image(at: point)
+        let hoveredImage = allowsImageResize ? handle ?? image(at: point) : nil
+        let link = linkValue(at: point)
+        if let hoverHint, link == nil, handle == nil, image(at: point) == nil {
+            HoverHint.shared.schedule(hoverHint, for: self)
+        } else {
+            HoverHint.shared.dismiss(for: self)
+        }
         if hoverImageIndex != hoveredImage?.index {
             hoverImageIndex = hoveredImage?.index
             updateResizeOverlay(hoverFrame: hoveredImage?.frame, preview: nil)
@@ -1013,9 +1327,11 @@ final class RenderedTextView: NSTextView {
             onHoverEnded()
             return
         }
-        if linkValue(at: point) != nil { NSCursor.pointingHand.set() }
-        else { NSCursor.arrow.set() }
-        guard let (name, range) = pageLink(at: point) else {
+        if link != nil { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
+        // External links keep the URL tooltip AppKit would have shown.
+        // `knopo://` ones get none.
+        toolTip = link.flatMap { $0.scheme == "knopo" ? nil : $0.absoluteString }
+        guard let (ref, range) = hoverRef(at: point) else {
             cancelHover()
             onHoverEnded()
             return
@@ -1027,14 +1343,16 @@ final class RenderedTextView: NSTextView {
             guard let self, let window = self.window else { return }
             let screenRect = self.firstRect(forCharacterRange: range, actualRange: nil)
             let local = self.convert(window.convertFromScreen(screenRect), from: nil)
-            self.onHoverPageLink(name, local)
+            self.onHoverRef(ref, local)
         }
         hoverWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.hoverPreviewDelay, execute: work)
     }
 
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
+        HoverHint.shared.dismiss(for: self)
+        toolTip = nil
         hoverImageIndex = nil
         updateResizeOverlay(hoverFrame: nil, preview: nil)
         NSCursor.arrow.set()
@@ -1048,20 +1366,20 @@ final class RenderedTextView: NSTextView {
         hoverRange = nil
     }
 
-    private func pageLink(at point: NSPoint) -> (name: String, range: NSRange)? {
-        guard let storage = textStorage, storage.length > 0 else { return nil }
-        let index = characterIndexForInsertion(at: point)
-        guard index >= 0, index < storage.length else { return nil }
-        // No hover preview inside a generated region (query results / embeds):
-        // those rows are themselves page links, and a transient popover over
-        // them swallows the next click, making result rows feel unclickable.
-        if storage.attribute(.embedRegion, at: index, effectiveRange: nil) != nil { return nil }
+    func hoverRef(at point: NSPoint) -> (ref: HoverRef, range: NSRange)? {
+        guard let storage = textStorage, let index = characterIndex(hitting: point),
+              index < storage.length else { return nil }
         var range = NSRange(location: 0, length: 0)
         guard let url = storage.attribute(.link, at: index, effectiveRange: &range) as? URL,
-              url.scheme == "knopo", url.host == "page" else { return nil }
-        let name = url.lastPathComponent.removingPercentEncoding ?? url.lastPathComponent
-        guard !name.isEmpty else { return nil }
-        return (name, range)
+              url.scheme == "knopo" else { return nil }
+        // A result row is one link to its source block, laid over the row's
+        // content. A block link is not a page reference, so it previews
+        // nothing: the page it lives on is not what the pointer is on.
+        switch KnopoURL.decode(url) {
+        case .page(let name, nil) where !name.isEmpty: return (.page(name), range)
+        case .tag(let tag) where !tag.isEmpty: return (.tag(tag), range)
+        default: return nil
+        }
     }
 }
 
@@ -1137,6 +1455,8 @@ final class EmbedBackgroundView: NSView {
 /// the block menu. Collapsed blocks draw a halo.
 final class BulletView: NSView {
 
+    var label: String? { didSet { needsDisplay = true } }
+
     var isCollapsed = false {
         didSet { needsDisplay = true }
     }
@@ -1154,6 +1474,23 @@ final class BulletView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        if let label {
+            if isCollapsed {
+                NSColor.secondaryLabelColor.withAlphaComponent(0.16).setFill()
+                NSBezierPath(roundedRect: bounds.insetBy(dx: -2, dy: 0), xRadius: 3, yRadius: 3).fill()
+            }
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: OutlineMarkerLayout.font, .foregroundColor: NSColor.secondaryLabelColor]
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: label, attributes: attributes))
+            guard let context = NSGraphicsContext.current?.cgContext else { return }
+            context.saveGState()
+            context.textMatrix = .identity
+            context.textPosition = CGPoint(x: bounds.maxX - CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)),
+                                           y: bounds.height - OutlineMarkerLayout.font.ascender)
+            CTLineDraw(line, context)
+            context.restoreGState()
+            return
+        }
         let d = Self.dotDiameter()
         if isCollapsed {
             let halo = d + 6
@@ -1197,6 +1534,11 @@ final class BulletView: NSView {
 
     override func rightMouseDown(with event: NSEvent) {
         onContextMenu(event)
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        onClick()
+        return true
     }
 
     override func resetCursorRects() {

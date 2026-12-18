@@ -3,9 +3,7 @@ import KnopoCore
 
 /// Left sidebar: Journal (home), Favourites, Recents, Tags, All Pages (SPEC §12).
 ///
-/// Selection is drawn as the unemphasized rounded pill first-party sidebars
-/// use (grey background, accent label) and is tracked per row — selecting a
-/// page in Favourites does not also highlight it in Recents.
+/// Selecting a page in Favourites does not also highlight it in Recents.
 struct Sidebar: View {
     @EnvironmentObject var app: AppState
     @EnvironmentObject var nav: Navigator
@@ -15,6 +13,8 @@ struct Sidebar: View {
     /// The specific row the user last clicked, so a page living in several
     /// sections highlights only where it was selected.
     @State private var lastClickedRow: RowID?
+    @State private var pendingRow: RowID?
+    @FocusState private var sidebarFocused: Bool
 
     /// Recents as displayed: stable order while clicking around (no
     /// jump-to-top mid-session); new pages enter at the top, gone ones drop.
@@ -24,26 +24,33 @@ struct Sidebar: View {
     @AppStorage("sidebar.recentsExpanded") private var recentsExpanded = true
     @AppStorage("sidebar.tagsExpanded") private var tagsExpanded = true
 
-    /// Per-section display cap. Hardcoded for now; a Settings knob later.
     private let sectionLimit = 15
 
     enum RowID: Hashable {
         case journal
         case allPages
-        case favourite(String)    // page key
+        case favourite(String)
         case favouriteTag(String) // tag
-        case recent(String)       // page key
+        case recent(String)
         case tag(String)
+
+        init(favourite: Favourite) {
+            switch favourite {
+            case .page(let name): self = .favourite(name)
+            case .tag(let tag): self = .favouriteTag(tag)
+            }
+        }
     }
 
     var body: some View {
         // Reading dataVersion ties this view to index changes.
         let _ = app.dataVersion
-        List {
+        List(selection: Binding(get: { selectedRow }, set: selectRow)) {
             Section {
-                sidebarRow(.journal, target: .journalHome) {
-                    Label("Journal", systemImage: "calendar").lineLimit(1)
+                sidebarRow(.journal) {
+                    Label(SectionName.journal, systemImage: "calendar").lineLimit(1)
                 }
+                .tag(RowID.journal)
                 .contextMenu {
                     Button("Jump to Day…") {
                         journalJumpDate = Date()
@@ -63,33 +70,29 @@ struct Sidebar: View {
                         nav.navigate(to: .page(name: JournalDate(date: newValue).pageName))
                     }
                 }
-                sidebarRow(.allPages, target: .allPages) {
-                    Label("All Pages", systemImage: "doc.on.doc").lineLimit(1)
+                sidebarRow(.allPages) {
+                    Label(SectionName.allPages, systemImage: "doc.on.doc").lineLimit(1)
                 }
+                .tag(RowID.allPages)
             }
 
-            if !app.favourites.isEmpty || !app.favouriteTags.isEmpty {
+            let favourites = app.store.config.orderedFavourites(limitPerKind: sectionLimit)
+            if !favourites.isEmpty {
                 Section("Favourites", isExpanded: $favouritesExpanded) {
-                    // Pages use a doc icon, tags a hash, so type reads at a
-                    // glance without a star (the section says "favourite").
-                    ForEach(app.favourites.prefix(sectionLimit), id: \.self) { name in
-                        pageRow(name, rowID: .favourite(PageName.key(name)),
-                                icon: "doc.text")
-                    }
-                    .onMove { from, to in
-                        try? app.store.updateConfig {
-                            $0.favourites.move(fromOffsets: from, toOffset: to)
+                    FavouriteRows(items: favourites) { item in
+                        switch item {
+                        case .page(let name):
+                            pageRow(name, rowID: .favourite(name), icon: "doc.text")
+                        case .tag(let tag):
+                            favouriteTagRow(tag)
                         }
-                        app.dataVersion += 1
-                    }
-                    ForEach(app.favouriteTags.prefix(sectionLimit), id: \.self) { tag in
-                        favouriteTagRow(tag)
-                    }
-                    .onMove { from, to in
-                        try? app.store.updateConfig {
-                            $0.favouriteTags.move(fromOffsets: from, toOffset: to)
+                    } move: { from, to in
+                        guard favourites == app.store.config.orderedFavourites(limitPerKind: sectionLimit) else { return }
+                        do {
+                            try app.moveFavourites(favourites, from: from, to: to)
+                        } catch {
+                            NSAlert(for: error).runModal()
                         }
-                        app.dataVersion += 1
                     }
                 }
             }
@@ -97,8 +100,9 @@ struct Sidebar: View {
             if !recentsDisplay.isEmpty {
                 Section("Recents", isExpanded: $recentsExpanded) {
                     ForEach(recentsDisplay.prefix(sectionLimit), id: \.self) { name in
-                        pageRow(name, rowID: .recent(PageName.key(name)),
-                                icon: "clock")
+                        let rowID = RowID.recent(name)
+                        pageRow(name, rowID: rowID, icon: "clock")
+                            .tag(rowID)
                     }
                 }
             }
@@ -107,33 +111,44 @@ struct Sidebar: View {
             if !tags.isEmpty {
                 Section("Tags", isExpanded: $tagsExpanded) {
                     ForEach(tags.prefix(sectionLimit), id: \.tag) { entry in
-                        sidebarRow(.tag(entry.tag), target: .tag(entry.tag)) {
+                        sidebarRow(.tag(entry.tag)) {
                             HStack {
                                 rowLabel(entry.tag, icon: "number")
                                 Spacer(minLength: 4)
-                                Text("\(entry.count)")
+                                Text(verbatim: "\(entry.count)")   // a number, not a key
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .layoutPriority(1)
                             }
                         }
-                        .contextMenu { tagFavouriteButton(entry.tag) }
+                        .tag(RowID.tag(entry.tag))
+                        .contextMenu { tagMenuItems(entry.tag) }
                     }
                 }
             }
         }
         .listStyle(.sidebar)
+        .listItemTint(.monochrome)
+        .focused($sidebarFocused)
+        .transaction { transaction in
+            if !app.preferences.animationsEnabled {
+                transaction.animation = nil
+                transaction.disablesAnimations = true
+            }
+        }
         .frame(maxHeight: .infinity)
         .safeAreaInset(edge: .bottom, spacing: 0) { indexingFooter }
+        .onChange(of: nav.current) { _, target in
+            if let lastClickedRow, Self.normalize(rowTarget(lastClickedRow)) != Self.normalize(target) {
+                self.lastClickedRow = nil
+            }
+        }
+        .onDisappear { pendingRow = nil }
         .onAppear { mergeRecents() }
         .onChange(of: app.dataVersion) { _, _ in mergeRecents() }
     }
 
-    /// Preparing the semantic index is a property of the *graph*, so it belongs
-    /// here once rather than inside each page's Related section — where it
-    /// invented a "Related" heading on pages that had nothing related, and read
-    /// as though it described that page. Absent entirely when there is nothing
-    /// to report.
+    /// Indexing progress applies to the whole graph.
     @ViewBuilder
     private var indexingFooter: some View {
         if let reason = app.semanticUnavailableReason {
@@ -179,61 +194,77 @@ struct Sidebar: View {
 
     // MARK: - Rows and selection
 
-    @ViewBuilder
     private func sidebarRow<Content: View>(
-        _ rowID: RowID, target: NavTarget, @ViewBuilder content: () -> Content
+        _ row: RowID, @ViewBuilder content: () -> Content
     ) -> some View {
-        let selected = isSelected(rowID, target: target)
         Button {
-            if wantsSidebarClick() {
-                nav.openInRightSidebar(target)
-            } else {
-                lastClickedRow = rowID
-                nav.navigate(to: target)
-            }
+            sidebarFocused = true
+            selectRow(row)
         } label: {
             content()
-                .foregroundStyle(selected ? Color.accentColor : Color.primary)
                 .padding(.horizontal, 7)
-                // Standard macOS sidebar row height (Photos/Music): 28 pt,
-                // pill filling the full row.
-                .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28,
-                       alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28, alignment: .leading)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        // Pill hugs the row content (inset from the sidebar edges), like
-        // first-party sidebars — not the full row width.
-        .background(
-            RoundedRectangle(cornerRadius: 6)
-                .fill(selected
-                    ? Color(nsColor: .unemphasizedSelectedContentBackgroundColor)
-                    : Color.clear)
-        )
-        .listRowInsets(EdgeInsets(top: 0, leading: 4, bottom: 0, trailing: 4))
+        .highPriorityGesture(TapGesture().modifiers(.command).onEnded { nav.openInRightSidebar(rowTarget(row)) })
+        .highPriorityGesture(TapGesture().modifiers(.shift).onEnded { nav.openInRightSidebar(rowTarget(row)) })
     }
 
-    /// A row highlights when it points at the current location — but if the
-    /// page appears in several sections, only the row the user actually
-    /// clicked (or Favourites first, for external navigation) lights up.
-    private func isSelected(_ rowID: RowID, target: NavTarget) -> Bool {
-        guard Self.normalize(target) == Self.normalize(nav.current) else { return false }
-        if let lastClickedRow,
-           Self.normalize(rowTarget(lastClickedRow)) == Self.normalize(nav.current) {
-            return rowID == lastClickedRow
+    private func selectRow(_ row: RowID?) {
+        guard let row else { return }
+        if let event = NSApp.currentEvent, [.leftMouseDown, .leftMouseUp].contains(event.type),
+           !event.modifierFlags.intersection([.command, .shift]).isEmpty {
+            nav.openInRightSidebar(rowTarget(row))
+            return
         }
-        // Navigation didn't come from the sidebar: prefer Favourites.
-        if case .recent(let key) = rowID {
-            return !app.favourites.contains { PageName.key($0) == key }
+        let target = rowTarget(row)
+        let origin = nav.current
+        lastClickedRow = row
+        guard target != origin else {
+            pendingRow = nil
+            return
         }
-        return true
+        guard pendingRow != row else { return }
+        pendingRow = row
+
+        // Let AppKit submit the selection highlight before laying out the destination.
+        let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue,
+                                                          false, CFIndex.max) { _, _ in
+            DispatchQueue.main.async {
+                guard pendingRow == row else { return }
+                pendingRow = nil
+                if nav.current == origin { nav.navigate(to: target) }
+            }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+    }
+
+    private var selectedRow: RowID? {
+        if let pendingRow { return pendingRow }
+        let current = Self.normalize(nav.current)
+        let favourites = favouritesExpanded
+            ? app.store.config.orderedFavourites(limitPerKind: sectionLimit).map(RowID.init(favourite:)) : []
+        let favourite = favourites.first { Self.normalize(rowTarget($0)) == current }
+        let alternate: RowID?
+        switch current {
+        case .journalHome: return .journal
+        case .allPages: return .allPages
+        case .page(let key, _):
+            alternate = recentsExpanded ? recentsDisplay.prefix(sectionLimit)
+                .first { PageName.key($0) == key }.map(RowID.recent) : nil
+        case .tag(let tag):
+            alternate = tagsExpanded ? .tag(tag) : nil
+        }
+        if let alternate, alternate == lastClickedRow { return alternate }
+        return favourite ?? alternate
     }
 
     private func rowTarget(_ rowID: RowID) -> NavTarget {
         switch rowID {
         case .journal: return .journalHome
         case .allPages: return .allPages
-        case .favourite(let key), .recent(let key): return .page(name: key)
+        case .favourite(let name), .recent(let name): return .page(name: name)
         case .tag(let tag), .favouriteTag(let tag): return .tag(tag)
         }
     }
@@ -262,7 +293,7 @@ struct Sidebar: View {
     private func pageRow(
         _ name: String, rowID: RowID, icon: String
     ) -> some View {
-        sidebarRow(rowID, target: .page(name: name)) {
+        sidebarRow(rowID) {
             rowLabel(displayName(for: name), icon: icon)
         }
         .contextMenu {
@@ -270,29 +301,91 @@ struct Sidebar: View {
                 app.toggleFavourite(name)
             }
             Button("Open in Sidebar") { nav.openInRightSidebar(.page(name: name)) }
+            OpenInNewWindow(target: .page(name: name))
         }
     }
 
     /// A favourited tag row — same target as a Tags-section row, hash-iconed
     /// to read as a tag among the doc-iconed page favourites.
     private func favouriteTagRow(_ tag: String) -> some View {
-        sidebarRow(.favouriteTag(tag), target: .tag(tag)) {
+        sidebarRow(.favouriteTag(tag)) {
             rowLabel(tag, icon: "number")
         }
-        .contextMenu { tagFavouriteButton(tag) }
+        .contextMenu { tagMenuItems(tag) }
     }
 
     @ViewBuilder
-    private func tagFavouriteButton(_ tag: String) -> some View {
+    private func tagMenuItems(_ tag: String) -> some View {
         Button(app.store.config.isFavouriteTag(tag)
             ? "Remove from Favourites" : "Add to Favourites") {
             app.toggleFavouriteTag(tag)
         }
         Button("Open in Sidebar") { nav.openInRightSidebar(.tag(tag)) }
+        OpenInNewWindow(target: .tag(tag))
     }
 
     private func displayName(for name: String) -> String {
-        if let date = JournalDate(pageName: name) { return date.displayName }
-        return name
+        app.displayTitle(for: name)
+    }
+}
+
+struct FavouriteRows<Row: View>: View {
+    let items: [Favourite]
+    @ViewBuilder let row: (Favourite) -> Row
+    let move: (IndexSet, Int) -> Void
+
+    // Scrolling updates row positions. Only the drag needs to redraw the insertion line.
+    private final class RowFrames {
+        var byItem: [Favourite: CGRect] = [:]
+    }
+
+    @State private var frames = RowFrames()
+    @GestureState private var drag: FavouriteDrag?
+
+    var body: some View {
+        let insertion = drag?.destination(in: items, frames: frames.byItem)
+        ForEach(items, id: \.self) { item in
+            row(item)
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
+                    frames.byItem[item] = $0
+                }
+                .onDisappear { frames.byItem.removeValue(forKey: item) }
+                .overlay(alignment: insertion == items.count ? .bottom : .top) {
+                    if let insertion, (insertion == items.count ? items.last : items[insertion]) == item {
+                        Rectangle().fill(Color.accentColor).frame(height: 2)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .highPriorityGesture(
+                    DragGesture(minimumDistance: 4, coordinateSpace: .global)
+                        .updating($drag) { value, state, _ in
+                            state = FavouriteDrag(source: item, location: value.location)
+                        }
+                        .onEnded { value in
+                            let drag = FavouriteDrag(source: item, location: value.location)
+                            guard let to = drag.destination(in: items, frames: frames.byItem),
+                                  let from = items.firstIndex(of: item) else { return }
+                            move(IndexSet(integer: from), to)
+                        }
+                )
+                .tag(Sidebar.RowID(favourite: item))
+        }
+        .onMove(perform: move)
+    }
+}
+
+struct FavouriteDrag {
+    let source: Favourite
+    let location: CGPoint
+
+    func destination(in items: [Favourite], frames: [Favourite: CGRect]) -> Int? {
+        let rows = items.indices.compactMap { index in
+            frames[items[index]].map { (index: index, frame: $0) }
+        }
+        guard let first = rows.first, let last = rows.last,
+              first.frame.union(last.frame).contains(location),
+              let from = items.firstIndex(of: source) else { return nil }
+        let to = rows.first { location.y < $0.frame.midY }?.index ?? last.index + 1
+        return to == from || to == from + 1 ? nil : to
     }
 }

@@ -3,9 +3,8 @@ import SwiftUI
 
 /// In-page find bar (Cmd+F). Edits `Navigator`'s find state; the outline
 /// controller does the matching, highlighting, and scrolling, and writes the
-/// match count back. Built from native AppKit controls (a real `NSSearchField`
-/// and an `NSSegmentedControl` stepper) on a toolbar-material strip, so it reads
-/// like the system find bar and manages first responder itself.
+/// match count back. The search field manages first responder; the navigation
+/// group uses the system's button styling.
 struct FindBar: View {
     @EnvironmentObject var nav: Navigator
 
@@ -18,7 +17,7 @@ struct FindBar: View {
                 onPrevious: { nav.findPrevious() },
                 onCancel: { nav.closeFind() }
             )
-            .frame(width: 240, height: 24)
+            .frame(minWidth: 80, maxWidth: 240, minHeight: 24, maxHeight: 24)
 
             Text(matchLabel)
                 .font(.callout)
@@ -35,9 +34,8 @@ struct FindBar: View {
 
             Button("Done") { nav.closeFind() }
                 .keyboardShortcut(.cancelAction) // Esc closes
-
-            Spacer(minLength: 0)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .background(.bar)
@@ -45,8 +43,9 @@ struct FindBar: View {
 
     private var matchLabel: String {
         if nav.findQuery.isEmpty { return "" }
-        if nav.findMatchCount == 0 { return "No matches" }
-        return "\(nav.findOrdinal) of \(nav.findMatchCount)"
+        if nav.findMatchCount == 0 { return L("No matches") }
+        return String(localized: "\(nav.findOrdinal) of \(nav.findMatchCount)",
+                      comment: "Find bar: which match of how many is selected")
     }
 }
 
@@ -72,7 +71,8 @@ struct FindSearchField: NSViewRepresentable {
         field.delegate = context.coordinator
         field.sendsSearchStringImmediately = true // incremental: match as you type
         field.sendsWholeSearchString = false
-        field.placeholderString = "Find in page"
+        field.placeholderString = String(localized: "Find in page",
+                                         comment: "Find bar search field placeholder")
         field.focusRingType = .none
         field.stringValue = text
         return field
@@ -116,41 +116,18 @@ struct FindSearchField: NSViewRepresentable {
     }
 }
 
-/// A two-segment `NSSegmentedControl` (momentary) for previous / next match —
-/// the native stepper look, replacing two borderless SwiftUI buttons.
-struct FindStepper: NSViewRepresentable {
+struct FindStepper: View {
     var enabled: Bool
     var onPrevious: () -> Void
     var onNext: () -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
-
-    func makeNSView(context: Context) -> NSSegmentedControl {
-        let seg = NSSegmentedControl(
-            images: [
-                NSImage(systemSymbolName: "chevron.up", accessibilityDescription: "Previous match")!,
-                NSImage(systemSymbolName: "chevron.down", accessibilityDescription: "Next match")!,
-            ],
-            trackingMode: .momentary,
-            target: context.coordinator,
-            action: #selector(Coordinator.clicked(_:))
-        )
-        seg.segmentStyle = .rounded
-        return seg
-    }
-
-    func updateNSView(_ seg: NSSegmentedControl, context: Context) {
-        context.coordinator.parent = self
-        seg.setEnabled(enabled, forSegment: 0)
-        seg.setEnabled(enabled, forSegment: 1)
-    }
-
-    final class Coordinator: NSObject {
-        var parent: FindStepper
-        init(_ parent: FindStepper) { self.parent = parent }
-
-        @objc func clicked(_ sender: NSSegmentedControl) {
-            sender.selectedSegment == 0 ? parent.onPrevious() : parent.onNext()
+    var body: some View {
+        ControlGroup {
+            Button("Previous match", systemImage: "chevron.up", action: onPrevious)
+            Button("Next match", systemImage: "chevron.down", action: onNext)
         }
+        .controlGroupStyle(.navigation)
+        .labelStyle(.iconOnly)
+        .disabled(!enabled)
     }
 }

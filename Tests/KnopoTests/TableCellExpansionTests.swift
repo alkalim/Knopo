@@ -25,7 +25,7 @@ import KnopoCore
     /// thing a reference row or preview shows.
     @Test func queryInACellRendersAsAChipNotItsResults() {
         var expansions = 0
-        let context = BlockRenderer.Context(resolveQuery: { _ in
+        let context = BlockRenderer.Context(journalDateFormat: .default, resolveQuery: { _ in
             expansions += 1
             return self.bigRegion(lines: 200)
         })
@@ -43,7 +43,7 @@ import KnopoCore
     /// Same for an embed — one line of cell can't hold a transcluded subtree.
     @Test func embedInACellRendersAsAChip() {
         var expansions = 0
-        let context = BlockRenderer.Context(resolveEmbed: { _ in
+        let context = BlockRenderer.Context(journalDateFormat: .default, resolveEmbed: { _ in
             expansions += 1
             return self.bigRegion(lines: 50)
         })
@@ -54,20 +54,27 @@ import KnopoCore
         #expect(!rendered.string.contains("result row"))
     }
 
-    /// Truncation binary-searches the cut point, so a cell holding a paragraph
-    /// costs a handful of measurements, not one per character. This case measured
-    /// ~7 s before the fix; a cell that expanded a `{{query}}` was as large as the
-    /// whole result set and re-rendered on every rebuild, hence the frozen app.
-    @Test func longCellTruncatesWithoutQuadraticMeasuring() {
+    @Test func longCellTruncates() {
         let long = String(repeating: "some long cell content ", count: 400)
-        let clock = ContinuousClock()
-        var rendered = NSAttributedString()
-        let elapsed = clock.measure {
-            rendered = BlockRenderer.render(content: "| a |\n| --- |\n| \(long) |",
-                                            context: BlockRenderer.Context())
-        }
-        #expect(elapsed < .seconds(1))
+        let rendered = BlockRenderer.render(content: "| a |\n| --- |\n| \(long) |",
+                                            context: BlockRenderer.Context(
+                                                journalDateFormat: .default))
         #expect(rendered.string.contains("…"))
+        #expect(rendered.string.contains("some long"))
+        #expect(!rendered.string.contains(String(long.dropLast())))
+    }
+
+    /// A long cell must not trigger one expensive measurement per character.
+    @Test func longCellTruncationBoundsMeasurementWork() {
+        let cell = NSAttributedString(string: String(repeating: "some long cell content ", count: 400))
+        var measurements = 0
+        let truncated = BlockRenderer.truncatedCell(cell, toWidth: 20) { candidate in
+            measurements += 1
+            return CGFloat(candidate.length)
+        }
+        #expect(truncated.length == 20)
+        #expect(truncated.string.hasSuffix("…"))
+        #expect(measurements <= 32)
     }
 
     /// The truncated cell is still the widest thing the column allows: cutting
@@ -75,7 +82,7 @@ import KnopoCore
     @Test func truncationKeepsAsMuchAsFits() {
         let rendered = BlockRenderer.render(
             content: "| a |\n| --- |\n| \(String(repeating: "wide ", count: 200)) |",
-            context: BlockRenderer.Context())
+            context: BlockRenderer.Context(journalDateFormat: .default))
         let cell = rendered.attributedSubstring(
             from: (rendered.string as NSString).range(of: "wide", options: .backwards))
         #expect(cell.length > 0)

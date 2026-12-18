@@ -1,16 +1,20 @@
 import CryptoKit
 import Foundation
 
+/// English is the library's default; the app localizes these cases at its own
+/// boundary (`NSAlert(for:)`), so the engine never reads `Bundle.main`.
 public enum GraphError: LocalizedError {
     case invalidPageName(String)
     case pageAlreadyExists(String)
     case pageNotFound(String)
+    case pageChanged(String)
 
     public var errorDescription: String? {
         switch self {
         case .invalidPageName(let n): return "Invalid page name: “\(n)”"
         case .pageAlreadyExists(let n): return "A page named “\(n)” already exists"
         case .pageNotFound(let n): return "No page named “\(n)”"
+        case .pageChanged(let n): return "The page “\(n)” has changed."
         }
     }
 }
@@ -19,6 +23,32 @@ public enum GraphError: LocalizedError {
 /// (SPEC §2, §4.1). Owns file IO, the cache index, and config; pages are the
 /// source of truth, everything else is derived.
 public final class GraphStore {
+    /// The sendable, rebuildable portion of a graph. It owns no loaded pages or
+    /// authoritative config, so AppState can run maintenance off the main actor.
+    public struct IndexMaintenance: Sendable {
+        private let root: URL
+        private let cache: CacheDB
+
+        fileprivate init(root: URL, cache: CacheDB) {
+            self.root = root
+            self.cache = cache
+        }
+
+        @discardableResult
+        public func rebuild() throws -> Set<String> {
+            let onDisk = try GraphStore.synchronizeIndexFiles(
+                at: root, cache: cache, force: true)
+            try cache.setIndexVersion(CacheDB.indexVersion)
+            return onDisk
+        }
+
+        /// Logical SQLite database size. Unlike filesystem allocation for the
+        /// WAL/SHM sidecars, this is stable across equivalent rebuilds.
+        public func sizeOnDisk() -> Int64? {
+            cache.logicalSize()
+        }
+    }
+
     /// Immutable input for page persistence. `revision` ties a completed write
     /// back to the in-memory version it came from, so a slow older save cannot
     /// mark newer edits clean.
@@ -51,8 +81,9 @@ public final class GraphStore {
         ) throws -> CacheDB.FileStamp? {
             var doc = snapshot.document
             let text = PageSerializer.serialize(preamble: doc.preamble, blocks: doc.blocks)
-            let directory = doc.isJournal ? "journals" : "pages"
-            let url = root.appendingPathComponent(directory, isDirectory: true)
+            let directory = doc.isJournal
+                ? GraphStore.journalsDir(at: root) : GraphStore.pagesDir(at: root)
+            let url = directory
                 .appendingPathComponent(PageName.fileName(for: doc.name))
             let data = Data(text.utf8)
             let digest = SHA256.hash(data: data)
@@ -92,33 +123,41 @@ public final class GraphStore {
 
     /// In-memory documents (parsed on demand). Key = normalized page name.
     private var loaded: [String: PageDocument] = [:]
+    private var loadedNumbering: [String: OutlineNumbering.Snapshot] = [:]
     private var loadedRevisions: [String: UInt64] = [:]
 
     /// Called after pages change on disk behind the app's back (external edits).
     public var onExternalChange: ((Set<String>) -> Void)?
 
-    public var pagesDir: URL { root.appendingPathComponent("pages", isDirectory: true) }
-    public var journalsDir: URL { root.appendingPathComponent("journals", isDirectory: true) }
+    public var pagesDir: URL { Self.pagesDir(at: root) }
+    public var journalsDir: URL { Self.journalsDir(at: root) }
     public var dotDir: URL { root.appendingPathComponent(".knopo", isDirectory: true) }
     public var assetsDir: URL { root.appendingPathComponent("assets", isDirectory: true) }
     public var configURL: URL { dotDir.appendingPathComponent("config.json") }
     public var conflictsDir: URL { dotDir.appendingPathComponent("conflicts", isDirectory: true) }
+    public var indexMaintenance: IndexMaintenance {
+        IndexMaintenance(root: root, cache: cache)
+    }
 
     public init(root: URL) throws {
         self.root = root
         let fm = FileManager.default
-        for dir in [root.appendingPathComponent("pages"), root.appendingPathComponent("journals"),
-                    root.appendingPathComponent(".knopo")] {
+        for dir in [Self.pagesDir(at: root), Self.journalsDir(at: root),
+                    root.appendingPathComponent(".knopo", isDirectory: true)] {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
         let cache = try CacheDB(url: root.appendingPathComponent(".knopo/cache.db"))
         self.cache = cache
         self.pagePersistence = PagePersistence(root: root, cache: cache)
         self.config = GraphConfig.load(from: root.appendingPathComponent(".knopo/config.json"))
-        // A cache built by older indexing logic is fully rebuilt (incremental
-        // sync would otherwise skip unchanged files and keep stale rows).
-        let staleIndex = cache.indexVersion != CacheDB.indexVersion
-        try synchronizeIndex(force: staleIndex)
+        // Parser upgrades scan existing files but only reindex affected pages.
+        // Earlier versions changed page identity and need a full rebuild.
+        let previousVersion = cache.indexVersion
+        let staleIndex = previousVersion != CacheDB.indexVersion
+        let repairParsing = (6...9).contains(previousVersion) && CacheDB.indexVersion == 10
+        let onDisk = try Self.synchronizeIndexFiles(at: root, cache: cache,
+            force: staleIndex && !repairParsing, parsingVersion: repairParsing ? previousVersion : nil)
+        pruneStaleFavourites(onDisk: onDisk)
         if staleIndex { try cache.setIndexVersion(CacheDB.indexVersion) }
     }
 
@@ -129,37 +168,91 @@ public final class GraphStore {
     /// With an intact cache this touches no file contents — the <3s cold-start
     /// path (SPEC §14).
     public func synchronizeIndex(force: Bool = false) throws {
-        if force { try cache.clearAll() }
-        let known = force ? [:] : try cache.fileStamps()
-        var onDisk = Set<String>()
-        for (url, name, key, isJournal) in resolvedFiles() {
-            onDisk.insert(key)
-            guard let stamp = Self.stamp(of: url) else { continue }
-            if !force, known[key] == stamp { continue }
-            let doc = Self.read(url: url, name: name, isJournal: isJournal)
-            try cache.indexPage(doc, stamp: stamp)
+        let onDisk = try Self.synchronizeIndexFiles(at: root, cache: cache, force: force)
+        pruneStaleFavourites(onDisk: onDisk)
+    }
+
+    /// Removes favourites whose files disappeared. Rebuild runs its file walk
+    /// off the main actor and then calls this config-owning part on AppState.
+    public func pruneStaleFavourites(onDisk: Set<String>) {
+        // A favourite may point at a journal stub (today), so only drop ones
+        // that are neither on disk nor valid journal dates.
+        let missing = Set(config.favourites.filter {
+            !onDisk.contains(PageName.key($0)) && JournalDate(pageName: $0) == nil
+        })
+        guard !missing.isEmpty else { return }
+        config.orderedFavourites.removeAll { item in
+            guard case .page(let name) = item else { return false }
+            return missing.contains(name)
         }
+        try? saveConfig()
+    }
+
+    /// Shared file synchronization for startup, external force-sync, and the
+    /// user-triggered rebuild. Returns the on-disk keys for config cleanup.
+    private static func synchronizeIndexFiles(
+        at root: URL, cache: CacheDB, force: Bool, parsingVersion: Int? = nil
+    ) throws -> Set<String> {
+        let files = resolvedFiles(at: root)
+        let onDisk = Set(files.map(\.key))
+        let known = try cache.fileStamps()
+        // Free persisted block IDs under obsolete page keys before inserting
+        // their current pages. Forced rebuilds also repair orphaned rows.
         for listing in try cache.allPages() where !onDisk.contains(listing.nameKey) {
             try cache.removePage(key: listing.nameKey)
         }
-        // Favourites whose page is gone are removed (SPEC §11.1) — but a
-        // favourite may point at a journal stub (today), so only drop ones
-        // that are neither on disk nor valid journal dates.
-        let before = config.favourites
-        config.favourites.removeAll { name in
-            !onDisk.contains(PageName.key(name)) && JournalDate(pageName: name) == nil
+        if force { try cache.removeOrphanedRows() }
+        for (url, name, key, isJournal) in files {
+            guard let stamp = Self.stamp(of: url) else { continue }
+            var text: String?
+            if !force, known[key] == stamp {
+                guard let parsingVersion else { continue }
+                text = try? String(contentsOf: url, encoding: .utf8)
+                guard let text, needsReindex(text, from: parsingVersion) else { continue }
+            }
+            var doc = Self.read(url: url, name: name, isJournal: isJournal, text: text)
+            if known[key] == stamp {
+                try cache.reuseIndexedIDs(in: &doc, stamp: stamp)
+            }
+            try cache.indexPage(doc, stamp: stamp, force: force)
         }
-        if config.favourites != before { try? saveConfig() }
+        return onDisk
     }
 
-    private func pageFiles() -> [(url: URL, isJournal: Bool)] {
+    private static func needsReindex(_ source: String, from version: Int) -> Bool {
+        // Emphasis can expose a tag or turn a URL containing brackets into an autolink.
+        if source.contains("_"), source.contains("#") || source.localizedCaseInsensitiveContains("_http") {
+            return true
+        }
+        guard version < 9 else { return false }
+        if ["[ ]", "[x]", "[X]", "``", "~~~"].contains(where: source.contains) { return true }
+        if source.contains("<"), source.contains(">"), source.contains(":") || source.contains("@") { return true }
+        guard version < 8 else { return false }
+        // Earlier AI builds also used version 7, before the CRLF fix.
+        if source.contains("\r") || source.contains("\r\n") { return true }
+        // All fenced examples already matched the code markers above.
+        return PageParser.splitKeepingTerminators(source).contains { line in
+            BlockKind.headingLevel(line) != nil
+        }
+    }
+
+    private static func pagesDir(at root: URL) -> URL {
+        root.appendingPathComponent("pages", isDirectory: true)
+    }
+
+    private static func journalsDir(at root: URL) -> URL {
+        root.appendingPathComponent("journals", isDirectory: true)
+    }
+
+    private static func pageFiles(at root: URL) -> [(url: URL, isJournal: Bool)] {
         let fm = FileManager.default
         func list(_ dir: URL, journal: Bool) -> [(URL, Bool)] {
             ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
                 .filter { $0.pathExtension.lowercased() == "md" }
                 .map { ($0, journal) }
         }
-        return list(pagesDir, journal: false) + list(journalsDir, journal: true)
+        return list(pagesDir(at: root), journal: false)
+            + list(journalsDir(at: root), journal: true)
     }
 
     /// `pageFiles()` with journal identity resolved. `PageName.key` already folds
@@ -169,10 +262,12 @@ public final class GraphStore {
     /// decide which spelling backs the day. Regular pages pass through unchanged.
     /// `name` is the on-disk stem (so `page(named:)`/`savePage` reach the real
     /// file); `key` is what the index and the `loaded` cache key on.
-    private func resolvedFiles() -> [(url: URL, name: String, key: String, isJournal: Bool)] {
+    private static func resolvedFiles(
+        at root: URL
+    ) -> [(url: URL, name: String, key: String, isJournal: Bool)] {
         var regular: [(url: URL, name: String, key: String, isJournal: Bool)] = []
         var journals: [String: (url: URL, name: String, native: Bool)] = [:]
-        for (url, isJournal) in pageFiles() {
+        for (url, isJournal) in pageFiles(at: root) {
             guard let name = PageName.name(fromFileName: url.lastPathComponent) else { continue }
             guard isJournal, let date = JournalDate(pageName: name) else {
                 regular.append((url, name, PageName.key(name), isJournal))
@@ -196,8 +291,8 @@ public final class GraphStore {
         return CacheDB.FileStamp(mtime: mtime.timeIntervalSince1970, size: size)
     }
 
-    private static func read(url: URL, name: String, isJournal: Bool) -> PageDocument {
-        let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+    private static func read(url: URL, name: String, isJournal: Bool, text: String? = nil) -> PageDocument {
+        let text = text ?? (try? String(contentsOf: url, encoding: .utf8)) ?? ""
         let parsed = PageParser.parse(text)
         return PageDocument(
             name: name, blocks: parsed.blocks, preamble: parsed.preamble,
@@ -206,6 +301,20 @@ public final class GraphStore {
     }
 
     // MARK: - Page access
+
+    public func canonicalPageName(for name: String) -> String {
+        pageIdentity(for: name).name
+    }
+
+    private func pageIdentity(for name: String) -> (key: String, name: String) {
+        let originalKey = PageName.key(name)
+        if let doc = loaded[originalKey],
+           doc.fileExists || doc.isJournal || (doc.isDirty && !doc.isEffectivelyEmpty) {
+            return (originalKey, doc.name)
+        }
+        guard let indexed = try? cache.pageIdentity(named: name) else { return (originalKey, name) }
+        return (indexed.key, loaded[indexed.key]?.name ?? indexed.name)
+    }
 
     public func fileURL(forPageNamed name: String) -> URL {
         let isJournal = JournalDate(pageName: name) != nil
@@ -216,17 +325,14 @@ public final class GraphStore {
     /// Loads a page, or materializes an in-memory stub if no file exists.
     /// Every navigable name resolves: real pages, stubs, journal days.
     public func page(named name: String) -> PageDocument {
-        let key = PageName.key(name)
+        let (key, name) = pageIdentity(for: name)
         if let doc = loaded[key] { return doc }
-        // Resolve to the on-disk display name for this key. This is what maps a
-        // canonical date key back to the actual file — e.g. an ISO reference
-        // `2026-06-10` to the imported journal file `2026_06_10.md`.
-        let resolvedName = (try? cache.page(key: key))?.displayName ?? name
-        let url = fileURL(forPageNamed: resolvedName)
-        let doc: PageDocument
+        let url = fileURL(forPageNamed: name)
+        var doc: PageDocument
         if FileManager.default.fileExists(atPath: url.path) {
-            doc = Self.read(url: url, name: resolvedName,
-                            isJournal: JournalDate(pageName: resolvedName) != nil)
+            doc = Self.read(url: url, name: name,
+                            isJournal: JournalDate(pageName: name) != nil)
+            try? cache.reuseIndexedIDs(in: &doc, stamp: Self.stamp(of: url))
         } else {
             // New page/stub. A journal stub canonicalizes to its ISO name, so a
             // freshly-created journal gets an ISO filename.
@@ -240,13 +346,30 @@ public final class GraphStore {
         return doc
     }
 
-    public func isLoaded(_ name: String) -> Bool { loaded[PageName.key(name)] != nil }
+    public func isLoaded(_ name: String) -> Bool {
+        loaded[pageIdentity(for: name).key] != nil
+    }
+
+    public func numbering(onPageNamed name: String) throws -> OutlineNumbering.Snapshot {
+        try numbering(onCanonicalPageNamed: canonicalPageName(for: name))
+    }
+
+    /// Names from documents and index results already identify the owning page.
+    public func numbering(onCanonicalPageNamed name: String) throws -> OutlineNumbering.Snapshot {
+        let key = PageName.key(name)
+        guard let doc = loaded[key] else { return try cache.numberingSnapshot(onPageNamed: name) }
+        if let snapshot = loadedNumbering[key] { return snapshot }
+        let snapshot = OutlineNumbering.Snapshot(blocks: doc.blocks)
+        loadedNumbering[key] = snapshot
+        return snapshot
+    }
 
     /// Replaces the in-memory document (marks dirty). Call `savePage` to flush.
-    public func updatePage(_ doc: PageDocument) {
+    public func updatePage(_ doc: PageDocument, numberingChanged: Bool = true) {
         var d = doc
         d.isDirty = true
         loaded[d.nameKey] = d
+        if numberingChanged { loadedNumbering[d.nameKey] = nil }
         loadedRevisions[d.nameKey, default: 0] &+= 1
     }
 
@@ -261,7 +384,7 @@ public final class GraphStore {
     /// Captures only main-thread-owned state. The returned value is independent
     /// of `loaded` and can be serialized/indexed by a background writer.
     public func pageSaveSnapshot(named name: String) -> PageSaveSnapshot? {
-        let key = PageName.key(name)
+        let key = pageIdentity(for: name).key
         guard let doc = loaded[key] else { return nil }
         if !doc.fileExists && doc.isEffectivelyEmpty {
             // Empty journal days and reference stubs remain file-less (§10).
@@ -296,7 +419,7 @@ public final class GraphStore {
 
     public func createPage(named name: String) throws -> PageDocument {
         guard PageName.isValid(name) else { throw GraphError.invalidPageName(name) }
-        let key = PageName.key(name)
+        let key = try cache.canonicalPageKey(for: name)
         if let existing = try cache.page(key: key), existing.fileExists {
             throw GraphError.pageAlreadyExists(name)
         }
@@ -309,6 +432,7 @@ public final class GraphStore {
     /// Moves the page's file to the OS trash (SPEC §13). Incoming `[[refs]]`
     /// now point at a stub; incoming `((refs))` go broken.
     public func deletePage(named name: String) throws {
+        let name = canonicalPageName(for: name)
         let key = PageName.key(name)
         // Trash the actual backing file, which for an imported journal may be a
         // Logseq `2026_03_01.md` rather than the canonical `2026-03-01.md`.
@@ -317,12 +441,17 @@ public final class GraphStore {
         if FileManager.default.fileExists(atPath: url.path) {
             try FileManager.default.trashItem(at: url, resultingItemURL: nil)
         }
-        loaded.removeValue(forKey: key)
-        loadedRevisions.removeValue(forKey: key)
-        pagePersistence.forget(pageKey: key)
+        unloadPage(key)
         try cache.removePage(key: key)
         config.removeFavourite(name)
         try saveConfig()
+    }
+
+    func unloadPage(_ key: String) {
+        loaded.removeValue(forKey: key)
+        loadedNumbering[key] = nil
+        loadedRevisions.removeValue(forKey: key)
+        pagePersistence.forget(pageKey: key)
     }
 
     // MARK: - Block references
@@ -384,16 +513,17 @@ public final class GraphStore {
     @discardableResult
     public func renamePage(from oldName: String, to newName: String) throws -> Set<String> {
         guard PageName.isValid(newName) else { throw GraphError.invalidPageName(newName) }
+        let oldName = canonicalPageName(for: oldName)
+        guard oldName != newName else { return [] }
         let oldKey = PageName.key(oldName)
         let newKey = PageName.key(newName)
-        if oldKey != newKey, let existing = try cache.page(key: newKey), existing.fileExists {
+        let targetKey = try cache.canonicalPageKey(for: newName)
+        if targetKey != oldKey, let existing = try cache.page(key: targetKey), existing.fileExists {
             throw GraphError.pageAlreadyExists(newName)
         }
 
         var touched: Set<String> = []
-        let pattern = "(?<!#)\\[\\[\\s*" + NSRegularExpression.escapedPattern(for: oldName)
-            + "\\s*\\]\\]"
-        let regex = try NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+        let regex = try InlineReferenceEditing.pagePattern(oldName)
         for sourceKey in try cache.pagesReferencing(pageKey: oldKey) where sourceKey != oldKey {
             guard let display = try cache.page(key: sourceKey)?.displayName else { continue }
             var doc = page(named: display)
@@ -410,6 +540,8 @@ public final class GraphStore {
         let oldURL = fileURL(forPageNamed: doc.name)
         let renamedRevision = loadedRevisions.removeValue(forKey: oldKey) ?? 0
         loaded.removeValue(forKey: oldKey)
+        loadedNumbering[oldKey] = nil
+        loadedNumbering[newKey] = nil
         pagePersistence.forget(pageKey: oldKey)
         doc.name = newName
         doc.isJournal = JournalDate(pageName: newName) != nil
@@ -442,16 +574,21 @@ public final class GraphStore {
         let old = oldTag.lowercased()
         let new = newTag.lowercased()
         let replacement = new.contains(where: { $0.isWhitespace }) ? "#[[\(new)]]" : "#\(new)"
-        let word = "#" + NSRegularExpression.escapedPattern(for: old) + "(?![\\w-])"
-        let bracketed = "#\\[\\[\\s*" + NSRegularExpression.escapedPattern(for: old) + "\\s*\\]\\]"
-        let regex = try NSRegularExpression(
-            pattern: "(?:\(bracketed))|(?:\(word))", options: [.caseInsensitive]
-        )
+        let regex = try InlineReferenceEditing.tagPattern(old)
         var touched: Set<String> = []
         for sourceKey in try cache.pagesUsingTag(old) {
             guard let display = try cache.page(key: sourceKey)?.displayName else { continue }
             var doc = page(named: display)
-            if rewriteBlocks(&doc.blocks, regex: regex, replacement: replacement) {
+            var changed = rewriteBlocks(&doc.blocks, regex: regex, replacement: replacement,
+                                        ignoringEmphasis: true)
+            for (index, property) in doc.preambleProperties.enumerated() where property.key.lowercased() == "tags" {
+                let value = PageTagValue.rename(old, to: new, in: property.value)
+                if value != property.value {
+                    doc.setPreambleProperty(at: index, to: BlockProperty(key: property.key, value: value))
+                    changed = true
+                }
+            }
+            if changed {
                 updatePage(doc)
                 try savePage(named: doc.name)
                 touched.insert(sourceKey)
@@ -465,21 +602,23 @@ public final class GraphStore {
         return touched
     }
 
-    private func rewriteBlocks(
-        _ blocks: inout [Block], regex: NSRegularExpression, replacement: String
+    func rewriteBlocks(
+        _ blocks: inout [Block], regex: NSRegularExpression, replacement: String, ignoringEmphasis: Bool = false
     ) -> Bool {
         var changed = false
         for i in blocks.indices {
             let content = blocks[i].content
             let range = NSRange(content.startIndex..., in: content)
-            if regex.firstMatch(in: content, range: range) != nil {
-                blocks[i].content = regex.stringByReplacingMatches(
-                    in: content, range: range,
-                    withTemplate: NSRegularExpression.escapedTemplate(for: replacement)
-                )
+            let source = ignoringEmphasis ? InlineParser.maskingUnderscoreMarkers(in: content) : content
+            let matches = regex.matches(in: source, range: range)
+            if !matches.isEmpty {
+                let rewritten = NSMutableString(string: content)
+                for match in matches.reversed() { rewritten.replaceCharacters(in: match.range, with: replacement) }
+                blocks[i].content = rewritten as String
                 changed = true
             }
-            if rewriteBlocks(&blocks[i].children, regex: regex, replacement: replacement) {
+            if rewriteBlocks(&blocks[i].children, regex: regex, replacement: replacement,
+                             ignoringEmphasis: ignoringEmphasis) {
                 changed = true
             }
         }
@@ -497,7 +636,7 @@ public final class GraphStore {
         var affected = Set<String>()
         var onDisk = Set<String>()
         let knownStamps = try cache.fileStamps()
-        for (url, name, key, isJournal) in resolvedFiles() {
+        for (url, name, key, isJournal) in Self.resolvedFiles(at: root) {
             onDisk.insert(key)
             guard let stamp = Self.stamp(of: url) else { continue }
             if knownStamps[key] == stamp { continue }
@@ -507,6 +646,7 @@ public final class GraphStore {
             }
             let doc = Self.read(url: url, name: name, isJournal: isJournal)
             loaded[key] = doc
+            loadedNumbering[key] = nil
             loadedRevisions[key, default: 0] &+= 1
             // The file changed outside the app: whatever we last wrote is moot.
             pagePersistence.forget(pageKey: key)
@@ -516,6 +656,7 @@ public final class GraphStore {
         for listing in try cache.allPages() where listing.fileExists && !onDisk.contains(listing.nameKey) {
             try cache.removePage(key: listing.nameKey)
             loaded.removeValue(forKey: listing.nameKey)
+            loadedNumbering[listing.nameKey] = nil
             loadedRevisions.removeValue(forKey: listing.nameKey)
             affected.insert(listing.nameKey)
         }
@@ -523,11 +664,22 @@ public final class GraphStore {
         return affected
     }
 
+    /// Timestamp for a conflict copy's filename.
+    ///
+    /// Pinned to `en_US_POSIX`, which forces Gregorian and ASCII digits: under a
+    /// Thai or Japanese regional calendar an unpinned formatter writes `2569` or
+    /// `0008` as the year, and the file in `.knopo/conflicts/` ends up with a
+    /// nonsense name. Same pin as the pasted-image name in the editor.
+    static func conflictStamp(for date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        return formatter.string(from: date)
+    }
+
     private func saveConflictCopy(of doc: PageDocument) throws {
         try FileManager.default.createDirectory(at: conflictsDir, withIntermediateDirectories: true)
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
-        let stampStr = formatter.string(from: Date())
+        let stampStr = Self.conflictStamp(for: Date())
         let fileName = PageName.fileName(for: doc.name)
             .replacingOccurrences(of: ".md", with: "-\(stampStr).md")
         let text = PageSerializer.serialize(preamble: doc.preamble, blocks: doc.blocks)
@@ -543,7 +695,13 @@ public final class GraphStore {
     }
 
     public func updateConfig(_ transform: (inout GraphConfig) -> Void) throws {
+        let previous = config
         transform(&config)
-        try saveConfig()
+        do {
+            try saveConfig()
+        } catch {
+            config = previous
+            throw error
+        }
     }
 }

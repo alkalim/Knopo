@@ -31,7 +31,7 @@ struct AllPagesView: View {
         let _ = app.dataVersion
         let pages = app.allPages().filter {
             filter.isEmpty
-                || fuzzyMatch(query: filter, in: pageDisplayTitle($0.displayName))
+                || fuzzyMatch(query: filter, in: app.displayTitle(for: $0.displayName))
                 || fuzzyMatch(query: filter, in: $0.displayName)
         }
         let journals = pages.filter(\.isJournal).sorted {
@@ -47,7 +47,7 @@ struct AllPagesView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 if !inPane {
-                    Text("All Pages").font(.system(size: 24, weight: .bold))
+                    Text(SectionName.allPages).font(.system(size: 24, weight: .bold))
                 }
                 Spacer()
                 Button {
@@ -58,23 +58,11 @@ struct AllPagesView: View {
                 }
             }
             .padding(20)
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Filter pages…", text: $filter)
-                    .textFieldStyle(.plain)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(Color(nsColor: .textBackgroundColor))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
-                    )
-            )
-            .padding(.horizontal, 20)
-            .padding(.bottom, 8)
+            PageFilterField(text: $filter)
+                .frame(maxWidth: .infinity)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 8)
             List {
                 if let flat = groups.first(where: { $0.key.isEmpty })?.value {
                     pageSection("Pages", id: .pages, listings: flat)
@@ -87,7 +75,7 @@ struct AllPagesView: View {
                     )
                 }
                 if !journals.isEmpty {
-                    pageSection("Journal", id: .journal, listings: journals)
+                    pageSection(SectionName.journal, id: .journal, listings: journals)
                 }
             }
             .listStyle(.inset)
@@ -103,12 +91,12 @@ struct AllPagesView: View {
             HStack {
                 Image(systemName: listing.isJournal ? "calendar" : "doc.text")
                     .foregroundStyle(.secondary)
-                Text(pageDisplayTitle(listing.displayName))
+                Text(app.displayTitle(for: listing.displayName))
                 if !listing.fileExists {
                     Text("stub").font(.caption2).foregroundStyle(.tertiary)
                 }
                 Spacer()
-                Text("\(listing.blockCount)")
+                Text(verbatim: "\(listing.blockCount)")   // a number, not a key
                     .font(.caption).foregroundStyle(.tertiary)
             }
             .contentShape(Rectangle())
@@ -150,7 +138,7 @@ struct AllPagesView: View {
         let collapsed = filter.isEmpty
             && app.allPagesCollapsedSections.contains(id.encoded)
         return Button {
-            withAnimation(.easeInOut(duration: 0.15)) {
+            withAnimation(app.preferences.animationsEnabled ? .easeInOut(duration: 0.15) : nil) {
                 app.toggleAllPagesSection(id.encoded)
             }
         } label: {
@@ -205,7 +193,40 @@ struct AllPagesView: View {
             newPageShown = false
             nav.navigateToNewPage(named: newPageName)
         } catch {
-            NSAlert(error: error).runModal()
+            NSAlert(for: error).runModal()
+        }
+    }
+}
+
+private struct PageFilterField: NSViewRepresentable {
+    @Binding var text: String
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSSearchField {
+        let field = NSSearchField()
+        field.placeholderString = L("Filter pages…")
+        field.sendsSearchStringImmediately = true
+        field.sendsWholeSearchString = false
+        field.target = context.coordinator
+        field.action = #selector(Coordinator.searchChanged(_:))
+        field.stringValue = text
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return field
+    }
+
+    func updateNSView(_ field: NSSearchField, context: Context) {
+        context.coordinator.parent = self
+        if field.stringValue != text { field.stringValue = text }
+    }
+
+    final class Coordinator: NSObject {
+        var parent: PageFilterField
+        init(_ parent: PageFilterField) { self.parent = parent }
+
+        @objc func searchChanged(_ sender: NSSearchField) {
+            parent.text = sender.stringValue
         }
     }
 }

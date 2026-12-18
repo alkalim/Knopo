@@ -18,95 +18,57 @@ struct TagViewScreen: View {
     var body: some View {
         let _ = app.dataVersion
         let hits = (try? app.store.cache.blocks(taggedWith: tag)) ?? []
-        let groups = Dictionary(grouping: hits, by: \.pageDisplayName)
-            .sorted { $0.key.localizedCaseInsensitiveCompare($1.key) == .orderedAscending }
+        let pages = (try? app.store.cache.pages(taggedWith: tag)) ?? []
+        let groups = PageGroupOrder.sorted(Dictionary(grouping: pages + hits, by: \.pageDisplayName))
 
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                if !inPane {
-                    HStack {
-                        Text("#\(tag)")
-                            .font(.system(size: 24, weight: .bold))
+        let content = VStack(alignment: .leading, spacing: 12 * BlockRenderer.zoom) {
+            if !inPane {
+                HStack {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(verbatim: "#\(tag)")   // the tag is data, not a key
+                            .font(.system(size: BlockRenderer.pageTitleFontSize, weight: .bold))
                             .foregroundStyle(.purple)
-                        Text("\(hits.count) block\(hits.count == 1 ? "" : "s")")
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        ActionsMenu {
-                            Button(app.store.config.isFavouriteTag(tag)
-                                ? "Remove from Favourites" : "Add to Favourites") {
-                                app.toggleFavouriteTag(tag)
-                            }
-                            Divider()
-                            Button("Rename Tag…") {
-                                renameText = tag
-                                renameShown = true
-                            }
+                        if !pages.isEmpty {
+                            Text("\(pages.count) pages")
+                                .font(.system(size: BlockRenderer.baseFontSize))
+                                .foregroundStyle(.secondary)
+                        }
+                        if !hits.isEmpty || pages.isEmpty {
+                            Text("\(hits.count) blocks")
+                                .font(.system(size: BlockRenderer.baseFontSize))
+                                .foregroundStyle(.secondary)
                         }
                     }
-                    Text("Tag view — generated, read-only. Tags are labels, not pages.")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
-                }
-
-                ForEach(groups, id: \.key) { (page, groupHits) in
-                    VStack(alignment: .leading, spacing: 4) {
-                        // Journal pages show their pretty date, not the raw
-                        // ISO / Logseq filename form; navigation uses the key.
-                        Button(pageDisplayTitle(page)) {
-                            nav.navigate(to: .page(name: page))
+                    Spacer()
+                    ActionsMenu {
+                        Button(app.store.config.isFavouriteTag(tag)
+                            ? "Remove from Favourites" : "Add to Favourites") {
+                            app.toggleFavouriteTag(tag)
                         }
-                        .buttonStyle(.link)
-                        .font(.subheadline.weight(.semibold))
-                        ForEach(groupHits, id: \.blockID) { hit in
-                            tagHitRow(hit)
+                        Divider()
+                        Button("Rename Tag…") {
+                            renameText = tag
+                            renameShown = true
                         }
                     }
-                    .padding(.vertical, 4)
                 }
             }
-            .padding(20)
-            .frame(maxWidth: .infinity, alignment: .leading)
+
+            // Read-only results, laid out like Linked References.
+            BlockResultList(groups: groups, editable: false)
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+
+        return Group {
+            if inPane {
+                // The sidebar scrolls the whole card stack.
+                content
+            } else {
+                ScrollView { content }
+            }
         }
         .sheet(isPresented: $renameShown) { renameSheet }
-    }
-
-    private func tagHitRow(_ hit: BacklinkHit) -> some View {
-        let breadcrumb = (try? app.store.cache.breadcrumb(ofBlock: hit.blockID)) ?? []
-        return VStack(alignment: .leading, spacing: 2) {
-            if !breadcrumb.isEmpty {
-                Text(breadcrumb.map { line in
-                    let plain = InlineParser.plainText(InlineParser.parse(
-                        line.components(separatedBy: "\n").first ?? line))
-                    return plain.count > 30 ? String(plain.prefix(30)) + "…" : plain
-                }.joined(separator: " › "))
-                .font(.caption2).foregroundStyle(.tertiary)
-            }
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Circle().fill(Color.secondary.opacity(0.5))
-                    .frame(width: 5, height: 5).padding(.top, 5)
-                Text(AttributedString(BlockRenderer.render(
-                    content: hit.content,
-                    context: BlockRenderer.Context(
-                        resolveBlockRef: { [weak app] id in
-                            app?.store.resolveBlock(id)?.block.content
-                        },
-                        assetsDir: app.store.assetsDir,
-                        tables: false // raw source in a snippet row (§5.2)
-                    )
-                )))
-                .environment(\.openURL, OpenURLAction { url in
-                    nav.openURL(url, inSidebar: wantsSidebarClick())
-                    return .handled
-                })
-            }
-            .contentShape(Rectangle())
-            .onTapGesture {
-                nav.navigateToBlock(pageName: hit.pageDisplayName, blockID: hit.blockID,
-                                    content: hit.content, inSidebar: wantsSidebarClick())
-            }
-        }
-        .padding(.leading, 14)
-        .padding(.vertical, 1)
     }
 
     private var renameSheet: some View {
@@ -138,7 +100,7 @@ struct TagViewScreen: View {
             renameShown = false
             nav.navigate(to: .tag(newTag))
         } catch {
-            NSAlert(error: error).runModal()
+            NSAlert(for: error).runModal()
         }
     }
 }

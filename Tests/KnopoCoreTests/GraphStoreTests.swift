@@ -1,8 +1,185 @@
 import Testing
 import Foundation
+import GRDB
 @testable import KnopoCore
 
 @Suite struct GraphStoreTests {
+
+    @Test func embeddingMigrationKeepsCurrentIndexAndHashesExistingBlocks() throws {
+        let store = try makeGraph(["Notes": "alias:: Ideas\n- Café #work\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        let original = try #require(store.cache.searchBlocks("cafe").first)
+        // Recreate main's version 10 schema before the embedding table existed.
+        let db = try DatabaseQueue(path: store.dotDir.appendingPathComponent("cache.db").path)
+        try db.write {
+            try $0.execute(sql: """
+                DROP TABLE block_embeddings;
+                ALTER TABLE blocks DROP COLUMN content_hash;
+                DELETE FROM grdb_migrations WHERE identifier = 'v5-block-embeddings';
+                """)
+        }
+        try store.cache.setIndexVersion(10)
+        let reopened = try GraphStore(root: store.root)
+        expectEqual(reopened.cache.indexStats.full, 0)
+        expectEqual(try reopened.cache.canonicalPageKey(for: "Ideas"), "notes")
+        let pending = try #require(reopened.cache.pendingEmbeddingInputs(modelID: "e5").first)
+        expectEqual(pending.blockID, original.blockID)
+        expectEqual(pending.contentHash, embeddingContentHash(original.content))
+    }
+
+    @Test func underscoreEmphasisRefreshesIndexedTags() throws {
+        let store = try makeGraph(["Notes": "- _#work_\n", "Other": "- [[Notes]] ![](img_1.png)\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        let db = try DatabaseQueue(path: store.dotDir.appendingPathComponent("cache.db").path)
+        try db.write { try $0.execute(sql: "DELETE FROM tags") }
+        try store.cache.setIndexVersion(9)
+        let reopened = try GraphStore(root: store.root)
+        expectEqual(reopened.cache.indexStats.full, 1)
+        expectEqual(try reopened.cache.blocks(taggedWith: "work").map(\.content), ["_#work_"])
+    }
+
+    @Test func parserUpgradeRepairsTasksAndReferencesInExistingFiles() throws {
+        let source = "- [ ] open\n- [X] closed\n- ``a ` [[Example]]``\n"
+        let store = try makeGraph(["List": source, "Other": "- unaffected\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        let db = try DatabaseQueue(path: store.dotDir.appendingPathComponent("cache.db").path)
+        try db.write { db in
+            try db.execute(sql: "UPDATE blocks SET todo = NULL")
+            try db.execute(sql: """
+                INSERT INTO page_refs (block_id, page_key, target_key, target_display)
+                SELECT id, page_key, 'example', 'Example' FROM blocks WHERE content LIKE '%[[Example]]%'
+                """)
+        }
+        expectEqual(try store.cache.backlinks(of: "example").count, 1)
+        try store.cache.setIndexVersion(8)
+        let reopened = try GraphStore(root: store.root)
+        for (keyword, content) in [("TODO", "[ ] open"), ("DONE", "[X] closed")] {
+            let query = try #require(QueryParser.parse(keyword))
+            expectEqual(try reopened.cache.runQuery(query, limit: 10).hits.map(\.content), [content])
+        }
+        expectTrue(try reopened.cache.backlinks(of: "example").isEmpty)
+        expectEqual(reopened.cache.indexStats.full, 1)
+        expectEqual(try String(contentsOf: store.fileURL(forPageNamed: "List"), encoding: .utf8), source)
+    }
+
+    @Test func existingCacheFindsCancelledTasksWithoutReindexingPages() throws {
+        let text = "- CANCELLED buy milk\n- CANCELLED\n- CANCELLEDLY plain\n- cancelled plain\n- DONE finished\n"
+        let store = try makeGraph(["Tasks": text])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        let db = try DatabaseQueue(path: store.dotDir.appendingPathComponent("cache.db").path)
+        try db.write {
+            try $0.execute(sql: "UPDATE blocks SET todo = NULL WHERE todo = 'CANCELLED'")
+            try $0.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'v9-cancelled-tasks'")
+        }
+        let reopened = try GraphStore(root: store.root)
+        let cancelled = try #require(QueryParser.parse("CANCELLED"))
+        let closed = try #require(QueryParser.parse("(task DONE CANCELLED)"))
+        expectEqual(try reopened.cache.runQuery(cancelled, limit: 10).hits.map(\.content),
+                    ["CANCELLED buy milk", "CANCELLED"])
+        expectEqual(try reopened.cache.runQuery(closed, limit: 10).total, 3)
+        expectEqual(reopened.cache.indexStats.full, 0)
+        expectEqual(reopened.cache.indexStats.incremental, 0)
+    }
+
+    @Test func parserUpgradeSkipsNonUTF8Files() throws {
+        let store = try makeGraph(["Other": "- unchanged\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        let url = store.fileURL(forPageNamed: "Legacy")
+        try Data([0xff, 0xfe, 0x41, 0x00]).write(to: url)
+        try store.cache.indexPage(PageDocument(name: "Legacy", fileExists: true),
+                                  stamp: GraphStore.stamp(of: url))
+        try store.cache.setIndexVersion(7)
+        let reopened = try GraphStore(root: store.root)
+        expectEqual(reopened.cache.indexVersion, CacheDB.indexVersion)
+        expectEqual(try reopened.cache.searchBlocks("unchanged").count, 1)
+        expectEqual(try Data(contentsOf: url), Data([0xff, 0xfe, 0x41, 0x00]))
+    }
+
+    @Test func olderIndexesDiscoverDashlessHeadingsWithoutRewritingFiles() throws {
+        let text = "status:: open\n# Heading [[Target]] #match\n  status:: closed\n- body\n"
+        let store = try makeGraph(["Logseq": text, "Other": "- ordinary `inline` example\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        let url = store.fileURL(forPageNamed: "Logseq")
+        try store.cache.indexPage(PageDocument(name: "Logseq", blocks: [Block(content: "body")],
+                                              fileExists: true), stamp: GraphStore.stamp(of: url))
+        try store.cache.setIndexVersion(7)
+        let reopened = try GraphStore(root: store.root)
+        expectEqual(reopened.cache.indexVersion, CacheDB.indexVersion)
+        expectEqual(try reopened.cache.searchBlocks("Heading").count, 1)
+        expectEqual(try reopened.cache.backlinks(of: PageName.key("Target")).count, 1)
+        expectEqual(try reopened.cache.blocks(taggedWith: "match").count, 1)
+        expectEqual(reopened.cache.indexStats.full, 1)
+        expectEqual(try String(contentsOf: url, encoding: .utf8), text)
+    }
+
+    @Test func oldIndexVersionsRebuildUnchangedCRLFFiles() throws {
+        let store = try makeGraph([
+            "Windows": "title\r\n- one #match\r\n  knopo.list-type:: ordered\r\n- two [[Target]]\r\n",
+            "Unix": "- untouched unix\n",
+        ])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        let unixID = try #require(try store.cache.searchBlocks("untouched").first?.blockID)
+        let url = store.fileURL(forPageNamed: "Windows")
+        try store.cache.indexPage(PageDocument(name: "Windows", blocks: [], fileExists: true),
+                                  stamp: GraphStore.stamp(of: url))
+        try store.cache.setIndexVersion(6)
+        let reopened = try GraphStore(root: store.root)
+        expectEqual(reopened.cache.indexVersion, CacheDB.indexVersion)
+        expectEqual(try reopened.cache.blocks(taggedWith: "match").count, 1)
+        expectEqual(try reopened.cache.backlinks(of: "target").count, 1)
+        expectEqual(try reopened.cache.numberingOutline(onPageNamed: "Windows").count, 2)
+        expectEqual(reopened.cache.indexStats.full, 1)
+        expectEqual(reopened.cache.indexStats.incremental, 0)
+        expectEqual(try reopened.cache.searchBlocks("untouched").first?.blockID, unixID)
+        let sameVersion = try GraphStore(root: store.root)
+        expectEqual(sameVersion.cache.indexStats.full, 0)
+        expectEqual(sameVersion.cache.indexStats.incremental, 0)
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func rebuildFreesPersistedIDsUnderObsoleteKeys(orphan: Bool, upgrade: Bool) throws {
+        let id = UUID()
+        let store = try makeGraph(["Current": "- target #match\n  id:: \(id)\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        // Simulate an older page-key policy, or a damaged cache with no owning page.
+        let db = try DatabaseQueue(path: store.dotDir.appendingPathComponent("cache.db").path)
+        try db.write { db in
+            for table in ["blocks", "blocks_fts", "page_refs", "block_refs", "tags", "props", "page_props"] {
+                try db.execute(sql: "UPDATE \(table) SET page_key = 'obsolete' WHERE page_key = 'current'")
+            }
+            try db.execute(sql: "UPDATE pages SET name_key = 'obsolete' WHERE name_key = 'current'")
+            if orphan { try db.execute(sql: "DELETE FROM pages") }
+        }
+        let rebuilt: GraphStore
+        if upgrade {
+            try store.cache.setIndexVersion(5)
+            rebuilt = try GraphStore(root: store.root)
+        } else {
+            try store.indexMaintenance.rebuild()
+            rebuilt = store
+        }
+        expectFalse(rebuilt.isLoaded("Current"))
+        expectEqual(try rebuilt.cache.locateBlock(id)?.pageKey, "current")
+        expectEqual(rebuilt.resolveBlock(id)?.block.content, "target #match")
+        expectEqual(try rebuilt.cache.blocks(taggedWith: "match").map(\.blockID), [id])
+        let leftovers = try db.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM blocks_fts WHERE page_key = 'obsolete'")
+        }
+        expectEqual(leftovers, 0)
+    }
+
+    /// A conflict copy's filename must carry the Gregorian year whatever the
+    /// region's calendar is - a Buddhist calendar would write 2569 (phase 2c).
+    @Test func conflictFilenameStampIsGregorianAndASCII() {
+        var comps = DateComponents()
+        comps.year = 2026; comps.month = 6; comps.day = 10
+        comps.hour = 14; comps.minute = 30; comps.second = 5
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone.current
+        let date = cal.date(from: comps)!
+
+        expectEqual(GraphStore.conflictStamp(for: date), "20260610-143005")
+    }
     /// A save whose serialized text matches what is already on disk must not
     /// rewrite the file: every rewrite is a fresh version on file-versioning
     /// cloud storage, and a whole-page reindex besides.
@@ -97,6 +274,30 @@ import Foundation
         if let id = backlinks.first?.blockID {
             expectEqual(try store.cache.breadcrumb(ofBlock: id), [])
         }
+    }
+
+    @Test func backlinksKeepDocumentOrderAndBatchBreadcrumbs() throws {
+        let store = try makeGraph([
+            "Notes": "- Root\n  - Zed [[Target]]\n    - Alpha [[Target]]\n  - Beta [[Target]]\n",
+        ])
+        let hits = try store.cache.backlinks(of: "target")
+        // Preorder, not alphabetical: a parent comes before its child.
+        expectEqual(hits.map(\.content), ["Zed [[Target]]", "Alpha [[Target]]", "Beta [[Target]]"])
+        let crumbs = try store.cache.breadcrumbs(ofBlocks: hits.map(\.blockID))
+        expectEqual(crumbs[hits[0].blockID]?.map(\.content), ["Root"])
+        expectEqual(crumbs[hits[1].blockID]?.map(\.content), ["Root", "Zed [[Target]]"])
+        expectEqual(crumbs[hits[1].blockID]?.last?.id, hits[0].blockID)
+        expectEqual(crumbs[hits[2].blockID]?.map(\.content), ["Root"])
+        let root = try #require(crumbs[hits[0].blockID]?.first?.id)
+        expectTrue(try store.cache.breadcrumbs(ofBlocks: [root]).isEmpty)
+    }
+
+    @Test func taggedBlocksKeepDocumentOrder() throws {
+        let store = try makeGraph([
+            "Notes": "- Zed #idea\n  - Alpha #idea\n- Beta #idea\n",
+        ])
+        expectEqual(try store.cache.blocks(taggedWith: "idea").map(\.content),
+                    ["Zed #idea", "Alpha #idea", "Beta #idea"])
     }
 
     @Test func blockRefCountsAsPageBacklink() throws {
@@ -197,6 +398,78 @@ import Foundation
         expectEqual(try store.cache.backlinks(of: "new name").count, 1)
     }
 
+    @Test func mergeIgnoresUnsavedWritingRowInBacklink() throws {
+        let store = try makeGraph(["Red": "- red\n", "Blue": "- blue\n", "Notes": "- [[Red]]\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        var notes = store.page(named: "Notes")
+        notes.blocks.append(Block())
+        store.updatePage(notes)
+        let merge = try store.mergePage(from: "Red", into: "Blue")
+        let url = store.fileURL(forPageNamed: "Notes")
+        expectEqual(try String(contentsOf: url, encoding: .utf8), "- [[Blue]]\n")
+        notes = store.page(named: "Notes")
+        notes.blocks.append(Block())
+        store.updatePage(notes)
+        try store.savePage(named: "Notes")
+        try store.apply(merge, undo: true)
+        expectEqual(try String(contentsOf: url, encoding: .utf8), "- [[Red]]\n")
+    }
+
+    @Test func mergeUndoAndRedoKeepFoldAndCopiedBlockID() throws {
+        let store = try makeGraph(["Red": "- parent\n  - child\n", "Blue": "- blue\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        let merge = try store.mergePage(from: "Red", into: "Blue")
+        var blue = store.page(named: "Blue")
+        let parent = blue.blocks[1].id
+        blue.blocks[1].collapsed = true
+        store.updatePage(blue)
+        try store.persistBlockID(parent, inPageNamed: "Blue")
+        try store.apply(merge, undo: true)
+        expectTrue(store.page(named: "Red").blocks[0].collapsed)
+        expectEqual(try GraphStore(root: store.root).resolveBlock(parent)?.pageName, "Red")
+        try store.apply(merge, undo: false)
+        expectTrue(store.page(named: "Blue").blocks[1].collapsed)
+        expectEqual(try GraphStore(root: store.root).resolveBlock(parent)?.pageName, "Blue")
+    }
+
+    @Test func confirmedMergeAcceptsCaseVariantOfLoadedStub() throws {
+        let store = try makeGraph(["Blue": "- [[Red]]\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        _ = store.page(named: "red")
+        let merge = try store.mergePage(from: "Red", into: "Blue")
+        expectEqual(store.page(named: "Blue").blocks.map(\.content), ["[[Blue]]"])
+        try store.apply(merge, undo: true)
+        expectFalse(store.page(named: "Red").fileExists)
+        expectEqual(store.page(named: "Blue").blocks.map(\.content), ["[[Red]]"])
+    }
+
+    @Test func failedMergeRestoresPagesAndCanBeRetried() throws {
+        let id = UUID()
+        let store = try makeGraph(["Old": "- source\n  id:: \(id)\n", "New": "- [[Old]]\n",
+                                   "Notes": "- see [[Old]]\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        try store.updateConfig { $0.toggleFavourite("Old") }
+        let fm = FileManager.default
+        try fm.removeItem(at: store.configURL)
+        try fm.createDirectory(at: store.configURL, withIntermediateDirectories: false)
+        #expect(throws: (any Error).self) { try store.mergePage(from: "Old", into: "New") }
+        expectEqual(store.page(named: "New").blocks.map(\.content), ["[[Old]]"])
+        let notesURL = store.fileURL(forPageNamed: "Notes")
+        expectEqual(try String(contentsOf: notesURL, encoding: .utf8), "- see [[Old]]\n")
+        expectEqual(try store.cache.locateBlock(id)?.pageKey, "old")
+        expectEqual(store.config.favourites, ["Old"])
+        try fm.removeItem(at: store.configURL)
+        let merge = try store.mergePage(from: "Old", into: "New")
+        expectEqual(try String(contentsOf: notesURL, encoding: .utf8), "- see [[New]]\n")
+        expectEqual(try store.cache.locateBlock(id)?.pageKey, "new")
+        expectEqual(store.config.favourites, ["New"])
+
+        let url = store.fileURL(forPageNamed: "New")
+        try Data("- external edit\n".utf8).write(to: url)
+        #expect(throws: GraphError.self) { try store.apply(merge, undo: true) }
+        expectEqual(try String(contentsOf: url, encoding: .utf8), "- external edit\n")
+    }
+
     @Test func renameLoadedPageKeepsBlocks() throws {
         // Reproduces the live-editing case: the page is loaded in memory, so its
         // blocks keep the same ids the index holds. Re-indexing under the new
@@ -228,6 +501,14 @@ import Foundation
         try store.updateConfig { $0.toggleFavourite("Fav") }
         try store.renamePage(from: "Fav", to: "Fav2")
         expectEqual(store.config.favourites, ["Fav2"])
+    }
+
+    @Test func underscoreBoundariesInTagsAndUnlinkedMentions() throws {
+        let store = try makeGraph(["Notes": "- _#work_ and #work_\n- _Project X_\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        try store.renameTag(from: "work", to: "done")
+        expectEqual(store.page(named: "Notes").blocks.first?.content, "_#done_ and #work_")
+        expectEqual(try store.cache.unlinkedReferences(toPageNamed: "Project X").map(\.content), ["_Project X_"])
     }
 
     @Test func renameTag() throws {
@@ -323,7 +604,9 @@ import Foundation
         let journals = try store.cache.journalPages()
         expectEqual(journals.map(\.nameKey), ["2026-06-11", "2026-06-10"])
         expectEqual(try store.cache.backlinks(of: "2026-06-11").count, 1)
-        expectEqual(store.page(named: "2026-06-10").displayTitle, "Jun 10th, 2026")
+        expectEqual(
+            store.page(named: "2026-06-10").displayTitle(using: JournalDateFormat(rawValue: "MMM d{ordinal}, yyyy"), locale: Locale(identifier: "en_US")),
+            "Jun 10th, 2026")
     }
 
     @Test func isoReferenceResolvesToUnderscoreJournal() throws {
@@ -343,7 +626,7 @@ import Foundation
         let day = store.page(named: "2026-06-10")
         expectTrue(day.fileExists)
         expectEqual(day.blocks.first?.content, "the imported day")
-        expectEqual(day.displayTitle, "Jun 10th, 2026")
+        expectEqual(day.displayTitle(using: JournalDateFormat(rawValue: "MMM d{ordinal}, yyyy"), locale: Locale(identifier: "en_US")), "Jun 10th, 2026")
         // No stub created for the ISO spelling.
         expectEqual(try store.cache.stubPageNames(), [])
     }
@@ -421,11 +704,42 @@ import Foundation
 
     @Test func incrementalSyncSkipsUnchangedFiles() throws {
         let store = try makeGraph(["A": "- a\n"])
-        // Second sync with same stamps re-touches nothing (no error = pass);
-        // force rebuild re-creates the index from files.
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        let initial = store.cache.indexStats
+        expectEqual(initial.full + initial.incremental, 1)
+
         try store.synchronizeIndex()
+        expectEqual(store.cache.indexStats, initial)
+
+        // A changed file must still be indexed by an ordinary sync.
+        try Data("- changed content\n".utf8).write(to: store.fileURL(forPageNamed: "A"))
+        try store.synchronizeIndex()
+        let changed = store.cache.indexStats
+        expectEqual(changed.full + changed.incremental, initial.full + initial.incremental + 1)
+        expectEqual(try store.cache.searchBlocks("changed").first?.content, "changed content")
+
+        try store.synchronizeIndex()
+        expectEqual(store.cache.indexStats, changed)
+
+        // Force ignores the unchanged stamp and rebuilds the page.
         try store.synchronizeIndex(force: true)
+        let forced = store.cache.indexStats
+        expectEqual(forced.full + forced.incremental, changed.full + changed.incremental + 1)
         expectEqual(try store.cache.allPages().count, 1)
         expectEqual(try store.cache.allPages().first?.displayName, "A")
+    }
+
+    @Test func indexMaintenanceRebuildsPagesAndPreservesRecents() throws {
+        let store = try makeGraph(["A": "- alpha\n", "B": "- beta\n"])
+        try store.cache.recordVisit(pageKey: "a")
+        try store.indexMaintenance.rebuild()
+        let rebuiltSize = try #require(store.indexMaintenance.sizeOnDisk())
+        try store.indexMaintenance.rebuild()
+
+        expectEqual(Set(try store.cache.allPages().map(\.displayName)), Set(["A", "B"]))
+        expectEqual(try store.cache.searchBlocks("alpha").first?.pageDisplayName, "A")
+        expectEqual(try store.cache.recentPageKeys(), ["a"])
+        expectTrue(rebuiltSize > 0)
+        expectEqual(store.indexMaintenance.sizeOnDisk(), Optional(rebuiltSize))
     }
 }
