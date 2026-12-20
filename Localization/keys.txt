@@ -25,7 +25,6 @@ Add a topic to search within these journal dates.	Ask recognized a journal perio
 Add to Favourites
 All Pages	Sidebar section and window title: the page list
 Animations
-Answers and retrieval stay on this Mac.
 Appearance
 Appearance preview
 Apple Intelligence does not support the question's language.	Ask Your Notes availability
@@ -33,6 +32,7 @@ Apple Intelligence is not currently available.	Ask Your Notes availability
 Apple Intelligence is still preparing its on-device model.	Ask Your Notes availability
 Ask
 Ask Your Notes
+Ask a question about your notes
 Ask is not available for the current system language.	Ask Your Notes availability
 Ask requires an Apple-silicon Mac that supports Apple Intelligence.	Ask Your Notes availability
 Ask requires macOS 26 and Apple Intelligence.	Ask Your Notes availability
@@ -47,6 +47,7 @@ Can’t redo this merge	Merge redo alert title
 Can’t undo this merge	Merge undo alert title
 Checking Apple Intelligence…
 Choose a graph folder (or create a new one). It will hold your pages as Markdown files.	Open-graph file picker explanation
+Close
 Close All Right Panes
 Close Other Panes
 Close the quoted literal in the date format.	Custom journal date pattern: an apostrophe was left open
@@ -90,13 +91,13 @@ Find in Page
 Find in page	Find bar search field placeholder
 Forward
 Go to note
-Go to supporting block
 Graph Settings Error
 Graph Settings — %@
 Graph Settings…
 Gray	Block background color
 Green	Block background color
 How journal titles are displayed, in every graph. Markdown filenames and links always use the canonical format and remain unchanged.
+I couldn’t verify a summary. Here are selected journal entries.
 I couldn’t verify an answer. These notes matched your search.
 ISO 8601	Journal date format: 2026-06-10, the same form as the filename
 Increase Line Spacing
@@ -126,8 +127,10 @@ New Tab
 New name
 New tag name
 Next match
+No clear priorities found. Here are some open tasks.
 No matches
 No matching blocks
+No open tasks found.	Ask found no open task blocks in the selected scope.
 No page named “%@”	Error alert; the placeholder is the page name
 No related blocks.
 No relevant notes were found for that question.	Ask Your Notes error
@@ -144,6 +147,7 @@ Open in Default App
 Open in Main View
 Open in New Window
 Open in Sidebar
+Open tasks marked as high priority
 Open this block. ⌘-click or Shift-click to open in the right sidebar.
 Orange	Block background color
 Page Property
@@ -154,6 +158,7 @@ Place {ordinal} immediately after d.	Custom journal date pattern. {ordinal} and 
 Preparing for natural language search
 Previous (⇧⌘G) / Next (⌘G)
 Previous match
+Processed on this Mac
 Purple	Block background color
 Quick Look
 Reading relevant notes…
@@ -172,6 +177,7 @@ Rename Page…
 Rename Tag
 Rename Tag…
 Reset Line Spacing
+Response to “%@”
 Retry
 Reveal in Finder
 Search
@@ -179,12 +185,14 @@ Search Index
 Search model
 Search pages and blocks…
 Select All
+Selected journal entries · %@
 Settings
 Show brackets around page links
 Similar
 Some files could not be imported.	Alert title after failed image or PDF imports
 Start typing, or / for commands	Placeholder in the only, empty block of a page
 Still preparing your notes — an answer may miss some of them.
+Suggested priorities based on selected open tasks
 System	Appearance theme
 System follows the macOS Reduce Motion setting.
 Tags
@@ -199,6 +207,7 @@ The page “%@” has changed.	Merge conflict. The placeholder is the page name.
 The relevant notes could not fit in the on-device model context.	Ask Your Notes error
 The retrieved notes use a language Apple Intelligence does not support.	Ask Your Notes error
 Theme
+There are no journal entries to summarize for these dates.	The selected journal period has no eligible text.
 This date format produces no text.	Custom journal date pattern: valid syntax, but renders nothing
 This property changed elsewhere. Reload it before editing.	Inline page property edit conflict
 Today
@@ -218,8 +227,7 @@ Use name:: value on one line.	Invalid inline page property source
 Use {ordinal} at most once.	Custom journal date pattern. {ordinal} is literal syntax - do not translate it
 Use “/” for namespaces, e.g. Projects/Outliner
 Uses Unicode date patterns. Add {ordinal} immediately after d for an ordinal day, where the language has one.	Help under the custom journal date field. {ordinal} and d are literal syntax - do not translate them. The surrounding explanation should be translated
-What did I decide about…?
-Writing an answer from them…
+Writing an answer…
 Yellow	Block background color
 You can still undo earlier edits on pages the merge didn’t change.	Explains which edits can still be undone after a merge conflict
 Zoom In

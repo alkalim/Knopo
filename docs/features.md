@@ -405,6 +405,17 @@ For a journal search, include a period such as “yesterday”, “last month”
 uses journal dates and excludes ordinary pages. Without a displayed
 date range, Ask searches the whole graph.
 
+For a general recap, try “Give me yesterday’s highlights.” Ask samples
+entries across the selected days and links back to the original blocks.
+For a weekly recap, Ask summarizes each day separately and shows the
+highlights in date order. Busy days may have more entries than fit.
+Include a topic to focus the summary on one subject.
+
+Try “Prioritize my to-do list.” Ask checks open `TODO` and `[ ]` blocks for
+`#urgent`, `#important`, `#critical`, `[#A]` or a high, urgent or critical
+`priority` property. If none are marked, Ask can suggest where to start
+from a sample of open tasks. Click a result to open the original task.
+
 ## Images and PDFs
 
 Drag images or PDFs from Finder into the outline, or copy the files in Finder

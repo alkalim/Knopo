@@ -20,8 +20,14 @@ struct AskJournalWindow {
         let matches = input.matches(of: pattern)
         guard matches.count == 1, let match = matches.first else { return nil }
         let qualifier = match.qualifier?.lowercased()
-        guard qualifier != "before", qualifier != "after", qualifier != "until",
-              !input[match.range.upperBound...].starts(with: #/(?i)\s+of\b/#) else { return nil }
+        guard qualifier != "before", qualifier != "after", qualifier != "until" else { return nil }
+        var endOfPeriod = match.range.upperBound
+        if let join = input[endOfPeriod...].prefixMatch(of: #/(?i)\s+of\b/#) {
+            // A rolling period can qualify a subject. The last day of a trip
+            // has no reliable calendar date.
+            guard match.period?.lowercased() == "past" else { return nil }
+            endOfPeriod = join.range.upperBound
+        }
         let today = calendar.startOfDay(for: now)
         let start: Date
         let end: Date
@@ -64,7 +70,7 @@ struct AskJournalWindow {
         }
         let padding = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ","))
         let before = input[..<match.range.lowerBound].trimmingCharacters(in: padding)
-        let after = input[match.range.upperBound...].trimmingCharacters(in: padding)
+        let after = input[endOfPeriod...].trimmingCharacters(in: padding)
         let space = !before.isEmpty && after.first?.isPunctuation == false ? " " : ""
         let first = JournalDate(date: start, calendar: calendar)
         let last = JournalDate(date: qualifier == "since" ? today : end, calendar: calendar)

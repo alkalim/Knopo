@@ -1756,6 +1756,80 @@ public final class CacheDB: @unchecked Sendable {
         }
     }
 
+    /// Prefer explicit priority markers across the whole selection. Only offer
+    /// unmarked tasks for suggestions when there are no marked tasks.
+    public func openTasks(
+        in range: ClosedRange<JournalDate>?, limit: Int
+    ) throws -> (tasks: [SearchHit], marked: Bool) {
+        guard limit > 0 else { return ([], false) }
+        return try dbQueue.read { db in
+            var args = StatementArguments()
+            if let range { args += [range.lowerBound.pageName, range.upperBound.pageName] }
+            args += [limit]
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT b.id, b.page_key, p.display_name, b.content,
+                       (EXISTS (SELECT 1 FROM tags t WHERE t.block_id = b.id
+                                AND t.tag IN ('urgent', 'important', 'critical'))
+                        OR EXISTS (SELECT 1 FROM props x WHERE x.block_id = b.id
+                                   AND lower(x.key) = 'priority' AND lower(trim(x.value)) IN ('high', 'urgent', 'critical'))
+                        OR b.content LIKE 'TODO [#A] %' OR b.content LIKE '[ ] [#A] %') AS marked
+                FROM blocks b JOIN pages p ON p.name_key = b.page_key
+                WHERE b.todo = 'TODO' AND trim(b.content) NOT IN ('TODO', '[ ]')
+                    \(range == nil ? "" : "AND p.journal_date BETWEEN ? AND ?")
+                ORDER BY marked DESC, p.journal_date DESC, p.display_name COLLATE NOCASE, b.position
+                LIMIT ?
+                """, arguments: args)
+            let marked: Bool = rows.first?["marked"] ?? false
+            let tasks = rows.compactMap { row -> SearchHit? in
+                guard row["marked"] as Bool == marked, let id = UUID(uuidString: row["id"]) else { return nil }
+                return SearchHit(blockID: id, pageKey: row["page_key"],
+                                 pageDisplayName: row["display_name"], content: row["content"])
+            }
+            return (tasks, marked)
+        }
+    }
+
+    /// Visit each day before taking another block from the same day.
+    /// Sample across the period and within each day in case the prompt fills up.
+    public func journalOverview(in range: ClosedRange<JournalDate>, limit: Int) throws -> [SearchHit] {
+        guard limit > 0 else { return [] }
+        return try dbQueue.read { db in
+            let cursor = try Row.fetchCursor(db, sql: """
+                WITH days AS (
+                    SELECT name_key, display_name, journal_date,
+                           NTILE(4) OVER (ORDER BY journal_date DESC) AS period
+                    FROM pages WHERE journal_date BETWEEN ? AND ?
+                ), sections AS (
+                    SELECT b.id, b.position, d.display_name, d.journal_date, d.period,
+                           NTILE(4) OVER (PARTITION BY b.page_key ORDER BY b.position) AS section
+                    FROM days d JOIN blocks b ON b.page_key = d.name_key
+                    WHERE \(embeddingEligibleSQL(alias: "b"))
+                ), ranked AS (
+                    SELECT id, display_name, journal_date, period, section,
+                           ROW_NUMBER() OVER (PARTITION BY journal_date, section ORDER BY position) AS ordinal
+                    FROM sections
+                ), ordered AS (
+                    SELECT id, display_name, ordinal, section, period,
+                           ROW_NUMBER() OVER (PARTITION BY period, ordinal, section ORDER BY journal_date DESC) AS turn
+                    FROM ranked
+                )
+                SELECT b.id, b.page_key, o.display_name, substr(b.content, 1, 1000) AS excerpt
+                FROM ordered o JOIN blocks b ON b.id = o.id
+                ORDER BY o.ordinal, o.section, o.turn, o.period
+                """, arguments: [range.lowerBound.pageName, range.upperBound.pageName])
+            var seen = Set<String>()
+            var hits: [SearchHit] = []
+            while hits.count < limit, let row = try cursor.next() {
+                try Task.checkCancellation()
+                let text: String = row["excerpt"]
+                guard seen.insert(text).inserted, let id = UUID(uuidString: row["id"]) else { continue }
+                hits.append(SearchHit(blockID: id, pageKey: row["page_key"],
+                                      pageDisplayName: row["display_name"], content: text))
+            }
+            return hits
+        }
+    }
+
     /// Direct structural context for an Ask evidence block. Each returned row
     /// keeps its own id so generated citations can point to the block that
     /// actually contains the supporting evidence sentence.

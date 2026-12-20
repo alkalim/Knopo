@@ -312,6 +312,77 @@ import Testing
         expectEqual(hits.map(\.blockID), [recent.id])
     }
 
+    @Test func taskPrioritiesUseOpenStateAndMarkersBeforeLimiting() throws {
+        let cache = try CacheDB()
+        let tagged = Block(content: "[ ] Seal the roof #Urgent")
+        let marked = Block(content: "TODO Reserve a van", properties: [.init(key: "Priority", value: "High")])
+        let letter = Block(content: "TODO [#A] Order tiles")
+        let checkbox = Block(content: "[ ] [#A] Call the builder")
+        let blocks = [Block(content: "TODO Water plants"), Block(content: "DONE Book hotel #urgent"),
+                      Block(content: "[x] Pack bags #important"), Block(content: "CANCELLED Trip #urgent"),
+                      Block(content: "Reminder #important"), tagged, marked, letter, checkbox]
+        try cache.indexPage(PageDocument(name: "Repairs", blocks: blocks), stamp: nil)
+        let result = try cache.openTasks(in: nil, limit: 4)
+        expectTrue(result.marked)
+        expectEqual(result.tasks.map(\.blockID), [tagged.id, marked.id, letter.id, checkbox.id])
+    }
+
+    @Test func taskPriorityWindowExcludesOtherPagesBeforeCheckingMarkers() throws {
+        let cache = try CacheDB()
+        let day = try #require(JournalDate(pageName: "2025-03-15"))
+        let open = Block(content: "TODO Collect the keys")
+        try cache.indexPage(PageDocument(name: day.pageName, blocks: [open], isJournal: true), stamp: nil)
+        try cache.indexPage(PageDocument(name: "Trips", blocks: [Block(content: "TODO Pack #urgent")]), stamp: nil)
+        let result = try cache.openTasks(in: day...day, limit: 6)
+        expectFalse(result.marked)
+        expectEqual(result.tasks.map(\.blockID), [open.id])
+        let next = day.adding(days: 1)
+        expectTrue(try cache.openTasks(in: next...next, limit: 6).tasks.isEmpty)
+    }
+
+    @Test func journalOverviewIncludesQuietDaysBeforeMoreFromBusyDays() throws {
+        let cache = try CacheDB()
+        let day = try #require(JournalDate(pageName: "2025-03-15"))
+        let quiet = Block(content: "Photographed the lunar eclipse")
+        let busy = [Block(content: "Repaired the lens"), Block(content: "Ordered a tripod")]
+        try cache.indexPage(PageDocument(name: day.pageName, blocks: [quiet], isJournal: true), stamp: nil)
+        try cache.indexPage(PageDocument(name: day.adding(days: 1).pageName,
+                                         blocks: [Block(content: "```swift\nlet a = 0\n```")] + busy,
+                                         isJournal: true), stamp: nil)
+        try cache.indexPage(PageDocument(name: day.adding(days: -1).pageName,
+                                         blocks: [Block(content: "Older entry")], isJournal: true), stamp: nil)
+        try cache.indexPage(PageDocument(name: "Manual", blocks: [Block(content: "Undated")]), stamp: nil)
+        let range = day...day.adding(days: 1)
+        let hits = try cache.journalOverview(in: range, limit: 2)
+        expectEqual(hits.map(\.blockID), [busy[0].id, quiet.id])
+        expectEqual(try cache.journalOverview(in: range, limit: 10).count, 3)
+    }
+
+    @Test func journalOverviewSamplesBeyondTheStartOfABusyDay() throws {
+        let cache = try CacheDB()
+        let day = try #require(JournalDate(pageName: "2025-03-15"))
+        let entries = (0..<16).map { Block(content: "Plot \($0)") }
+        try cache.indexPage(PageDocument(name: day.pageName, blocks: entries, isJournal: true), stamp: nil)
+        let hits = try cache.journalOverview(in: day...day, limit: 4)
+        expectEqual(hits.map(\.content), ["Plot 0", "Plot 4", "Plot 8", "Plot 12"])
+    }
+
+    @Test func journalOverviewSpreadsExcerptsAcrossLongPeriods() throws {
+        let cache = try CacheDB()
+        let start = try #require(JournalDate(pageName: "2025-01-01"))
+        for day in 0..<32 {
+            let blocks = [Block(content: "Log"), Block(content: "Day \(day) " + String(repeating: "x", count: 1200))]
+            try cache.indexPage(PageDocument(name: start.adding(days: day).pageName,
+                                             blocks: blocks, isJournal: true), stamp: nil)
+        }
+        let hits = try cache.journalOverview(in: start...start.adding(days: 31), limit: 8)
+        expectEqual(hits.count, 8)
+        expectEqual(hits.filter { $0.content == "Log" }.count, 1)
+        expectTrue(hits.contains { $0.pageKey <= start.adding(days: 7).pageName })
+        expectTrue(hits.contains { $0.pageKey >= start.adding(days: 24).pageName })
+        expectTrue(hits.allSatisfy { $0.content.count <= 1000 })
+    }
+
     @Test func askDateRangeAlsoRestrictsSemanticMatches() throws {
         let cache = try CacheDB()
         let day = try #require(JournalDate(pageName: "2025-04-04"))

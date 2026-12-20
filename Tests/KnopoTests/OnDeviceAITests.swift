@@ -5,6 +5,43 @@ import Testing
 @testable import KnopoCore
 
 @Suite struct OnDeviceAITests {
+    @Test func taskPrioritiesDoNotBroadenNamedFilters() async throws {
+        guard #available(macOS 26.0, *) else { return }
+        let all = try await AskTaskPriorities.matches("Rank pending tasks", subject: "Rank pending tasks") { _ in
+            try GeneratedContent(json: #"{"action":"prioritize","scope":"pending"}"#)
+        }
+        let scoped = try await AskTaskPriorities.matches("Rank museum tasks", subject: "Rank museum tasks") { _ in
+            try GeneratedContent(json: #"{"action":"prioritize","scope":"museum"}"#)
+        }
+        let dated = try await AskTaskPriorities.matches("Rank yesterday's tasks", subject: "Rank tasks") { _ in
+            try GeneratedContent(json: #"{"action":"prioritize","scope":"yesterday"}"#)
+        }
+        let count = try await AskTaskPriorities.matches("Count tasks", subject: "Count tasks") { _ in
+            try GeneratedContent(json: #"{"action":"count","scope":""}"#)
+        }
+        #expect(all && dated)
+        #expect(!scoped && !count)
+    }
+
+    @Test func suggestedPrioritiesOnlyLinkToSelectedOpenTasks() throws {
+        guard #available(macOS 26.0, *) else { return }
+        let tasks = [note("TODO Sort photographs"), note("[ ] Return the rental van by noon")]
+        let prompt = PreparedAnswerPrompt(question: "Priorities", sources: tasks.map(AskExcerpt.init(task:)))
+        let valid = try GeneratedContent(json: #"{"number":2,"cue":"by noon","reason":"deadline"}"#)
+        let choices = try [
+            GeneratedContent(json: #"{"number":1,"cue":"tomorrow","reason":"deadline"}"#),
+            GeneratedContent(json: #"{"number":1,"cue":"photographs","reason":"routine"}"#),
+            GeneratedContent(json: #"{"number":3,"cue":"by noon","reason":"deadline"}"#)
+        ]
+        let answer = try AskTaskPriorities.selection(choices + [valid, valid], from: prompt)
+        #expect(answer.presentation == .suggestedTasks)
+        #expect(answer.claims.map(\.text) == [tasks[1].content])
+        #expect(answer.claims.flatMap(\.citations).map(\.source.blockID) == [tasks[1].blockID])
+        let fallback = try AskTaskPriorities.selection(choices, from: prompt)
+        #expect(fallback.presentation == .openTasks)
+        #expect(fallback.claims.map(\.text) == tasks.map(\.content))
+    }
+
     @Test func explicitWindowsUseCalendarDatesAndLeaveTheSubjectIntact() throws {
         let calendar = Calendar(identifier: .gregorian)
         let now = try #require(calendar.date(from: DateComponents(year: 2028, month: 5, day: 31)))
@@ -40,6 +77,8 @@ import Testing
             AskJournalWindow.parse(query, now: now, calendar: calendar)
         }
         #expect(window("Review rainfall before last month") == nil)
+        #expect(window("Review the past four days of rainfall")?.question == "Review rainfall")
+        #expect(window("Review the past week of rainfall")?.question == "Review rainfall")
         #expect(window("Review rainfall on the last day of the expedition") == nil)
         #expect(window("Update on repairs since last week")?.range.lowerBound.pageName == "2028-05-22")
         #expect(window("Update on repairs since last week")?.range.upperBound.pageName == "2028-05-31")
@@ -128,6 +167,186 @@ import Testing
             try GeneratedContent(json: #"{"topic":"","intent":"answer","related":""}"#)
         }
         #expect(pronoun == nil)
+    }
+
+    @Test func journalRecapsBypassTopicSearch() async throws {
+        guard #available(macOS 26.0, *) else { return }
+        let question = "Give me yesterday’s highlights."
+        let request = try await AskQueryPlanner.request(
+            question, window: AskJournalWindow.parse(question), requestID: "test",
+            classify: { input, _ in
+                #expect(input == question)
+                return try GeneratedContent(json: #"{"request":"recap","subject":""}"#)
+            }, search: { _, _ in
+                Issue.record("A recap must not run a keyword search")
+                return nil
+            })
+        #expect(request == .overview)
+    }
+
+    @Test func namedJournalTopicWinsOverSummaryLabel() async throws {
+        guard #available(macOS 26.0, *) else { return }
+        let question = "Review the pottery exhibition yesterday."
+        let result = try await AskQueryPlanner.request(
+            question, window: AskJournalWindow.parse(question), requestID: "test",
+            classify: { _, _ in try GeneratedContent(json: #"{"request":"recap","subject":"pottery exhibition"}"#) },
+            search: { _, _ in nil })
+        let plan = try #require(AskSearchPlan(topic: "pottery exhibition", responseMode: .generatedAnswer))
+        #expect(result == .focused(plan))
+    }
+
+    @Test func inventedJournalTopicCannotTurnQuestionIntoSearchTerms() async throws {
+        guard #available(macOS 26.0, *) else { return }
+        let question = "Prepare a progress report for yesterday."
+        let result = try await AskQueryPlanner.request(
+            question, window: AskJournalWindow.parse(question), requestID: "test",
+            classify: { _, retry in
+                try GeneratedContent(json: retry
+                    ? #"{"request":"recap","subject":""}"#
+                    : #"{"request":"specific","subject":"Unicorn"}"#)
+            }, search: { subject, _ in AskSearchPlan(topic: subject, responseMode: .generatedAnswer) })
+        #expect(result == .overview)
+    }
+
+    @Test func missingJournalSubjectsStillNeedClarification() async throws {
+        guard #available(macOS 26.0, *) else { return }
+        for question in ["Yesterday?", "Explain those today.", "How many yesterday?"] {
+            let result = try await AskQueryPlanner.request(
+                question, window: AskJournalWindow.parse(question), requestID: "test",
+                classify: { _, _ in try GeneratedContent(json: #"{"request":"incomplete","subject":""}"#) },
+                search: { _, _ in nil })
+            #expect(result == .clarify)
+        }
+    }
+
+    @Test func ambiguousJournalSubjectGetsOneScopeCheck() async throws {
+        guard #available(macOS 26.0, *) else { return }
+        let question = "Give me the highlights from yesterday."
+        let result = try await AskQueryPlanner.request(
+            question, window: AskJournalWindow.parse(question), requestID: "test",
+            classify: { _, retry in
+                try GeneratedContent(json: retry
+                    ? #"{"request":"recap","subject":""}"#
+                    : #"{"request":"recap","subject":"highlights"}"#)
+            }, search: { _, _ in nil })
+        #expect(result == .overview)
+    }
+
+    @Test func journalScopePreservesLiteralTermsAndListMode() async throws {
+        guard #available(macOS 26.0, *) else { return }
+        let question = "Find yesterday’s pottery sketches."
+        let result = try await AskQueryPlanner.request(
+            question, window: AskJournalWindow.parse(question), requestID: "test",
+            classify: { _, _ in try GeneratedContent(json: #"{"request":"specific","subject":"pottery"}"#) },
+            search: { _, _ in AskSearchPlan(topic: "ceramics", englishTopic: "porcelain", responseMode: .retrievedNotes) })
+        let plan = try #require(AskSearchPlan(topic: "pottery", responseMode: .retrievedNotes))
+        #expect(result == .focused(plan))
+    }
+
+    @Test func journalRecheckCanRequestClarification() async throws {
+        guard #available(macOS 26.0, *) else { return }
+        let question = "Which ones yesterday?"
+        let result = try await AskQueryPlanner.request(
+            question, window: AskJournalWindow.parse(question), requestID: "test",
+            classify: { _, retry in
+                try GeneratedContent(json: retry
+                    ? #"{"request":"incomplete","subject":""}"#
+                    : #"{"request":"specific","subject":"boats"}"#)
+            }, search: { _, _ in
+                Issue.record("Incomplete requests should stop before search")
+                return nil
+            })
+        #expect(result == .clarify)
+    }
+
+    @Test func journalQuestionCanReferBackToItsSubject() async throws {
+        guard #available(macOS 26.0, *) else { return }
+        let question = "Did we test the kiln or replace it yesterday?"
+        let plan = try #require(AskSearchPlan(topic: "kiln", responseMode: .generatedAnswer))
+        let result = try await AskQueryPlanner.request(
+            question, window: AskJournalWindow.parse(question), requestID: "test",
+            classify: { _, _ in try GeneratedContent(json: #"{"request":"specific","subject":"kiln"}"#) },
+            search: { _, _ in plan })
+        #expect(result == .focused(plan))
+    }
+
+    @Test func unresolvedPronounCannotBecomeAJournalSearch() async throws {
+        guard #available(macOS 26.0, *) else { return }
+        let question = "Did we test it yesterday?"
+        let result = try await AskQueryPlanner.request(
+            question, window: AskJournalWindow.parse(question), requestID: "test",
+            classify: { _, _ in try GeneratedContent(json: #"{"request":"specific","subject":"it"}"#) },
+            search: { _, _ in AskSearchPlan(topic: "It", responseMode: .generatedAnswer) })
+        #expect(result == .clarify)
+    }
+
+    @Test func journalClassifierFailureRespectsModelRefusals() async throws {
+        guard #available(macOS 26.0, *) else { return }
+        let question = "Find yesterday’s receipts."
+        let window = AskJournalWindow.parse(question)
+        let plan = try #require(AskSearchPlan(topic: "receipts", responseMode: .retrievedNotes))
+        let result = try await AskQueryPlanner.request(
+            question, window: window, requestID: "test",
+            classify: { _, _ in throw URLError(.timedOut) }, search: { _, _ in plan })
+        #expect(result == .focused(plan))
+        typealias Failure = LanguageModelSession.GenerationError
+        await #expect(throws: Failure.self) {
+            try await AskQueryPlanner.request(
+                question, window: window, requestID: "test",
+                classify: { _, _ in throw Failure.guardrailViolation(.init(debugDescription: "Synthetic refusal")) },
+                search: { _, _ in plan })
+        }
+    }
+
+    @Test func journalDayLabelsStayOutsideCitedText() async throws {
+        let hit = SearchHit(blockID: UUID(), pageKey: "2028-03-20", pageDisplayName: "2028-03-20",
+                            content: "Repaired the lens.")
+        let builder = AskPromptBuilder(limit: 500, journalOverview: true) { $0.utf8.count }
+        let other = SearchHit(blockID: UUID(), pageKey: hit.pageKey, pageDisplayName: hit.pageDisplayName,
+                              content: "Cleaned the filter.")
+        let answer = try await builder.answer(question: "Daily highlights", sources: [hit, other]) { prompt in
+            #expect(prompt.text.components(separatedBy: "Journal ").count == 2)
+            #expect(prompt.text.contains("Journal 2028-03-20\n[1] Repaired the lens."))
+            return [SentenceReferencedClaim(text: "Lens repaired.",
+                                            citations: [.init(sentenceNumber: 1, cue: "the lens")])]
+        }
+        let citation = try #require(answer.claims.first?.citations.first)
+        #expect(citation.source.blockID == hit.blockID)
+        #expect(citation.quote == hit.content)
+    }
+
+    @Test func journalRecapKeepsEachDaysFindingsEvenWhenAllDaysFitOnePrompt() async throws {
+        let notes = ["Painted the shed.", "Planted roses.", "Fixed the roof."].enumerated().map { index, text in
+            let day = "2028-03-2\(index)"
+            return SearchHit(blockID: UUID(), pageKey: day, pageDisplayName: index == 0 ? "2028_03_20" : day,
+                             content: text)
+        }
+        let builder = AskPromptBuilder(limit: 500, journalOverview: true) { $0.utf8.count }
+        let answer = try await builder.answer(question: "Highlights", sources: notes.reversed()) { prompt in
+            let text = try #require(prompt.sources.first?.sentences.first)
+            return [SentenceReferencedClaim(text: text, citations: [.init(sentenceNumber: 1, cue: text)])]
+        }
+        #expect(answer.claims.flatMap(\.citations).map(\.source.blockID) == notes.map(\.blockID))
+    }
+
+    @Test func weeklyRecapHasRoomForEveryDayAndRejectsBadCitations() async throws {
+        let days = (1...7).map { "2028-04-0\($0)" }
+        let notes = days.map { day in
+            SearchHit(blockID: UUID(), pageKey: day, pageDisplayName: day, content: "Logged sample \(day).")
+        }
+        let builder = AskPromptBuilder(limit: 100, journalOverview: true) { $0.utf8.count }
+        var calls = 0
+        let answer = try await builder.answer(question: "Field report", sources: notes) { prompt in
+            calls += 1
+            let day = try #require(prompt.sources.first?.journalDay)
+            return [
+                SentenceReferencedClaim(text: "Unverified", citations: [.init(sentenceNumber: 1, cue: "Rain")]),
+                SentenceReferencedClaim(text: "Sample \(day)", citations: [.init(sentenceNumber: 1, cue: day)])
+            ]
+        }
+        #expect(calls == 7)
+        #expect(answer.claims.map(\.text) == days.map { "Sample \($0)" })
+        #expect(answer.claims.flatMap(\.citations).map(\.source.blockID) == notes.map(\.blockID))
     }
 
     @Test func emptyModelTopicCanRecoverAnExplicitSubject() async throws {

@@ -13,6 +13,7 @@ struct AskExcerpt {
 
     let origin: Origin
     var sentences: ArraySlice<String>
+    var journalDay: String?
 
     init?(block: SearchHit) {
         let text = block.content.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -27,6 +28,11 @@ struct AskExcerpt {
             return true
         }
         sentences = parts.isEmpty ? [text] : parts[...]
+    }
+
+    init(task: SearchHit) {
+        origin = .block(task)
+        sentences = [String(task.content.prefix(300))]
     }
 
     init(claim: GroundedClaim) {
@@ -51,6 +57,9 @@ struct PreparedAnswerPrompt {
         var numbered: [(String, AskExcerpt.Origin)] = []
         for (index, source) in sources.enumerated() {
             if index > 0 { prompt += "\n---" }
+            if let day = source.journalDay, index == 0 || sources[index - 1].journalDay != day {
+                prompt += "\nJournal \(day)"
+            }
             for sentence in source.sentences {
                 numbered.append((sentence, source.origin))
                 prompt += "\n[\(numbered.count)] \(sentence)"
@@ -85,9 +94,10 @@ struct PreparedAnswerPrompt {
 
 struct AskPromptBuilder {
     var limit: Int
+    var journalOverview = false
     let count: (String) async throws -> Int
-    // Each batch needs a new generation. Bound the work even for pasted articles.
-    private static let maximumBatches = 4
+    // Each day of a weekly recap gets its own generation.
+    static let maximumDailyBatches = 7
     static let maximumClaims = 6
 
     @available(macOS 26.0, *)
@@ -114,7 +124,7 @@ struct AskPromptBuilder {
     /// Keep whole sources together. Split a block only if it cannot fit
     /// alone, and split a sentence only if that sentence alone is too long.
     func prompts(
-        question: String, sources: [AskExcerpt]
+        question: String, sources: [AskExcerpt], maximumBatches: Int = 4
     ) async throws -> [PreparedAnswerPrompt] {
         // A question that consumes almost the entire window would force a
         // separate generation for every few words of evidence.
@@ -127,7 +137,7 @@ struct AskPromptBuilder {
 
         var pending = sources[...]
         var prompts: [PreparedAnswerPrompt] = []
-        while prompts.count < Self.maximumBatches, let first = pending.first {
+        while prompts.count < maximumBatches, let first = pending.first {
             try Task.checkCancellation()
             let whole = try await fittingPrefix(pending.count) { n in
                 PreparedAnswerPrompt(question: question, sources: Array(pending.prefix(n)))
@@ -204,7 +214,21 @@ struct AskPromptBuilder {
         progress: (Int, Int) async -> Void = { _, _ in },
         generate: (PreparedAnswerPrompt) async throws -> [SentenceReferencedClaim]
     ) async throws -> GroundedAnswer {
-        let batches = try await prompts(question: question, sources: sources.compactMap(AskExcerpt.init(block:)))
+        let notes = sources.compactMap { source -> AskExcerpt? in
+            var excerpt = AskExcerpt(block: source)
+            if journalOverview { excerpt?.journalDay = source.pageKey }
+            return excerpt
+        }
+        // A single prompt can fit a whole week but still answer for only one day.
+        var batches: [PreparedAnswerPrompt] = []
+        let days = journalOverview ? Dictionary(grouping: notes, by: { $0.journalDay ?? "" }) : [:]
+        if (2...Self.maximumDailyBatches).contains(days.count) {
+            for (_, entries) in days.sorted(by: { $0.key < $1.key }) {
+                batches += try await prompts(question: question, sources: entries, maximumBatches: 1)
+            }
+        } else {
+            batches = try await prompts(question: question, sources: notes)
+        }
         guard !batches.isEmpty else { throw OnDeviceAIError.noSources }
         var groups: [[GroundedClaim]] = []
         func read(_ prompt: PreparedAnswerPrompt) async throws -> [GroundedClaim] {
@@ -225,6 +249,15 @@ struct AskPromptBuilder {
             if !claims.isEmpty { groups.append(claims) }
         }
         guard let first = groups.first else { throw OnDeviceAIError.uncitedAnswer }
+        // Synthesizing the recap again can erase whole days and their citations.
+        if journalOverview {
+            let limit = batches.count > 1 ? 3 : Self.maximumClaims
+            let highlights = groups.flatMap { group in
+                var seen = Set<String>()
+                return group.filter { seen.insert($0.text.lowercased()).inserted }.prefix(limit)
+            }
+            return GroundedAnswer(claims: highlights)
+        }
         guard groups.count > 1 else { return GroundedAnswer(claims: first) }
 
         // Give every batch a place near the start of the final prompt.
@@ -243,7 +276,7 @@ struct AskPromptBuilder {
         return GroundedAnswer(claims: Array(findings.prefix(Self.maximumClaims)))
     }
 
-    private static func canKeepFindings(after error: Error) -> Bool {
+    static func canKeepFindings(after error: Error) -> Bool {
         if error is DecodingError { return true }
         guard #available(macOS 26.0, *), let error = error as? LanguageModelSession.GenerationError else {
             return false
