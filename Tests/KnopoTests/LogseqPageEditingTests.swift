@@ -391,10 +391,12 @@ import KnopoCore
     @Test func zoomedPropertyLabelOpensEditorWithoutShiftingOtherValues() async throws {
         let preamble = "description:: notes\nstatus:: open\n"
         try await withPropertyWindow(preamble, width: 600, zoom: 2) { _, session, window, host in
+            let onGitHub = ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true"
             window.orderFront(nil)
             defer { window.orderOut(nil) }
             window.layoutIfNeeded()
-            try await Task.sleep(for: .milliseconds(50))
+            // Give SwiftUI time to register the tap target before sending the click.
+            try await Task.sleep(for: .milliseconds(onGitHub ? 250 : 50))
             let value = try #require(renderedViews(host).first { $0.string == "notes" })
             let x = value.convert(.zero, to: host).x
             let width = ("description" as NSString).size(withAttributes: [.font: PageMetadataView.propertyFont]).width
@@ -407,7 +409,10 @@ import KnopoCore
                     context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
                 window.sendEvent(event)
             }
-            try await Task.sleep(for: .milliseconds(50))
+            try await waitUntil(timeout: onGitHub ? .seconds(2) : .milliseconds(50)) {
+                window.layoutIfNeeded()
+                return session.index != nil && value.window == nil
+            }
             #expect(session.text == "description:: notes")
             let other = try #require(renderedViews(host).first { $0.string == "open" })
             #expect(other.convert(.zero, to: host).x == x)
