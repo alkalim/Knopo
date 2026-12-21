@@ -19,7 +19,6 @@ struct TagViewScreen: View {
         let _ = app.dataVersion
         let hits = (try? app.store.cache.blocks(taggedWith: tag)) ?? []
         let pages = (try? app.store.cache.pages(taggedWith: tag)) ?? []
-        let groups = PageGroupOrder.sorted(Dictionary(grouping: pages + hits, by: \.pageDisplayName))
 
         let content = VStack(alignment: .leading, spacing: 12 * BlockRenderer.zoom) {
             if !inPane {
@@ -55,7 +54,7 @@ struct TagViewScreen: View {
             }
 
             // Read-only results, laid out like Linked References.
-            BlockResultList(groups: groups, editable: false)
+            BlockResultList(hits: pages + hits, mode: .tag)
         }
         .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)

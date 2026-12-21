@@ -201,7 +201,7 @@ v1 limitation: a cell never wraps — an over-long one tail-truncates with an el
 
 **Numbered outline items** use consecutive sibling runs. Each run starts at 1; an ordinary sibling ends it. Descendants do not advance the parent's counter. Consecutive numbered ancestors cycle the marker style through decimal (`1.`), lowercase alphabetic (`a.` through `z.`, `aa.`, …), and lowercase Roman (`i.`, `ii.`, …), then repeat. A bulleted ancestor breaks the style chain. Roman ordinals above 3999 use decimal labels. Each item opts in independently, and empty numbered items keep a visible marker. TODO checkboxes and headings retain their body rendering.
 
-Labels come from the full source tree, so folding, zoom, embeds, queries, Linked References, tag results, and hover previews retain the source ordinal and style. Inline block references remain content-only. Numbered hosts containing only an embed or query keep their own marker on a first line, with generated content starting below it. All rows reserve a stable marker slot that fits `88.`, including ordinary rows with no numbered siblings. Ordinary bullets align with the digit in `1.`; numbers remain right-aligned with punctuation to the right. Mixed rows share a content column at the minimum width. Wider labels expand only their consecutive numbered run and its descendants. Indenting, outdenting, or toggling numbering must not move unrelated rows. Marker clicks zoom, drags move, and right-clicks open the block menu.
+Labels come from the full source tree, so folding, zoom, embeds, queries, linked and unlinked references, tag results, and hover previews retain the source ordinal and style. Inline block references remain content-only. Numbered hosts containing only an embed or query keep their own marker on a first line, with generated content starting below it. All rows reserve a stable marker slot that fits `88.`, including ordinary rows with no numbered siblings. Ordinary bullets align with the digit in `1.`; numbers remain right-aligned with punctuation to the right. Mixed rows share a content column at the minimum width. Wider labels expand only their consecutive numbered run and its descendants. Indenting, outdenting, or toggling numbering must not move unrelated rows. Marker clicks zoom, drags move, and right-clicks open the block menu.
 
 ### 5.3 Explicitly unsupported
 
@@ -444,6 +444,9 @@ Every page (including journal pages and stubs) shows below its content:
 ### 9.2 Unlinked References
 
 - Blocks containing the page's name as plain text (case-insensitive, word-boundary match) without brackets.
+- Knopo checks up to 500 full-text search candidates. The badge counts the matches found among those candidates.
+- Results use the same page groups, sorting, nesting, breadcrumbs, markers and content zoom as Linked References (§9.1).
+- Clicking plain text, a bullet or a number opens the source block. `Cmd+Click` or `Shift+Click` opens it in the right sidebar. Page names, breadcrumbs and inline links keep their own destinations.
 - Collapsed by default. Each entry has a **Link** button that wraps the matched text in `[[...]]` in the source block.
 
 ### 9.3 Index requirements

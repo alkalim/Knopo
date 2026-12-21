@@ -2,8 +2,7 @@ import CryptoKit
 import Foundation
 import GRDB
 
-/// One row of backlink lookup: a block somewhere in the graph that references
-/// the page in question (SPEC §9.1).
+/// A reference, tag or query result grouped by source page.
 public struct BacklinkHit: Equatable, Sendable {
     public var isPageResult: Bool { blockID == CacheDB.pageHitBlockID }
     public var blockID: UUID
@@ -18,12 +17,7 @@ public struct BreadcrumbItem: Equatable, Sendable {
     public var content: String
 }
 
-public struct SearchHit: Equatable, Sendable {
-    public var blockID: UUID
-    public var pageKey: String
-    public var pageDisplayName: String
-    public var content: String
-}
+public typealias SearchHit = BacklinkHit
 
 public struct PageListing: Equatable, Sendable {
     public var nameKey: String
@@ -1145,17 +1139,20 @@ public final class CacheDB: @unchecked Sendable {
 
     /// Blocks containing the page's name as plain text without brackets
     /// (case-insensitive, word-boundary). SPEC §9.2.
-    public func unlinkedReferences(toPageNamed name: String) throws -> [SearchHit] {
+    public func unlinkedReferences(toPageNamed name: String) throws -> [BacklinkHit] {
         let candidates = try dbQueue.read { db in
             try Row.fetchAll(
                 db,
                 sql: """
                     SELECT f.block_id, f.page_key, b.content, p.display_name
-                    FROM blocks_fts f
+                    FROM (
+                        SELECT block_id, page_key FROM blocks_fts
+                        WHERE blocks_fts MATCH ? AND page_key <> ?
+                        LIMIT 500
+                    ) f
                     JOIN blocks b ON b.id = f.block_id
                     JOIN pages p ON p.name_key = f.page_key
-                    WHERE blocks_fts MATCH ? AND f.page_key <> ?
-                    LIMIT 500
+                    ORDER BY f.page_key, b.position
                     """,
                 arguments: [ftsPhrase(name), PageName.key(name)]
             )
@@ -1165,7 +1162,7 @@ public final class CacheDB: @unchecked Sendable {
             let content: String = row["content"]
             guard match(content) != nil,
                   let uuid = UUID(uuidString: row["block_id"]) else { return nil }
-            return SearchHit(
+            return BacklinkHit(
                 blockID: uuid,
                 pageKey: row["page_key"],
                 pageDisplayName: row["display_name"],

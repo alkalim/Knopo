@@ -2,19 +2,28 @@ import AppKit
 import SwiftUI
 import KnopoCore
 
-/// Blocks grouped by page, each with its breadcrumb. Linked References
-/// (SPEC §9.1) and the tag view (§8.2) both show their results this way.
+/// References and tag results grouped by source page.
 struct BlockResultList: View {
     @EnvironmentObject var app: AppState
     @EnvironmentObject var nav: Navigator
-    let groups: [(key: String, value: [BacklinkHit])]
-    /// Reference rows edit in place. Tag view rows are read-only.
-    let editable: Bool
+    private let groups: [(key: String, value: [BacklinkHit])]
+    let mode: Mode
+
+    enum Mode {
+        case linked
+        case unlinked(link: (UUID) -> Void)
+        case tag
+    }
 
     @State private var collapsedGroups: Set<String> = []
 
     /// One level of a list: a chevron and the gap after it.
     static var levelIndent: CGFloat { 18 * BlockRenderer.zoom }
+
+    init(hits: [BacklinkHit], mode: Mode) {
+        groups = PageGroupOrder.sorted(Dictionary(grouping: hits, by: \.pageDisplayName))
+        self.mode = mode
+    }
 
     var body: some View {
         // Lazy so a long list only renders the rows in view.
@@ -35,7 +44,7 @@ struct BlockResultList: View {
                             ForEach(ResultRowLayout.layout(blockHits, ancestors: ancestors,
                                                            markers: numbering.markers, widths: numbering.widths),
                                     id: \.hit.blockID) { row in
-                                ResultRow(row: row, editable: editable)
+                                ResultRow(row: row, mode: mode)
                                     .padding(.leading, Self.levelIndent - ResultRowLayout.dotInset)
                             }
                         }
@@ -190,14 +199,22 @@ struct ResultRowLayout: Equatable {
     }
 }
 
-/// One result block: breadcrumb and content. An editable row writes edits
-/// through to the source page (SPEC §9.1). A read-only row opens its block
-/// on click (§8.2).
+/// Double-click linked references to edit. Other results open on a single click.
 struct ResultRow: View {
     @EnvironmentObject var app: AppState
     @EnvironmentObject var nav: Navigator
     let row: ResultRowLayout
-    let editable: Bool
+    let mode: BlockResultList.Mode
+
+    private var editable: Bool {
+        if case .linked = mode { return true }
+        return false
+    }
+
+    private var allowsImageResize: Bool {
+        if case .tag = mode { return false }
+        return true
+    }
 
     @State private var editing = false
     @State private var draft = ""
@@ -221,6 +238,13 @@ struct ResultRow: View {
                 } else {
                     content
                 }
+                if case let .unlinked(link) = mode {
+                    Button("Link") { link(hit.blockID) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .padding(.leading, 8)
+                }
             }
         }
         .padding(.trailing, 4)
@@ -235,7 +259,7 @@ struct ResultRow: View {
             text: BlockRenderer.render(content: hit.content,
                                        context: BlockResultList.renderContext(app)),
             onLink: { url, sidebar in nav.openURL(url, inSidebar: sidebar) },
-            onImageResize: editable ? { index, width in
+            onImageResize: allowsImageResize ? { index, width in
                 BlockResultList.resizeImage(app, block: hit.blockID,
                                             imageIndex: index, width: width)
             } : nil,

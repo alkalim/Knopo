@@ -532,6 +532,17 @@ import GRDB
         expectEqual(unlinked.first?.content, "talked about project x in standup")
     }
 
+    @Test func unlinkedReferencesKeepDocumentOrderAfterEditingParent() throws {
+        let store = try makeGraph(["Birds": "- Nest\n\t- Owl chick\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        var page = store.page(named: "Birds")
+        page.blocks[0].content = "Owl nest"
+        store.updatePage(page)
+        try store.savePage(named: "Birds")
+        let hits = try store.cache.unlinkedReferences(toPageNamed: "Owl")
+        expectEqual(hits.map(\.content), ["Owl nest", "Owl chick"])
+    }
+
     @Test func recents() throws {
         let store = try makeGraph(["A": "- a\n", "B": "- b\n"])
         try store.cache.recordVisit(pageKey: "a")

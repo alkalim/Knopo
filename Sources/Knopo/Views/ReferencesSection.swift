@@ -1,11 +1,9 @@
-import AppKit
 import SwiftUI
 import KnopoCore
 
 /// Linked References and Unlinked References below page content (SPEC §9).
 struct ReferencesSection: View {
     @EnvironmentObject var app: AppState
-    @EnvironmentObject var nav: Navigator
     let pageName: String
 
     @State private var linkedExpanded = true
@@ -70,9 +68,7 @@ struct ReferencesSection: View {
             linkedExpanded.toggle()
         }
         if linkedExpanded {
-            BlockResultList(
-                groups: PageGroupOrder.sorted(Dictionary(grouping: hits, by: \.pageDisplayName)),
-                editable: true)
+            BlockResultList(hits: hits, mode: .linked)
                 .padding(.leading, BlockResultList.levelIndent)
         }
     }
@@ -97,38 +93,16 @@ struct ReferencesSection: View {
                     .foregroundStyle(.secondary)
                     .padding(.leading, BlockResultList.levelIndent)
             } else {
-                LazyVStack(alignment: .leading, spacing: 4) {
-                    ForEach(hits, id: \.blockID) { hit in
-                        HStack(alignment: .firstTextBaseline) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(app.displayTitle(for: hit.pageDisplayName))
-                                    .font(.system(size: BlockRenderer.baseFontSize * 0.85))
-                                    .foregroundStyle(.secondary)
-                                ResultBlockText(
-                                    text: BlockRenderer.render(
-                                        content: hit.content,
-                                        context: BlockResultList.renderContext(app)),
-                                    onLink: { url, sidebar in nav.openURL(url, inSidebar: sidebar) },
-                                    onImageResize: { index, width in
-                                        BlockResultList.resizeImage(app, block: hit.blockID,
-                                                                    imageIndex: index, width: width)
-                                    })
-                            }
-                            Button("Link") { link(hit) }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                        }
-                        .padding(.leading, BlockResultList.levelIndent)
-                    }
-                }
+                BlockResultList(hits: hits, mode: .unlinked(link: link))
+                    .padding(.leading, BlockResultList.levelIndent)
             }
         }
     }
 
     /// Wraps the matched text in `[[...]]` in the source block (SPEC §9.2).
-    private func link(_ hit: SearchHit) {
+    private func link(_ blockID: UUID) {
         let match = InlineReferenceEditing.unlinkedMention(of: pageName)
-        let linked = BlockResultList.updateSourceBlock(app, hit.blockID, undoLabel: "Link Reference") { content in
+        let linked = BlockResultList.updateSourceBlock(app, blockID, undoLabel: "Link Reference") { content in
             guard let range = match(content), let r = Range(range, in: content) else { return nil }
             return content.replacingCharacters(in: r, with: "[[\(pageName)]]")
         }

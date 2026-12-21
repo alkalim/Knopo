@@ -47,7 +47,7 @@ import Testing
         let app = AppState(store: store)
         defer { app.shutdown() }
         BlockRenderer.zoom = zoom
-        let host = NSHostingView(rootView: BlockResultList(groups: [(key: "Notes", value: hits)], editable: false)
+        let host = NSHostingView(rootView: BlockResultList(hits: hits, mode: .tag)
             .environmentObject(app).environmentObject(Navigator(app: app))
             .frame(width: 600, alignment: .topLeading))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
@@ -176,6 +176,58 @@ import Testing
             $0 + " edited"
         })
         #expect(app.document(for: "Source").blocks[0].content == (resized ?? "") + " edited")
+    }
+
+    @Test func unlinkedMentionOpensItsSourceBlock() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("knopo-mention-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try GraphStore(root: root)
+        var source = try store.createPage(named: "Garden")
+        source.blocks = [Block(content: "Plant basil")]
+        store.updatePage(source)
+        try store.savePage(named: "Garden")
+        let app = AppState(store: store)
+        defer { app.shutdown() }
+        let nav = Navigator(app: app)
+        let host = NSHostingView(rootView: ReferencesSection(pageName: "Basil")
+            .environmentObject(app).environmentObject(nav)
+            .frame(width: 600, height: 400, alignment: .topLeading))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFront(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        window.layoutIfNeeded()
+        #expect(descendants(host, of: RenderedTextView.self).isEmpty)
+
+        func click(_ point: NSPoint) throws {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let event = try #require(NSEvent.mouseEvent(with: type, location: point,
+                    modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                    clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+                window.sendEvent(event)
+            }
+        }
+
+        // Expand the only section.
+        try click(host.convert(NSPoint(x: 8, y: 9), to: nil))
+        try await waitUntil {
+            window.layoutIfNeeded()
+            return !descendants(host, of: RenderedTextView.self).isEmpty
+        }
+        let view = try #require(descendants(host, of: RenderedTextView.self).first)
+        try clickText(view, in: window, modifiers: .command)
+        #expect(nav.rightPanes.first?.target == .page(name: "Garden"))
+        try clickText(view, in: window)
+        #expect(nav.current == .page(name: "Garden"))
+        #expect(nav.highlightTarget?.blockID == source.blocks[0].id)
+        #expect(app.document(for: "Garden").blocks[0].content == "Plant basil")
+
+        // The Link button sits just to the right of the text view.
+        let point = view.convert(NSPoint(x: view.bounds.maxX + 24, y: view.bounds.midY), to: nil)
+        try click(point)
+        try await waitUntil { app.document(for: "Garden").blocks[0].content == "Plant [[Basil]]" }
     }
 
     @Test func tagViewRowsAreReadOnlyAndOpenTheirBlock() async throws {
