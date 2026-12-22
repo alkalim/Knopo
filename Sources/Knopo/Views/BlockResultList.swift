@@ -82,6 +82,7 @@ struct BlockResultList: View {
                     .foregroundStyle(Color(nsColor: .linkColor))
             }
             .buttonStyle(.plain)
+            .linkPointer()
         }
     }
 
@@ -362,6 +363,7 @@ struct ResultRow: View {
             }
         }
         .buttonStyle(.plain)
+        .linkPointer()
         .hoverHint(L("Open this block. ⌘-click or Shift-click to open in the right sidebar."))
     }
 
@@ -413,7 +415,23 @@ private struct BreadcrumbSegment: View {
             Text(verbatim: title).underline(hovering)
         }
         .buttonStyle(.plain)
+        .linkPointer()
         .onHover { hovering = $0 }
+    }
+}
+
+private extension View {
+    @ViewBuilder func linkPointer() -> some View {
+        if #available(macOS 15, *) {
+            pointerStyle(.link)
+        } else {
+            onContinuousHover { phase in
+                switch phase {
+                case .active: NSCursor.pointingHand.set()
+                case .ended: NSCursor.arrow.set()
+                }
+            }
+        }
     }
 }
 
