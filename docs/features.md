@@ -242,9 +242,9 @@ to this page or one of its blocks. Results are grouped by source page, with
 breadcrumbs showing where each block sits in its outline. Edit a block here
 to update its source page.
 
-**Unlinked References** finds plain-text mentions of the page name that are not
-yet links. Choose **Link** beside a result to wrap that mention in `[[...]]` in
-the source block.
+Expand **Unlinked References** to find plain-text mentions of the page name.
+The header stays visible even when there are no matches. Choose **Link** beside
+a result to wrap that mention in `[[...]]` in the source block.
 
 ## Tags
 

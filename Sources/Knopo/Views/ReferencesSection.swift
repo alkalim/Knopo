@@ -12,11 +12,6 @@ struct ReferencesSection: View {
     var body: some View {
         let _ = app.dataVersion
         let backlinks = (try? app.store.cache.backlinks(of: PageName.key(pageName))) ?? []
-        // Only the cheap existence probe runs per render; the full unlinked
-        // scan (fetch + word-boundary regex) is deferred until the section is
-        // expanded, so opening/editing a heavily-referenced page doesn't pay
-        // for it on every keystroke's debounced save.
-        let hasUnlinked = (try? app.store.cache.hasUnlinkedReferences(toPageNamed: pageName)) ?? false
 
         VStack(alignment: .leading, spacing: 18 * BlockRenderer.zoom) {
             if !backlinks.isEmpty {
@@ -24,10 +19,8 @@ struct ReferencesSection: View {
                     linkedSection(backlinks)
                 }
             }
-            if hasUnlinked {
-                VStack(alignment: .leading, spacing: 8 * BlockRenderer.zoom) {
-                    unlinkedSection()
-                }
+            VStack(alignment: .leading, spacing: 8 * BlockRenderer.zoom) {
+                unlinkedSection()
             }
         }
     }
@@ -77,16 +70,14 @@ struct ReferencesSection: View {
 
     @ViewBuilder
     private func unlinkedSection() -> some View {
-        // The full word-boundary scan runs only while the section is open; the
-        // collapsed header is driven by the cheap existence probe in `body`.
         let hits = unlinkedExpanded
-            ? ((try? app.store.cache.unlinkedReferences(toPageNamed: pageName)) ?? [])
-            : []
+            ? (try? app.store.cache.unlinkedReferences(toPageNamed: pageName)) ?? []
+            : nil
 
         sectionHeader("Unlinked References", expanded: unlinkedExpanded,
-                      count: unlinkedExpanded ? hits.count : nil) { unlinkedExpanded.toggle() }
+                      count: hits?.count) { unlinkedExpanded.toggle() }
 
-        if unlinkedExpanded {
+        if let hits {
             if hits.isEmpty {
                 Text("No unlinked references.")
                     .font(.system(size: BlockRenderer.baseFontSize * 0.85))

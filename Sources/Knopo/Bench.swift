@@ -177,9 +177,6 @@ enum Bench {
                               debounceStats.maxMainStall))
 
         time("cache.backlinks") { _ = try? store.cache.backlinks(of: PageName.key(pageName)) }
-        time("cache.hasUnlinkedReferences") {
-            _ = try? store.cache.hasUnlinkedReferences(toPageNamed: pageName)
-        }
         time("cache.unlinkedReferences (full scan)") {
             _ = try? store.cache.unlinkedReferences(toPageNamed: pageName)
         }

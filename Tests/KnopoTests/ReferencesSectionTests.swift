@@ -223,6 +223,16 @@ import Testing
         #expect(restored == wide)
     }
 
+    @Test func unlinkedHeaderAppearsWithoutAnyReferences() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("knopo-empty-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let app = AppState(store: try GraphStore(root: root))
+        defer { app.shutdown() }
+        let host = NSHostingView(rootView: ReferencesSection(pageName: "Orchard")
+            .environmentObject(app).environmentObject(Navigator(app: app)))
+        #expect(host.fittingSize.height > 0)
+    }
+
     @Test func unlinkedMentionOpensItsSourceBlock() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("knopo-mention-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }

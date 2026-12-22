@@ -447,7 +447,8 @@ Every page (including journal pages and stubs) shows below its content:
 - Knopo checks up to 500 full-text search candidates. The badge counts the matches found among those candidates.
 - Results use the same page groups, sorting, nesting, breadcrumbs, markers and content zoom as Linked References (§9.1).
 - Clicking plain text, a bullet or a number opens the source block. `Cmd+Click` or `Shift+Click` opens it in the right sidebar. Page names, breadcrumbs and inline links keep their own destinations.
-- Collapsed by default. Each entry has a **Link** button that wraps the matched text in `[[...]]` in the source block.
+- The header is always visible below the page outline, even when there are no mentions. The section starts collapsed and searches only when expanded.
+- Each entry has a **Link** button that wraps the matched text in `[[...]]` in the source block.
 
 ### 9.3 Index requirements
 

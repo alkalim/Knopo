@@ -1171,13 +1171,8 @@ public final class CacheDB: @unchecked Sendable {
         }
     }
 
-    /// Cheap probe for whether the Unlinked References section is worth
-    /// showing: true if any block mentions the page name in the full-text
-    /// index. This is the fast half of `unlinkedReferences` (no row fetch, no
-    /// word-boundary regex), so the collapsed header costs almost nothing and
-    /// the full scan runs only when the user expands the section. May
-    /// over-report in the rare case where every candidate fails the precise
-    /// word-boundary filter (header shows, expands to nothing).
+    /// Checks for full-text candidates on other pages. These can include
+    /// links and tags that `unlinkedReferences` filters out.
     public func hasUnlinkedReferences(toPageNamed name: String) throws -> Bool {
         try dbQueue.read { db in
             try Bool.fetchOne(db, sql: """
