@@ -3,10 +3,7 @@ import Testing
 @testable import Knopo
 import KnopoCore
 
-/// A table cell is a single line, and rendering one must stay cheap however much
-/// content it names. Both of these froze the app: a `{{query}}` in a cell
-/// expanded to its whole result set, and truncating a long cell re-measured the
-/// string once per character.
+/// Keep cell layout bounded by its inline content, even for large query results.
 @MainActor
 @Suite struct TableCellExpansionTests {
 
@@ -40,7 +37,6 @@ import KnopoCore
         #expect(rendered.string.hasSuffix("x"))
     }
 
-    /// Same for an embed — one line of cell can't hold a transcluded subtree.
     @Test func embedInACellRendersAsAChip() {
         var expansions = 0
         let context = BlockRenderer.Context(journalDateFormat: .default, resolveEmbed: { _ in
@@ -54,42 +50,12 @@ import KnopoCore
         #expect(!rendered.string.contains("result row"))
     }
 
-    @Test func longCellTruncates() {
+    @Test func longCellKeepsEveryWord() {
         let long = String(repeating: "some long cell content ", count: 400)
         let rendered = BlockRenderer.render(content: "| a |\n| --- |\n| \(long) |",
-                                            context: BlockRenderer.Context(
-                                                journalDateFormat: .default))
-        #expect(rendered.string.contains("…"))
-        #expect(rendered.string.contains("some long"))
-        #expect(!rendered.string.contains(String(long.dropLast())))
-    }
-
-    /// A long cell must not trigger one expensive measurement per character.
-    @Test func longCellTruncationBoundsMeasurementWork() {
-        let cell = NSAttributedString(string: String(repeating: "some long cell content ", count: 400))
-        var measurements = 0
-        let truncated = BlockRenderer.truncatedCell(cell, toWidth: 20) { candidate in
-            measurements += 1
-            return CGFloat(candidate.length)
-        }
-        #expect(truncated.length == 20)
-        #expect(truncated.string.hasSuffix("…"))
-        #expect(measurements <= 32)
-    }
-
-    /// The truncated cell is still the widest thing the column allows: cutting
-    /// too eagerly would waste the column, cutting too late would overrun it.
-    @Test func truncationKeepsAsMuchAsFits() {
-        let rendered = BlockRenderer.render(
-            content: "| a |\n| --- |\n| \(String(repeating: "wide ", count: 200)) |",
-            context: BlockRenderer.Context(journalDateFormat: .default))
-        let cell = rendered.attributedSubstring(
-            from: (rendered.string as NSString).range(of: "wide", options: .backwards))
-        #expect(cell.length > 0)
-        // The laid-out row fits inside the column cap, with the ellipsis on it.
-        let row = rendered.attributedSubstring(
-            from: NSRange(location: 0, length: rendered.length))
-        #expect(ceil(row.size().width) <= BlockRenderer.tableMaxColumnWidth
-            + BlockRenderer.tableCellPad * 2 + BlockRenderer.tableColumnSlack + 1)
+                                            context: .init(contentWidth: 240))
+        let words = rendered.string.split(whereSeparator: \.isWhitespace)
+        #expect(words.count == 1 + 400 * 4)
+        #expect(words.last == "content")
     }
 }

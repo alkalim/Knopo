@@ -333,6 +333,14 @@ import Foundation
                     "🌿 **_![a|50](x)_** ![b](y)")
     }
 
+    @Test func resizingTableImagePreservesCells() throws {
+        let table = "| Map | Year |\n| --- | --- |\n| ![bay](bay.png) | 1920 |"
+        let first = try #require(InlineParser.settingImageWidth(table, imageIndex: 0, width: 90))
+        let next = try #require(InlineParser.settingImageWidth(first, imageIndex: 0, width: 60))
+        expectEqual(next, table.replacingOccurrences(of: "bay]", with: "bay\\|60]"))
+        expectEqual(InlineParser.settingImageWidth(next, imageIndex: 0, width: nil), table)
+    }
+
     @Test func settingImageWidth() {
         let three = "![one](1.png) x ![two](2.png) y ![three](3.png)"
         expectEqual(

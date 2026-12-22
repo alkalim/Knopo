@@ -48,6 +48,7 @@ final class OutlineRowCell: NSTableCellView {
     /// Base text inset, shared with the editor. Rendered tables need extra
     /// space for their rules and backgrounds.
     static let contentInsetV: CGFloat = 4
+    static var tableInsetV: CGFloat { max(contentInsetV, BlockRenderer.tableRowPad + 3) }
     static let minRowHeight: CGFloat = 24
 
     private let foldButton = NSButton(frame: .zero)
@@ -515,18 +516,7 @@ final class OutlineRowCell: NSTableCellView {
         max(40, rowWidth - CGFloat(depth) * indentPerDepth - gutterWidth - trailingPad)
     }
 
-    /// Use the same TextKit 2 engine as the row without an NSTextView's
-    /// selection, display, and view-layout work for every measurement.
-    private static let measuringContent = NSTextContentStorage()
-    private static let measuringLayout: NSTextLayoutManager = {
-        let layout = NSTextLayoutManager()
-        let container = NSTextContainer(size: .zero)
-        container.lineFragmentPadding = 0
-        layout.textContainer = container
-        measuringContent.textStorage = NSTextStorage()
-        measuringContent.addTextLayoutManager(layout)
-        return layout
-    }()
+    private static let measurement = TextMeasurement()
 
     static func height(for attributed: NSAttributedString, contentWidth: CGFloat) -> CGFloat {
         let text: NSAttributedString
@@ -544,11 +534,8 @@ final class OutlineRowCell: NSTableCellView {
 
     /// Measure without changing a text view or contacting its input method.
     static func textHeight(for text: NSAttributedString, contentWidth: CGFloat) -> CGFloat {
-        let layout = measuringLayout
-        layout.textContainer?.size = NSSize(width: contentWidth, height: .greatestFiniteMagnitude)
-        measuringContent.textStorage?.setAttributedString(text)
-        layout.ensureLayout(for: layout.documentRange)
-        return ceil(layout.usageBoundsForTextContainer.height)
+        measurement.measure(text, width: contentWidth)
+        return ceil(measurement.layout.usageBoundsForTextContainer.height)
     }
 
     /// Leave room for table rules and backgrounds in both measured and displayed rows.
@@ -556,7 +543,7 @@ final class OutlineRowCell: NSTableCellView {
         var inset = contentInsetV
         text.enumerateAttribute(BlockRenderer.tableKey, in: NSRange(location: 0, length: text.length)) { value, _, stop in
             if value != nil {
-                inset = max(contentInsetV, BlockRenderer.tableRowPad + 3)
+                inset = tableInsetV
                 stop.pointee = true
             }
         }
@@ -749,9 +736,8 @@ final class RenderedTextView: NSTextView {
 
     /// The grid and header band of a rendered table (SPEC §5.2). TextKit 2 has
     /// no `NSTextTable`, so `BlockRenderer` lays the cells out on tab stops and
-    /// hands us the column geometry; the rules are ours to draw. Each table run
-    /// records its row count. This also supports tables inside generated embed
-    /// regions, where a table can start after a bullet and another block.
+    /// records where each row ends. Tables can start after
+    /// other blocks inside generated embeds.
     private func drawTableGrid() {
         for table in tableLayouts() {
             drawTableGrid(table)
@@ -760,10 +746,14 @@ final class RenderedTextView: NSTextView {
 
     private struct TableLayout {
         let range: NSRange
-        let geometry: BlockRenderer.TableGeometry
-        let rows: [CGRect]
-        /// Includes the one-point rules at the bottom and right edges.
-        let bounds: CGRect
+        let columns: [CGFloat]
+        let rows: [CGFloat]
+
+        /// Include the one-point rules at the bottom and right edges.
+        var bounds: CGRect {
+            CGRect(x: columns[0], y: rows[0], width: columns.last! - columns[0] + 1,
+                   height: rows.last! - rows[0] + 1)
+        }
     }
 
     /// Bounds of all drawn table rules, including their outer padding.
@@ -807,49 +797,34 @@ final class RenderedTextView: NSTextView {
             return true
         }
         let origin = textContainerOrigin
-        var layouts: [TableLayout] = []
-        for (range, geometry) in tables {
-            let rows = Array(fragments.filter {
-                NSIntersectionRange($0.range, range).length > 0
-            }.prefix(geometry.rowCount).map(\.band))
-            guard rows.count == geometry.rowCount,
-                  let first = rows.first, let last = rows.last else { continue }
-            let edges = geometry.columnEdges
-            // Line bounds exclude paragraph spacing, even in the middle of an embed.
+        var remaining = fragments[...]
+        return tables.compactMap { range, geometry in
+            // Both lists are in document order. Skip earlier blocks only once.
+            remaining = remaining.drop { $0.range.upperBound <= range.location }
+            let lines = remaining.prefix { $0.range.location < range.upperBound }
+            guard lines.count == geometry.rowEnds.last, let first = lines.first else { return nil }
+            // TextKit's line bounds exclude the padding above and below each row.
             let pad = BlockRenderer.tableRowPad
-            let bounds = CGRect(
-                x: edges[0] + origin.x, y: first.minY + origin.y - pad,
-                width: edges[edges.count - 1] - edges[0] + 1,
-                height: last.maxY - first.minY + pad * 2 + 1)
-            layouts.append(TableLayout(range: range, geometry: geometry,
-                                       rows: rows, bounds: bounds))
+            var rows = [first.band.minY + origin.y - pad]
+            for end in geometry.rowEnds {
+                rows.append(lines[lines.startIndex + end - 1].band.maxY + origin.y + pad)
+            }
+            return TableLayout(range: range, columns: geometry.columnEdges.map { $0 + origin.x }, rows: rows)
         }
-        return layouts
     }
 
     private func drawTableGrid(_ table: TableLayout) {
-        let edges = table.geometry.columnEdges
-        let rows = table.rows
-        let first = rows[0]
-        let origin = textContainerOrigin
-        let top = table.bounds.minY
-        let bottom = table.bounds.maxY - 1
-        let left = table.bounds.minX
-        let right = table.bounds.maxX - 1
-
+        let bounds = table.bounds
         BlockRenderer.tableHeaderFill.setFill()
-        NSRect(x: left, y: top, width: right - left,
-               height: first.maxY + origin.y + BlockRenderer.tableRowPad - top).fill()
+        NSRect(x: bounds.minX, y: bounds.minY, width: bounds.width - 1,
+               height: table.rows[1] - bounds.minY).fill()
 
         NSColor.separatorColor.setFill()
-        var horizontals = [top]
-        horizontals += rows.dropLast().map { $0.maxY + origin.y + BlockRenderer.tableRowPad }
-        horizontals.append(bottom)
-        for y in horizontals {
-            NSRect(x: left, y: y, width: right - left, height: 1).fill()
+        for y in table.rows {
+            NSRect(x: bounds.minX, y: y, width: bounds.width - 1, height: 1).fill()
         }
-        for x in edges {
-            NSRect(x: x + origin.x, y: top, width: 1, height: bottom - top).fill()
+        for x in table.columns {
+            NSRect(x: x, y: bounds.minY, width: 1, height: bounds.height - 1).fill()
         }
     }
 

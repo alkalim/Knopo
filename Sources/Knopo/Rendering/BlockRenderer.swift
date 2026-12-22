@@ -2,6 +2,26 @@ import AppKit
 import CoreText
 import KnopoCore
 
+/// Measure with the same TextKit settings as a rendered row, without a text view.
+final class TextMeasurement {
+    private let storage = NSTextContentStorage()
+    private let container = NSTextContainer(size: .zero)
+    let layout = NSTextLayoutManager()
+
+    init() {
+        container.lineFragmentPadding = 0
+        layout.textContainer = container
+        storage.textStorage = NSTextStorage()
+        storage.addTextLayoutManager(layout)
+    }
+
+    func measure(_ text: NSAttributedString, width: CGFloat) {
+        container.size = NSSize(width: width, height: .greatestFiniteMagnitude)
+        storage.textStorage?.setAttributedString(text)
+        layout.ensureLayout(for: layout.documentRange)
+    }
+}
+
 /// Renders a block's Markdown content as an NSAttributedString for unfocused
 /// display (SPEC §5). Shared by the outline editor, reference lists, previews,
 /// and the tag view.
@@ -140,20 +160,11 @@ enum BlockRenderer {
     static func firstBaselineOffset() -> CGFloat {
         let key = "\(baseFontSize)|\(contentWeight.rawValue)|\(density)"
         if let cached = cachedBaseline, cached.key == key { return cached.offset }
-        let content = NSTextContentStorage()
-        let layout = NSTextLayoutManager()
-        let container = NSTextContainer(
-            size: CGSize(width: 10_000, height: CGFloat.greatestFiniteMagnitude))
-        container.lineFragmentPadding = 0
-        layout.textContainer = container
-        content.addTextLayoutManager(layout)
-        let paragraph = NSMutableParagraphStyle()
-        let height = lineHeight(forSource: "")
-        paragraph.minimumLineHeight = height
-        paragraph.maximumLineHeight = height
-        content.attributedString = NSAttributedString(
-            string: " ", attributes: [.font: baseFont(), .paragraphStyle: paragraph])
-        layout.ensureLayout(for: layout.documentRange)
+        let text = NSMutableAttributedString(string: " ", attributes: [.font: baseFont()])
+        pinLineHeight(text, lineHeight(forSource: ""))
+        let measurement = TextMeasurement()
+        measurement.measure(text, width: 10_000)
+        let layout = measurement.layout
         var offset = baseFont().ascender
         if let fragment = layout.textLayoutFragment(for: layout.documentRange.location),
            let line = fragment.textLineFragments.first {
@@ -236,14 +247,26 @@ enum BlockRenderer {
     /// TextKit 2 has no `NSTextTable`, so the renderer positions cells with tab stops.
     static let tableKey = NSAttributedString.Key("knopoTable")
 
-    /// Column edges include both outer borders and are measured from the text container's
-    /// leading edge. The row count keeps grid lines off `key:: value` lines below the table.
-    final class TableGeometry: NSObject {
-        let columnEdges: [CGFloat]
-        let rowCount: Int
-        init(columnEdges: [CGFloat], rowCount: Int) {
-            self.columnEdges = columnEdges
-            self.rowCount = rowCount
+    struct TableGeometry: Hashable {
+        var columnEdges: [CGFloat]
+        // A cell's lines can be separated by other columns. Find searches the cell as a whole.
+        struct Cell: Hashable {
+            let text: String
+            var lines: [Line] = []
+        }
+        struct Line: Hashable {
+            let source: NSRange
+            let offset: Int
+        }
+        let cells: [Cell]
+        /// The number of visual lines through the end of each row.
+        let rowEnds: [Int]
+        var rowCount: Int { rowEnds.count }
+
+        // TextKit hashes this attribute for every run. Avoid scanning all the cells.
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(columnEdges)
+            hasher.combine(rowCount)
         }
     }
 
@@ -257,7 +280,7 @@ enum BlockRenderer {
     static let tableColumnSlack: CGFloat = 2
     /// Caps each column's natural content width before the table is fitted to the row.
     static var tableMaxColumnWidth: CGFloat { (baseFontSize * 22).rounded() }
-    /// Reserves room for an ellipsis when calculating cell padding.
+    /// Reserves room for a character when calculating cell padding.
     static var tableMinColumnWidth: CGFloat { baseFontSize }
 
     /// The block's `table-width:: max | min` setting (SPEC §5.2). Both modes shrink columns to fit the row.
@@ -678,37 +701,32 @@ enum BlockRenderer {
 
     // MARK: - Tables (SPEC §5.2)
 
-    /// Render GFM cells with inline formatting. Each row uses left tab stops positioned
-    /// from the measured cell widths and alignments. `RenderedTextView` draws the grid
-    /// from `tableKey`. Cells that exceed their fitted width end in an ellipsis.
+    /// Wrap cells independently, then place each line on the column's tab stop.
+    /// The grid spans all the lines of the tallest cell in each row.
     private static func renderTable(
         header: [String], alignments: [TableAlignment], rows: [[String]],
         context: Context, imageIndex: inout Int
     ) -> NSAttributedString {
         let columns = header.count
         guard columns > 0 else { return NSAttributedString() }
-        // Cells occupy one line. Show a placeholder for embeds and queries to avoid
-        // rendering results that the cell would truncate.
+        // Keep embeds and queries as chips. Expanding them can add entire pages to a cell.
         var cellContext = context
         cellContext.resolveEmbed = { _ in nil }
         cellContext.resolveQuery = { _ in nil }
         // Process the header and rows in source order. Image indices must match their
         // source tokens when the row view resizes an image.
-        var lines: [[NSAttributedString]] = [header.map {
-            inline($0, baseFont: bolder(baseFont()), baseColor: bodyColor,
-                   context: cellContext, imageIndex: &imageIndex)
-        }]
-        for row in rows {
-            lines.append(row.map {
-                inline($0, baseFont: baseFont(), baseColor: bodyColor,
-                       context: cellContext, imageIndex: &imageIndex)
-            })
-        }
+        let body = baseFont()
         var natural = [CGFloat](repeating: 0, count: columns)
-        for line in lines {
-            for (column, cell) in line.enumerated() where column < columns {
-                natural[column] = max(natural[column],
-                                      min(ceil(cell.size().width), tableMaxColumnWidth))
+        let renderedRows = ([header] + rows).enumerated().map { index, row in
+            let font = index == 0 ? bolder(body) : body
+            return row.enumerated().map { column, source in
+                // Tabs in the content would advance to another column.
+                let cell = inline(source.replacingOccurrences(of: "\t", with: " "),
+                                  baseFont: font, baseColor: bodyColor,
+                                  context: cellContext, imageIndex: &imageIndex)
+                let width = ceil(cell.size().width)
+                natural[column] = max(natural[column], min(width, tableMaxColumnWidth))
+                return (text: cell, width: width)
             }
         }
         let pad = tableCellPad(columns: columns, available: context.contentWidth)
@@ -717,45 +735,54 @@ enum BlockRenderer {
             mode: context.tableWidth, pad: pad)
         let contentWidths = laidOut.map { max(0, $0 - pad * 2 - tableColumnSlack) }
         var edges: [CGFloat] = [0]
-        for width in laidOut {
-            edges.append(edges[edges.count - 1] + width)
-        }
+        for width in laidOut { edges.append(edges.last! + width) }
 
         let out = NSMutableAttributedString()
-        let structure: [NSAttributedString.Key: Any] = [.font: baseFont()]
-        for (index, line) in lines.enumerated() {
-            let rowStart = out.length
-            var stops: [NSTextTab] = []
-            for column in 0..<columns {
-                let cell = truncatedCell(line[column], toWidth: contentWidths[column])
-                let cellWidth = min(ceil(cell.size().width), contentWidths[column])
-                let free = contentWidths[column] - cellWidth
-                let x: CGFloat
-                switch alignments[column] {
-                case .left: x = edges[column] + pad
-                case .center: x = edges[column] + pad + (free / 2).rounded()
-                case .right: x = edges[column] + pad + free
+        let tab = NSAttributedString(string: "\t", attributes: [.font: body])
+        let newline = NSAttributedString(string: "\n", attributes: [.font: body])
+        let leftStops = edges.dropLast().map { NSTextTab(textAlignment: .left, location: $0 + pad) }
+        lazy var measurement = TextMeasurement()
+        var rowEnds: [Int] = []
+        var locations: [TableGeometry.Cell] = []
+        for (index, row) in renderedRows.enumerated() {
+            let rowStart = locations.count
+            locations.append(contentsOf: row.map { TableGeometry.Cell(text: $0.text.string) })
+            let cells = zip(row, contentWidths).map { cell, width in
+                cell.width <= width ? [NSRange(location: 0, length: cell.text.length)]
+                    : wrappedLines(cell.text, width: max(1, width), using: measurement)
+            }
+            let lineCount = cells.lazy.map(\.count).max() ?? 1
+            rowEnds.append((rowEnds.last ?? 0) + lineCount)
+            for line in 0..<lineCount {
+                let start = out.length
+                var stops = leftStops
+                for column in 0..<columns {
+                    out.append(tab)
+                    guard line < cells[column].count else { continue }
+                    let source = cells[column][line]
+                    let (text, width) = row[column]
+                    let whole = source.length == text.length
+                    let cell = whole ? text : text.attributedSubstring(from: source)
+                    if alignments[column] != .left {
+                        let free = max(0, contentWidths[column] - (whole ? width : ceil(cell.size().width)))
+                        let shift = alignments[column] == .center ? (free / 2).rounded() : free
+                        stops[column] = NSTextTab(textAlignment: .left, location: edges[column] + pad + shift)
+                    }
+                    locations[rowStart + column].lines.append(.init(source: source, offset: out.length - source.location))
+                    out.append(cell)
                 }
-                stops.append(NSTextTab(textAlignment: .left, location: x))
-                // The first cell also needs a tab to reach its stop.
-                out.append(NSAttributedString(string: "\t", attributes: structure))
-                out.append(cell)
+                if line + 1 < lineCount || index + 1 < renderedRows.count { out.append(newline) }
+                let style = NSMutableParagraphStyle()
+                style.tabStops = stops
+                style.lineBreakMode = .byClipping
+                if line == 0 { style.paragraphSpacingBefore = tableRowPad }
+                style.paragraphSpacing = line + 1 == lineCount ? tableRowPad : (2 * zoom).rounded()
+                out.addAttribute(.paragraphStyle, value: style,
+                                 range: NSRange(location: start, length: out.length - start))
             }
-            if index < lines.count - 1 {
-                out.append(NSAttributedString(string: "\n", attributes: structure))
-            }
-            let style = NSMutableParagraphStyle()
-            style.tabStops = stops
-            // Keep each grid row on one line.
-            style.lineBreakMode = .byClipping
-            style.paragraphSpacingBefore = tableRowPad
-            style.paragraphSpacing = tableRowPad
-            // Include the newline so it uses this row's tab stops.
-            out.addAttribute(.paragraphStyle, value: style,
-                             range: NSRange(location: rowStart, length: out.length - rowStart))
         }
         out.addAttribute(tableKey,
-                         value: TableGeometry(columnEdges: edges, rowCount: lines.count),
+                         value: TableGeometry(columnEdges: edges, cells: locations, rowEnds: rowEnds),
                          range: NSRange(location: 0, length: out.length))
         return out
     }
@@ -807,41 +834,33 @@ enum BlockRenderer {
         return ascending.last ?? 0
     }
 
-    /// Truncate at a composed-character boundary and preserve the cell's styling.
-    /// Binary search limits how often long cells need to be measured.
-    static func truncatedCell(
-        _ cell: NSAttributedString, toWidth width: CGFloat,
-        measureWidth: (NSAttributedString) -> CGFloat = { $0.size().width }
-    ) -> NSAttributedString {
-        guard ceil(measureWidth(cell)) > width, cell.length > 0 else { return cell }
-        let ellipsis = NSAttributedString(
-            string: "…", attributes: cell.attributes(at: cell.length - 1, effectiveRange: nil))
-        let ns = cell.string as NSString
-        // Every composed-character boundary is a candidate cut, shortest first.
-        var cuts = [0]
-        var offset = 0
-        while offset < ns.length {
-            offset = NSMaxRange(ns.rangeOfComposedCharacterSequence(at: offset))
-            cuts.append(offset)
-        }
-        func truncated(at cut: Int) -> NSAttributedString {
-            let out = NSMutableAttributedString(attributedString: cell.attributedSubstring(
-                from: NSRange(location: 0, length: cut)))
-            out.append(ellipsis)
-            return out
-        }
-        // The full cell is already too wide. Return the ellipsis alone if it also exceeds the column.
-        guard ceil(measureWidth(truncated(at: 0))) <= width else { return ellipsis }
-        var fitting = 0, tooWide = cuts.count - 1
-        while tooWide - fitting > 1 {
-            let middle = (fitting + tooWide) / 2
-            if ceil(measureWidth(truncated(at: cuts[middle]))) <= width {
-                fitting = middle
-            } else {
-                tooWide = middle
+    private static func wrappedLines(
+        _ cell: NSAttributedString, width: CGFloat, using measurement: TextMeasurement
+    ) -> [NSRange] {
+        // Each rendered image has its own attachment. Fit it without changing its source size.
+        if cell.containsAttachments {
+            cell.enumerateAttribute(imageIndexKey, in: NSRange(location: 0, length: cell.length)) { index, range, _ in
+                guard index != nil,
+                      let image = cell.attribute(.attachment, at: range.location, effectiveRange: nil) as? NSTextAttachment,
+                      image.bounds.width > width else { return }
+                image.bounds.size = NSSize(width: width, height: image.bounds.height * width / image.bounds.width)
             }
         }
-        return truncated(at: cuts[fitting])
+        measurement.measure(cell, width: width)
+        var lines: [NSRange] = []
+        let text = cell.string as NSString
+        measurement.layout.enumerateTextLayoutFragments(from: nil, options: []) { fragment in
+            for line in fragment.textLineFragments {
+                var range = line.characterRange
+                // A trailing space can push the next cell past its tab stop.
+                while range.length > 0, text.character(at: NSMaxRange(range) - 1) == 32 {
+                    range.length -= 1
+                }
+                lines.append(range)
+            }
+            return true
+        }
+        return lines.isEmpty ? [NSRange(location: 0, length: cell.length)] : lines
     }
 
     // MARK: - Inline rendering

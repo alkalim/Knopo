@@ -48,6 +48,22 @@ import KnopoCore
         return images
     }
 
+    @Test func tableImageFitsItsColumnAndKeepsItsAspectRatio() throws {
+        let assets = try assetsDir()
+        defer { try? FileManager.default.removeItem(at: assets.deletingLastPathComponent()) }
+        try writePNG(assets.appendingPathComponent("leaf.png"), width: 400, height: 200)
+        let text = BlockRenderer.render(content: "| Sample | ID |\n| --- | --- |\n| ![leaf](leaf.png) | 4 |",
+                                        context: .init(assetsDir: assets, contentWidth: 200))
+        let index = (text.string as NSString).range(of: "\u{fffc}").location
+        try #require(index != NSNotFound)
+        let image = try #require(text.attribute(.attachment, at: index, effectiveRange: nil) as? NSTextAttachment)
+        let grid = try #require(text.attribute(BlockRenderer.tableKey, at: 0,
+                                               effectiveRange: nil) as? BlockRenderer.TableGeometry)
+        #expect(image.bounds.width <= grid.columnEdges[1] - 2 * BlockRenderer.tableCellPad)
+        #expect(image.bounds.width == 2 * image.bounds.height)
+        #expect(OutlineRowCell.textHeight(for: text, contentWidth: 200) > image.bounds.height)
+    }
+
     @Test func rendersShareOneImagePerFile() throws {
         let assets = try assetsDir()
         try writePNG(assets.appendingPathComponent("photo.png"), width: 40, height: 30)

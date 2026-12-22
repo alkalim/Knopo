@@ -141,7 +141,7 @@ import KnopoCore
         #expect(try renderedText().string.contains("changed"))
     }
 
-    @Test(arguments: [CGFloat(420), 700], ["block", "page", "nested", "child"])
+    @Test(arguments: [CGFloat(320), 420, 700], ["block", "page", "nested", "child"])
     func embeddedTableRendersAsAFittedGrid(width: CGFloat, kind: String) throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("knopo-embedded-table-\(UUID().uuidString)")
@@ -181,7 +181,6 @@ import KnopoCore
                 controller.renderEmbed(target, contentWidth: width)
             }))
         #expect(!rendered.string.contains("| ---"))
-        #expect(rendered.string.contains("\tID\tProject"))
 
         var tables: [(NSRange, BlockRenderer.TableGeometry)] = []
         rendered.enumerateAttribute(
@@ -218,9 +217,14 @@ import KnopoCore
         let tableWidth = try #require(table.1.columnEdges.last) - origin
         let plain = BlockRenderer.render(content: tableSource, context: .init(
             journalDateFormat: .default, contentWidth: tableWidth))
+        let lines = ns.substring(with: table.0).components(separatedBy: "\n")
+        let header = lines.prefix(table.1.rowEnds[0])
+        let columns = header.map { $0.components(separatedBy: "\t").dropFirst() }
+        #expect(columns.allSatisfy { $0.count == 4 })
+        #expect(columns.compactMap { $0.dropFirst().first }.joined() == "Project")
         var plainOffset = 0
         var rowStart = table.0.location
-        for row in ns.substring(with: table.0).components(separatedBy: "\n") {
+        for row in lines {
             let style = try #require(rendered.attribute(
                 .paragraphStyle, at: rowStart, effectiveRange: nil) as? NSParagraphStyle)
             #expect(style.lineSpacing == 0)
@@ -234,6 +238,8 @@ import KnopoCore
             }
             var offset = rowStart + 1 // each cell starts after a tab
             for (column, cell) in row.components(separatedBy: "\t").dropFirst().enumerated() {
+                // Short cells leave an empty slot on subsequent lines.
+                if cell.isEmpty { offset += 1; continue }
                 let start = try #require(manager.location(
                     manager.documentRange.location, offsetBy: offset))
                 let end = try #require(manager.location(start, offsetBy: (cell as NSString).length))

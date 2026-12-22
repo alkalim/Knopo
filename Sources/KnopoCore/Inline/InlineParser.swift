@@ -636,7 +636,15 @@ public enum InlineParser {
         let images = tokenize(content).images
         guard images.indices.contains(imageIndex) else { return nil }
         let image = images[imageIndex]
-        let sizedAlt = width.map { "\(image.alt)|\($0)" } ?? image.alt
+        // Escape the width separator inside a table. Tokenizing the whole
+        // block leaves the previous escape at the end of the image label.
+        let table = content.hasPrefix("|") && BlockKind.classify(content).isTable
+        var alt = image.alt
+        if table, alt.hasSuffix("\\"), (content as NSString).substring(with: image.range).hasPrefix("![\(alt)|") {
+            alt.removeLast()
+        }
+        let separator = table ? "\\|" : "|"
+        let sizedAlt = width.map { alt + separator + String($0) } ?? alt
         return (content as NSString).replacingCharacters(in: image.range, with: "![\(sizedAlt)](\(image.src))")
     }
 }

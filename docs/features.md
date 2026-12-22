@@ -141,8 +141,9 @@ the window. The width property is visible only while you edit the block.
 Click a table to edit its Markdown. The pipes are dimmed, and `Tab` indents the
 whole block. To leave the table, press `Enter` to add a blank row, then press
 `Enter` again to start a new block. Pasting a table keeps it in one block.
-Each cell displays one line, with an ellipsis if the text is too long. Backlink
-rows, hover previews, embeds, and query results show the table's raw Markdown.
+Cells wrap to show their full text. Rows grow to fit the tallest cell.
+Linked and unlinked references, tag results, and embeds show the table grid.
+Hover previews and query results show the raw Markdown.
 
 ## Pages
 

@@ -1430,6 +1430,14 @@ public final class CacheDB: @unchecked Sendable {
         }
     }
 
+    /// Look up a result block's property without opening its source page.
+    public func property(_ key: String, ofBlock id: UUID) throws -> String? {
+        try dbQueue.read { db in
+            try String.fetchOne(db, sql: "SELECT value FROM props WHERE block_id = ? AND key = ?",
+                                arguments: [id.uuidString.lowercased(), key])
+        }
+    }
+
     /// The DFS-preorder position recorded for a block (its `position` column).
     /// Lets a block be relocated in a freshly-parsed page when its volatile id
     /// no longer matches the index (SPEC §7.1).

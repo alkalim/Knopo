@@ -3,9 +3,7 @@ import Testing
 @testable import Knopo
 import KnopoCore
 
-/// Table layout (SPEC §5.2): cells sit on per-row tab stops and the grid is
-/// drawn from the geometry attribute, so these check the shape of what the
-/// renderer emits — one line per row, a stop per column, alignment in the stops.
+/// Table layout (SPEC §5.2). Each visual line uses tab stops for alignment.
 @MainActor
 @Suite struct BlockRendererTableTests {
 
@@ -35,12 +33,17 @@ import KnopoCore
         return []
     }
 
-    @Test func rendersOneLinePerRowWithATabPerCell() {
+    @Test func shortRowsFitOnOneLineWithATabPerCell() {
         let rendered = render(source)
         let lines = rendered.string.components(separatedBy: "\n")
         #expect(lines.count == 3) // header + two rows; the delimiter row is structure
         #expect(lines[0] == "\tName\tQty")
         #expect(lines[2] == "\tPears\t12")
+    }
+
+    @Test func identicalTablesCompareEqualInTextStorage() {
+        let storage = NSTextStorage(attributedString: render(source))
+        #expect(storage.isEqual(to: render(source)))
     }
 
     @Test func carriesColumnGeometryForTheGrid() throws {
@@ -106,13 +109,36 @@ import KnopoCore
         #expect(center[1] < right[1])
     }
 
-    /// A cell past the column cap tail-truncates: v1 doesn't wrap inside a cell.
-    @Test func overlongCellTruncatesWithAnEllipsis() {
-        let long = String(repeating: "long cell text ", count: 40)
-        let rendered = render("| a | b |\n| --- | --- |\n| \(long) | ok |")
-        #expect(rendered.string.contains("…"))
-        #expect(!rendered.string.contains(long))
-        #expect(rendered.string.hasSuffix("ok"))
+    @Test func longCellsWrapIndependentlyAndKeepLinks() throws {
+        let source = "| Color | Stock |\n| --- | ---: |\n| Mix yellow and blue for [[Green]] | 12 |"
+        let rendered = BlockRenderer.render(content: source, context: .init(contentWidth: 180))
+        let lines = rendered.string.components(separatedBy: "\n")
+        #expect(lines.count > 2)
+        #expect(lines[1].hasSuffix("\t12"))
+        #expect(!rendered.string.contains("…"))
+        let link = (rendered.string as NSString).range(of: "Green")
+        try #require(link.location != NSNotFound)
+        #expect(rendered.attribute(.link, at: link.location, effectiveRange: nil) as? URL == KnopoURL.page("Green"))
+    }
+
+    @Test func findKeepsWrappedMatchesInTheirOwnColumn() throws {
+        let phrase = "pale blue violet"
+        let text = BlockRenderer.render(content: "| Hue | Code |\n| --- | --- |\n| \(phrase) | 42 |",
+                                        context: .init(contentWidth: 140))
+        let hits = OutlineEditorController.matchRanges(in: text, query: phrase)
+        try #require(hits.count == 1)
+        #expect(hits[0].count > 1)
+        #expect(hits[0].map { (text.string as NSString).substring(with: $0) }.joined(separator: " ") == phrase)
+    }
+
+    @Test func wrappingPreservesUnbrokenTextAndComposedCharacters() {
+        let token = String(repeating: "高👩🏿‍🚀abc", count: 8)
+        let text = BlockRenderer.render(content: "| Code |\n| --- |\n| \(token) |",
+                                        context: .init(contentWidth: 78))
+        let lines = text.string.split(separator: "\n").dropFirst()
+        #expect(lines.count > 1)
+        #expect(lines.map { $0.dropFirst() }.joined() == token)
+        #expect(lines.flatMap { $0.dropFirst() } == Array(token))
     }
 
     /// Cells render through the ordinary inline pipeline, so a page ref inside a
@@ -125,7 +151,7 @@ import KnopoCore
     }
 
     /// Where nothing can draw a grid, the raw pipe source shows instead of a
-    /// half-rendered table. This includes reference rows, previews, and queries.
+    /// half-rendered table. This includes previews and query results.
     @Test func constrainedContextsShowRawSource() {
         let rendered = render(source, tables: false)
         #expect(rendered.string == source)

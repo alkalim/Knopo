@@ -522,6 +522,14 @@ import GRDB
         expectEqual(exact.first?.pageDisplayName, "Alpha")
     }
 
+    @Test func propertyLookupUsesTheMatchingBlock() throws {
+        let store = try makeGraph(["Atlas": "- Lakes\n  table-width:: min\n- Rivers\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        let blocks = store.page(named: "Atlas").blocks
+        expectEqual(try store.cache.property("table-width", ofBlock: blocks[0].id), "min")
+        expectNil(try store.cache.property("table-width", ofBlock: blocks[1].id))
+    }
+
     @Test func unlinkedReferences() throws {
         let store = try makeGraph([
             "Project X": "- self\n",

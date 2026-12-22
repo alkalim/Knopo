@@ -674,15 +674,11 @@ final class OutlineEditorController: NSObject {
     @MainActor private static weak var selectionOwner: OutlineEditorController?
 
     // In-page find (Cmd+F) — this outline's slice, driven by FindCoordinator.
-    private var findActive = false
     private var findQuery = ""
-    private var findMatches: [(row: Int, range: NSRange)] = []
-    /// Index into `findMatches` that is the window-global current match, or nil.
-    private var findCurrentLocal: Int?
-    /// Rows currently carrying highlight, and the row of the emphasized current
-    /// match — tracked so find can reload only the rows whose highlight changed.
-    private var findRows: Set<Int> = []
-    private var findCurrentRow: Int?
+    // Each match has a row and an ordinal within that row. A wrapped match has several highlights.
+    private var findMatches: [(row: Int, index: Int)] = []
+    private var findRows: [Int: [[NSRange]]] = [:]
+    private var findCurrent: (row: Int, index: Int)?
 
     init(app: AppState, nav: Navigator) {
         self.app = app
@@ -1531,9 +1527,9 @@ final class OutlineEditorController: NSObject {
             position = NSMaxRange(paragraph)
         }
         text.enumerateAttribute(BlockRenderer.tableKey, in: range) { value, range, _ in
-            guard let grid = value as? BlockRenderer.TableGeometry else { return }
-            text.addAttribute(BlockRenderer.tableKey, value: BlockRenderer.TableGeometry(
-                columnEdges: grid.columnEdges.map { $0 + offset }, rowCount: grid.rowCount), range: range)
+            guard var grid = value as? BlockRenderer.TableGeometry else { return }
+            grid.columnEdges = grid.columnEdges.map { $0 + offset }
+            text.addAttribute(BlockRenderer.tableKey, value: grid, range: range)
         }
     }
 
@@ -1989,6 +1985,7 @@ final class OutlineEditorController: NSObject {
         guard rendered !== row.rendered else { return false }
         rows[index].rendered = rendered
         rows[index].renderedWidth = width
+        if findRows[index] != nil { findRows[index] = Self.matchRanges(in: rendered, query: findQuery) }
         return row.block.id != focusedBlockID
     }
 
@@ -3289,42 +3286,68 @@ extension OutlineEditorController: FindParticipant {
 
     func findUpdate(query: String) -> Int {
         // Editing shows raw source (no highlight); end it so matches show.
-        if focusedBlockID != nil { endEditing() }
-        findActive = !query.isEmpty
+        if !query.isEmpty, focusedBlockID != nil { endEditing() }
         findQuery = query
-        findCurrentLocal = nil
-        let previouslyHighlighted = findRows
-        findMatches = []
+        findCurrent = nil
+        let previous = Set(findRows.keys)
+        findMatches.removeAll()
+        findRows.removeAll()
         if !query.isEmpty {
             for (i, row) in rows.enumerated() {
-                let text = row.rendered.string as NSString
-                var start = 0
-                while start < text.length {
-                    let found = text.range(
-                        of: query, options: .caseInsensitive,
-                        range: NSRange(location: start, length: text.length - start))
-                    guard found.location != NSNotFound else { break }
-                    findMatches.append((row: i, range: found))
-                    start = NSMaxRange(found)
-                }
+                let matches = Self.matchRanges(in: row.rendered, query: query)
+                guard !matches.isEmpty else { continue }
+                findRows[i] = matches
+                findMatches += matches.indices.map { (i, $0) }
             }
         }
-        findRows = Set(findMatches.map(\.row))
-        findCurrentRow = nil
-        // Reload only rows whose find highlights changed.
-        reloadFindRows(previouslyHighlighted.union(findRows))
+        reloadFindRows(previous.union(findRows.keys))
         return findMatches.count
     }
 
-    func findSetCurrent(_ localIndex: Int?, reveal: Bool) {
-        findCurrentLocal = localIndex
-        let newCurrentRow = localIndex.flatMap {
-            findMatches.indices.contains($0) ? findMatches[$0].row : nil
+    static func matchRanges(in text: NSAttributedString, query: String) -> [[NSRange]] {
+        var matches: [[NSRange]] = []
+        func search(_ string: NSString, in range: NSRange, found: (NSRange) -> Void) {
+            var remaining = range
+            while remaining.length > 0 {
+                let hit = string.range(of: query, options: .caseInsensitive, range: remaining)
+                guard hit.length > 0 else { break }
+                found(hit)
+                remaining = NSRange(hit.upperBound..<range.upperBound)
+            }
         }
-        // Re-render only the old and new current rows (the emphasized match), not
-        // the whole table.
-        reloadFindRows(Set([findCurrentRow, newCurrentRow].compactMap { $0 }))
-        findCurrentRow = newCurrentRow
+        let full = NSRange(location: 0, length: text.length)
+        text.enumerateAttribute(BlockRenderer.tableKey, in: full) { value, range, _ in
+            guard let table = value as? BlockRenderer.TableGeometry else {
+                search(text.string as NSString, in: range) { matches.append([$0]) }
+                return
+            }
+            for cell in table.cells {
+                let string = cell.text as NSString
+                var lines = cell.lines[...]
+                // Walk the lines once, in match order.
+                search(string, in: NSRange(location: 0, length: string.length)) { hit in
+                    var parts: [NSRange] = []
+                    while let line = lines.first, line.source.location < hit.upperBound {
+                        var part = NSIntersectionRange(hit, line.source)
+                        if part.length > 0 {
+                            part.location += range.location + line.offset
+                            parts.append(part)
+                        }
+                        if hit.upperBound < line.source.upperBound { break }
+                        lines.removeFirst()
+                    }
+                    if !parts.isEmpty { matches.append(parts) }
+                }
+            }
+        }
+        return matches
+    }
+
+    func findSetCurrent(_ localIndex: Int?, reveal: Bool) {
+        let previous = findCurrent?.row
+        findCurrent = localIndex.flatMap { findMatches.indices.contains($0) ? findMatches[$0] : nil }
+        let newCurrentRow = findCurrent?.row
+        reloadFindRows(Set([previous, newCurrentRow].compactMap { $0 }))
         if reveal, let newCurrentRow {
             // Defer: the just-reloaded row's rect is briefly stale, so scrolling
             // immediately can land short (notably in the journal's shared scroll).
@@ -3336,14 +3359,7 @@ extension OutlineEditorController: FindParticipant {
     }
 
     func findClear() {
-        findActive = false
-        findQuery = ""
-        findMatches = []
-        findCurrentLocal = nil
-        let previouslyHighlighted = findRows
-        findRows = []
-        findCurrentRow = nil
-        reloadFindRows(previouslyHighlighted)
+        _ = findUpdate(query: "")
     }
 
     /// Reloads just the given rows' cells (skips out-of-range indexes). Find
@@ -3441,23 +3457,14 @@ extension OutlineEditorController: NSTableViewDataSource, NSTableViewDelegate {
     /// Returns a copy of the row's rendered text with find matches highlighted
     /// (current match emphasized), or nil when find is inactive/no matches.
     private func findHighlighted(row: Int) -> NSAttributedString? {
-        guard findActive, !findQuery.isEmpty, rows.indices.contains(row) else { return nil }
-        let ranges = findMatches.filter { $0.row == row }.map(\.range)
-        guard !ranges.isEmpty else { return nil }
-        let current = findCurrentLocal.flatMap { findMatches.indices.contains($0) ? findMatches[$0] : nil }
+        guard let matches = findRows[row] else { return nil }
         let copy = rows[row].rendered.mutableCopy() as! NSMutableAttributedString
-        let length = copy.length
-        for range in ranges where NSMaxRange(range) <= length {
-            let isCurrent = current?.row == row && current?.range == range
-            copy.addAttribute(
-                .backgroundColor,
-                value: isCurrent
-                    ? NSColor.systemYellow
-                    : NSColor.systemYellow.withAlphaComponent(0.4),
-                range: range
-            )
-            if isCurrent {
-                copy.addAttribute(.foregroundColor, value: NSColor.black, range: range)
+        for (index, ranges) in matches.enumerated() {
+            let current = findCurrent?.row == row && findCurrent?.index == index
+            let color = NSColor.systemYellow.withAlphaComponent(current ? 1 : 0.4)
+            for range in ranges where NSMaxRange(range) <= copy.length {
+                copy.addAttribute(.backgroundColor, value: color, range: range)
+                if current { copy.addAttribute(.foregroundColor, value: NSColor.black, range: range) }
             }
         }
         return copy

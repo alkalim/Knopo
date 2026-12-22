@@ -44,7 +44,7 @@ struct BlockResultList: View {
                             ForEach(ResultRowLayout.layout(blockHits, ancestors: ancestors,
                                                            markers: numbering.markers, widths: numbering.widths),
                                     id: \.hit.blockID) { row in
-                                ResultRow(row: row, mode: mode)
+                                ResultRow(row: row, mode: mode, table: ResultTable(row.hit, app: app))
                                     .padding(.leading, Self.levelIndent - ResultRowLayout.dotInset)
                             }
                         }
@@ -87,14 +87,10 @@ struct BlockResultList: View {
 
     // MARK: - Source blocks
 
-    /// How a result row renders a block. A row has no width for a table grid,
-    /// so a table shows its raw source (§5.2). A heading shows at body size so
-    /// it does not outweigh the list.
     static func renderContext(_ app: AppState) -> BlockRenderer.Context {
         var context = BlockRenderer.Context(
             resolveBlockRef: { [weak app] id in app?.store.resolveBlock(id)?.block.content },
-            assetsDir: app.store.assetsDir,
-            tables: false
+            assetsDir: app.store.assetsDir
         )
         context.compactHeadings = true
         return context
@@ -199,12 +195,41 @@ struct ResultRowLayout: Equatable {
     }
 }
 
+/// Share one fitted grid between SwiftUI measurement and display. The list
+/// creates a new instance when the source or rendering preferences change.
+@MainActor
+final class ResultTable {
+    private let source: String
+    private var context: BlockRenderer.Context
+    private var rendered: NSAttributedString?
+    var width: CGFloat? { context.contentWidth }
+
+    init?(_ hit: BacklinkHit, app: AppState) {
+        guard hit.content.hasPrefix("|"), BlockKind.classify(hit.content).isTable else { return nil }
+        source = hit.content
+        context = BlockResultList.renderContext(app)
+        if let value = try? app.store.cache.property(BlockRenderer.TableWidth.propertyKey, ofBlock: hit.blockID) {
+            context.tableWidth = BlockRenderer.TableWidth(propertyValue: value)
+        }
+    }
+
+    func text(at width: CGFloat) -> NSAttributedString {
+        let width = width.rounded(.down)
+        if context.contentWidth == width, let rendered { return rendered }
+        context.contentWidth = width
+        let text = BlockRenderer.render(content: source, context: context)
+        rendered = text
+        return text
+    }
+}
+
 /// Double-click linked references to edit. Other results open on a single click.
 struct ResultRow: View {
     @EnvironmentObject var app: AppState
     @EnvironmentObject var nav: Navigator
     let row: ResultRowLayout
     let mode: BlockResultList.Mode
+    let table: ResultTable?
 
     private var editable: Bool {
         if case .linked = mode { return true }
@@ -218,6 +243,7 @@ struct ResultRow: View {
 
     @State private var editing = false
     @State private var draft = ""
+    @State private var tableContentWidth: CGFloat?
     @State private var hovering = false
     @FocusState private var fieldFocused: Bool
 
@@ -231,8 +257,9 @@ struct ResultRow: View {
                     .padding(.leading, ResultRowLayout.dotInset)
                     .padding(.top, 4 * BlockRenderer.zoom)
             }
+            let inset = table != nil && !editing ? OutlineRowCell.tableInsetV : OutlineRowCell.contentInsetV
             HStack(alignment: .top, spacing: 0) {
-                bullet
+                bullet.padding(.top, inset)
                 if editing {
                     editField
                 } else {
@@ -244,6 +271,7 @@ struct ResultRow: View {
                         .controlSize(.small)
                         .fixedSize()
                         .padding(.leading, 8)
+                        .padding(.top, inset - OutlineRowCell.contentInsetV)
                 }
             }
         }
@@ -254,10 +282,23 @@ struct ResultRow: View {
         .onHover { hovering = $0 }
     }
 
+    @ViewBuilder
     private var content: some View {
+        if let table {
+            // The final width excludes indentation, the marker and any Link button.
+            blockText(tableContentWidth.map(table.text) ?? NSAttributedString())
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                    if width > 0 { tableContentWidth = width }
+                }
+        } else {
+            blockText(BlockRenderer.render(content: hit.content, context: BlockResultList.renderContext(app)))
+        }
+    }
+
+    private func blockText(_ text: NSAttributedString) -> some View {
         ResultBlockText(
-            text: BlockRenderer.render(content: hit.content,
-                                       context: BlockResultList.renderContext(app)),
+            text: text,
+            table: table,
             onLink: { url, sidebar in nav.openURL(url, inSidebar: sidebar) },
             onImageResize: allowsImageResize ? { index, width in
                 BlockResultList.resizeImage(app, block: hit.blockID,
@@ -321,7 +362,6 @@ struct ResultRow: View {
             }
         }
         .buttonStyle(.plain)
-        .padding(.top, OutlineRowCell.contentInsetV)
         .hoverHint(L("Open this block. ⌘-click or Shift-click to open in the right sidebar."))
     }
 
@@ -386,12 +426,13 @@ private struct BreadcrumbSegment: View {
 /// tag pills and click handling match the outline.
 struct ResultBlockText: NSViewRepresentable {
     let text: NSAttributedString
+    var table: ResultTable? = nil
     var onLink: (URL, Bool) -> Void
     /// Nil turns image resize handles off. Without it a handle would do nothing.
     var onImageResize: ((_ imageIndex: Int, _ width: CGFloat) -> Void)?
     var hoverHint: String? = nil
     var fitsContent = false
-    var verticalInset = OutlineRowCell.contentInsetV
+    var verticalInset: CGFloat?
     var allowsTextSelection = false
     /// A click on plain text: its click count, and whether Cmd or Shift asks
     /// for the sidebar.
@@ -412,7 +453,7 @@ struct ResultBlockText: NSViewRepresentable {
         view.onImageResize = onImageResize ?? { _, _ in }
         view.hoverHint = hoverHint
         view.allowsTextSelection = allowsTextSelection
-        view.textContainerInset.height = verticalInset
+        view.textContainerInset.height = verticalInset ?? OutlineRowCell.contentInset(for: text)
         view.setAccessibilityHelp(hoverHint)
         let onClick = onClick
         view.onFocusRequest = { _ in onClick?(NSApp?.currentEvent?.clickCount ?? 1, false) }
@@ -428,12 +469,16 @@ struct ResultBlockText: NSViewRepresentable {
     func sizeThatFits(
         _ proposal: ProposedViewSize, nsView: RenderedTextView, context: Context
     ) -> CGSize? {
-        let availableWidth = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? 400
+        // Unbounded stack probes should reuse the fitted grid.
+        let availableWidth = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? table?.width ?? 400
         let width = fitsContent ? min(availableWidth, ceil(text.size().width)) : availableWidth
+        // Measure the fitted grid before SwiftUI places the view.
+        if table != nil, width < 1 { return .zero }
+        let text = table?.text(at: width) ?? self.text
         // The outline's row height without the gap between rows.
         let height = OutlineRowCell.height(for: text, contentWidth: width)
             - 2 * OutlineRowCell.verticalPadding
-            - 2 * (OutlineRowCell.contentInsetV - verticalInset)
+            - 2 * (verticalInset.map { OutlineRowCell.contentInset(for: text) - $0 } ?? 0)
         return CGSize(width: width, height: height)
     }
 }

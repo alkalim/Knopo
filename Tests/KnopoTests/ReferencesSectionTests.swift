@@ -178,6 +178,51 @@ import Testing
         #expect(app.document(for: "Source").blocks[0].content == (resized ?? "") + " edited")
     }
 
+    @Test(arguments: [false, true], BlockRenderer.TableWidth.allCases)
+    func referenceTablesFitTheTextAreaAfterResize(unlinked: Bool, mode: BlockRenderer.TableWidth) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("knopo-grid-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try GraphStore(root: root)
+        var page = try store.createPage(named: "Kiln")
+        let name = unlinked ? "Glaze" : "[[Glaze]]"
+        page.blocks = [Block(content: "| Step | Time |\n| --- | --- |\n| \(name) the bowl with a soft brush | 5 min |",
+                             properties: [BlockProperty(key: "table-width", value: mode.rawValue)])]
+        store.updatePage(page)
+        try store.savePage(named: "Kiln")
+        let app = AppState(store: store)
+        defer { app.shutdown() }
+        let hits = try unlinked ? store.cache.unlinkedReferences(toPageNamed: "Glaze")
+            : store.cache.backlinks(of: "glaze")
+        let host = NSHostingView(rootView: ScrollView {
+            BlockResultList(hits: hits, mode: unlinked ? .unlinked { _ in } : .linked)
+        }.environmentObject(app).environmentObject(Navigator(app: app)))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 320),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        func fittedHeight(at width: CGFloat) async throws -> CGFloat {
+            window.setContentSize(NSSize(width: width, height: 320))
+            let compact = mode == .min && width == 540
+            try await waitUntil {
+                window.layoutIfNeeded()
+                guard let view = descendants(host, of: RenderedTextView.self).first,
+                      let grid = view.tableGridRect() else { return false }
+                return compact ? grid.width < view.bounds.width : abs(grid.width - 1 - view.bounds.width) <= 1
+            }
+            let view = try #require(descendants(host, of: RenderedTextView.self).first)
+            let grid = try #require(view.tableGridRect())
+            #expect(grid.minY >= 0)
+            #expect(grid.maxY <= view.bounds.height)
+            #expect(view.string.contains("brush"))
+            return grid.height
+        }
+        let wide = try await fittedHeight(at: 540)
+        let narrow = try await fittedHeight(at: 260)
+        #expect(narrow > wide)
+        let restored = try await fittedHeight(at: 540)
+        #expect(restored == wide)
+    }
+
     @Test func unlinkedMentionOpensItsSourceBlock() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("knopo-mention-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
