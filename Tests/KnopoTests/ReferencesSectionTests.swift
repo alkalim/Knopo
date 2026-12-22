@@ -10,6 +10,19 @@ import Testing
         BacklinkHit(blockID: id, pageKey: "notes", pageDisplayName: "Notes", content: content)
     }
 
+    @Test(arguments: [
+        ("Winter migration routes across the Atlantic", "Winter migration routes across the Atlantic"),
+        ("\n \t\n## **Herons**\nCranes", "Herons"),
+        ("\n \t\n", "…"),
+        ("```swift\n\n  let label = \"**owl**\"\n```", "let label = \"**owl**\""),
+        ("\n~~~\n# Birds\n~~~", "# Birds"),
+        ("```swift\n```", "swift"),
+        ("```\n```", "…")
+    ])
+    func breadcrumbUsesTheFullFirstNonblankLine(source: String, expected: String) {
+        #expect(BlockRenderer.breadcrumbTitle(source) == expected)
+    }
+
     @Test func rowsNestUnderAncestorRowsAndShareBreadcrumbs() {
         let root = BreadcrumbItem(id: UUID(), content: "Root")
         let portal = BreadcrumbItem(id: UUID(), content: "Portal")

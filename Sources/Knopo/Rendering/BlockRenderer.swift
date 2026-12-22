@@ -558,9 +558,23 @@ enum BlockRenderer {
         return firstLine
     }
 
-    /// Plain text for search results, autocomplete, and breadcrumbs.
+    /// Plain text for search results and autocomplete.
     static func plainPreview(_ content: String) -> String {
         InlineParser.plainText(InlineParser.parse(previewSource(content)))
+    }
+
+    static func breadcrumbTitle(_ content: String) -> String {
+        let source = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title: String
+        if case .fence(let language, let code) = BlockKind.classify(source) {
+            // Code can contain Markdown characters that must stay literal.
+            let line = code.drop(while: \.isWhitespace).prefix { !$0.isNewline }
+            title = line.isEmpty ? language : line.trimmingCharacters(in: .whitespaces)
+        } else {
+            title = plainPreview(source).trimmingCharacters(in: .whitespaces)
+        }
+        // Keep the breadcrumb clickable even when there's no preview text.
+        return title.isEmpty ? "…" : title
     }
 
     static func render(content: String, context: Context) -> NSAttributedString {

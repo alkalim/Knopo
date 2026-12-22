@@ -370,7 +370,7 @@ struct ResultRow: View {
         HStack(spacing: 4) {
             ForEach(Array(row.breadcrumb.enumerated()), id: \.element.id) { index, item in
                 if index > 0 { Text(verbatim: "›") }
-                BreadcrumbSegment(title: snippet(item.content)) {
+                BreadcrumbSegment(title: BlockRenderer.breadcrumbTitle(item.content)) {
                     nav.navigateToBlock(pageName: hit.pageDisplayName, blockID: item.id,
                                         content: item.content, inSidebar: wantsSidebarClick())
                 }
@@ -399,11 +399,6 @@ struct ResultRow: View {
         }) {
             app.flushPendingSaves()
         }
-    }
-
-    private func snippet(_ content: String) -> String {
-        let plain = BlockRenderer.plainPreview(content).trimmingCharacters(in: .whitespaces)
-        return plain.count > 30 ? String(plain.prefix(30)) + "…" : plain
     }
 }
 

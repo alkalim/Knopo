@@ -171,7 +171,7 @@ struct BreadcrumbBar: View {
     }
 
     private func snippet(_ content: String) -> String {
-        let plain = BlockRenderer.plainPreview(content)
+        let plain = BlockRenderer.breadcrumbTitle(content)
         return plain.count > 40 ? String(plain.prefix(40)) + "…" : plain
     }
 }
