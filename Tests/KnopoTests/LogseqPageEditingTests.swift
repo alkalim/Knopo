@@ -366,6 +366,11 @@ import KnopoCore
         ((view as? RenderedTextView).map { [$0] } ?? []) + view.subviews.flatMap(renderedViews)
     }
 
+    // Let the test click the label without first activating the window.
+    private final class PropertyHost<Content: View>: NSHostingView<Content> {
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    }
+
     private func withPropertyWindow(
         _ preamble: String, width: CGFloat, zoom: CGFloat = 1,
         _ body: (AppState, PagePropertyEditSession, NSWindow, NSView) async throws -> Void
@@ -379,10 +384,12 @@ import KnopoCore
         BlockRenderer.zoom = zoom
         app.store.updatePage(PageDocument(name: "Test", preamble: preamble))
         let session = PagePropertyEditSession()
-        let host = NSHostingView(rootView: PageMetadataView(pageName: "Test", session: session, addRequest: nil)
+        let host = PropertyHost(rootView: PageMetadataView(pageName: "Test", session: session, addRequest: nil)
             .environmentObject(app).environmentObject(Navigator(app: app)))
+        // Keep the click target in place when SwiftUI measures the rows.
+        host.sizingOptions = []
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 300),
-                              styleMask: [.borderless], backing: .buffered, defer: false)
+                              styleMask: [.titled], backing: .buffered, defer: false)
         window.contentView = host
         defer { session.leave(); window.contentView = nil }
         try await body(app, session, window, host)
@@ -391,12 +398,9 @@ import KnopoCore
     @Test func zoomedPropertyLabelOpensEditorWithoutShiftingOtherValues() async throws {
         let preamble = "description:: notes\nstatus:: open\n"
         try await withPropertyWindow(preamble, width: 600, zoom: 2) { _, session, window, host in
-            let onGitHub = ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true"
             window.orderFront(nil)
             defer { window.orderOut(nil) }
             window.layoutIfNeeded()
-            // Give SwiftUI time to register the tap target before sending the click.
-            try await Task.sleep(for: .milliseconds(onGitHub ? 250 : 50))
             let value = try #require(renderedViews(host).first { $0.string == "notes" })
             let x = value.convert(.zero, to: host).x
             let width = ("description" as NSString).size(withAttributes: [.font: PageMetadataView.propertyFont]).width
@@ -409,9 +413,9 @@ import KnopoCore
                     context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
                 window.sendEvent(event)
             }
-            try await waitUntil(timeout: onGitHub ? .seconds(2) : .milliseconds(50)) {
+            try await waitUntil {
                 window.layoutIfNeeded()
-                return session.index != nil && value.window == nil
+                return window.firstResponder is PagePropertyTextView
             }
             #expect(session.text == "description:: notes")
             let other = try #require(renderedViews(host).first { $0.string == "open" })
