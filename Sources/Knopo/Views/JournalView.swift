@@ -53,10 +53,14 @@ struct JournalDaySection: View {
                 }
                 Spacer()
             }
-            VStack(alignment: .leading, spacing: 0) {
-                PageMetadataView(pageName: day, session: propertySession, addRequest: nil)
-                OutlineEditorView(pageName: day, initialWidth: outlineWidth, inJournalFeed: true,
-                                  pagePropertySession: propertySession)
+            if app.document(for: day).isUnreadable {
+                UnreadablePageNotice(pageName: day)
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    PageMetadataView(pageName: day, session: propertySession, addRequest: nil)
+                    OutlineEditorView(pageName: day, initialWidth: outlineWidth, inJournalFeed: true,
+                                      pagePropertySession: propertySession)
+                }
             }
         }
     }

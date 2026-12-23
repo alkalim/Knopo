@@ -238,6 +238,30 @@ import GRDB
         return try GraphStore(root: root)
     }
 
+    @Test func fileThatIsNotUTF8IsNeverReplaced() throws {
+        let store = try makeGraph(["Menu": "- soup\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        let url = store.pagesDir.appendingPathComponent("Latin.md")
+        let bytes = Data([0x2D, 0x20, 0x63, 0x61, 0x66, 0xE9, 0x0A]) // "- café" in Latin-1
+        try bytes.write(to: url)
+
+        let reopened = try GraphStore(root: store.root)
+        // Listed, so the page can be found and opened. No stamp, so it is read again next time.
+        expectEqual(try reopened.cache.page(key: "latin")?.blockCount, 0)
+        expectNil(try reopened.cache.fileStamps()["latin"])
+        var doc = reopened.page(named: "Latin")
+        expectTrue(doc.isUnreadable)
+        doc.blocks = [Block(content: "typed over it")]
+        reopened.updatePage(doc)
+        try reopened.savePage(named: "Latin")
+        expectEqual(try Data(contentsOf: url), bytes)
+
+        // Its name is taken.
+        #expect(throws: GraphError.self) { try reopened.renamePage(from: "Menu", to: "Latin") }
+        expectEqual(try Data(contentsOf: url), bytes)
+        expectEqual(reopened.page(named: "Menu").blocks.map(\.content), ["soup"])
+    }
+
     @Test func movedCopyOfABlockDoesNotShareItsIDAfterReopening() throws {
         let line = "  id:: 6f1c9e2a-3b4d-4c5e-8f90-1a2b3c4d5e6f\n"
         let store = try makeGraph(["List": "- original\n\(line)- copy\n\(line)"])
@@ -249,6 +273,34 @@ import GRDB
 
         let ids = try GraphStore(root: store.root).page(named: "List").blocks.map(\.id)
         expectEqual(Set(ids).count, 2)
+    }
+
+    @Test func stricterDateNamesRepairLinksIndexedAsDates() throws {
+        let store = try makeGraph(["Source": "- see [[Marble 3 2024]]\n", "Marble 3 2024": "- stone\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        let db = try DatabaseQueue(path: store.dotDir.appendingPathComponent("cache.db").path)
+        try db.write { try $0.execute(sql: "UPDATE page_refs SET target_key = '2024-03-03'") }
+        try store.cache.setIndexVersion(10)
+        let reopened = try GraphStore(root: store.root)
+        expectEqual(try reopened.cache.backlinks(of: "marble 3 2024").count, 1)
+        expectEqual(reopened.cache.indexStats.full, 1)
+    }
+
+    @Test func fileNamedByAnotherToolIsLoadedAndSavedInPlace() throws {
+        let store = try makeGraph(["Menu": "- soup\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        let url = store.pagesDir.appendingPathComponent("Salt%26Pepper.md")
+        try Data("- seasoning\n".utf8).write(to: url)
+
+        let reopened = try GraphStore(root: store.root)
+        var doc = reopened.page(named: "Salt&Pepper")
+        expectEqual(doc.blocks.map(\.content), ["seasoning"])
+        doc.blocks[0].content = "seasoning, twice"
+        reopened.updatePage(doc)
+        try reopened.savePage(named: "Salt&Pepper")
+        expectEqual(try String(contentsOf: url, encoding: .utf8), "- seasoning, twice\n")
+        expectEqual(try FileManager.default.contentsOfDirectory(atPath: store.pagesDir.path).sorted(),
+                    ["Menu.md", "Salt%26Pepper.md"])
     }
 
     @Test func damagedCacheIsRebuiltOnOpen() throws {

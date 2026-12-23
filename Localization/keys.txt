@@ -94,6 +94,7 @@ Journals
 Jump to Day…
 Jump to day
 Knopo Help
+Knopo reads pages as UTF-8 text. The file is left as it is.
 Label	Link panel: the link's visible text
 Light	Appearance theme
 Link
@@ -162,11 +163,13 @@ System follows the macOS Reduce Motion setting.
 Tags
 That name belongs to a built-in format.	Custom journal date pattern: it spells a built-in style's name
 The file moves to the Trash. Links to this page become stubs. %lld block references into this page will break.	Delete-page confirmation body; the count clause disappears at zero
+The file of “%@” can’t be read as UTF-8 text.	Error alert; the placeholder is the page name
 The index is rebuilt from the Markdown files. Recent pages are preserved.
 The only supported placeholder is {ordinal}.	Custom journal date pattern. {ordinal} is literal syntax - do not translate it
 The page “%@” has changed.	Merge conflict. The placeholder is the page name.
 Theme
 This date format produces no text.	Custom journal date pattern: valid syntax, but renders nothing
+This page’s file can’t be read
 This property changed elsewhere. Reload it before editing.	Inline page property edit conflict
 Today
 Today's Journal

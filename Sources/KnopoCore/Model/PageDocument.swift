@@ -16,6 +16,9 @@ public struct PageDocument: Identifiable, Sendable {
     public var fileExists: Bool
     /// Unsaved in-memory changes.
     public var isDirty: Bool
+    /// The file exists but is not readable UTF-8 text. Such a page has no
+    /// blocks and is never saved, so the file stays as it is.
+    public var isUnreadable = false
 
     public var id: String { PageName.key(name) }
     public var nameKey: String { PageName.key(name) }

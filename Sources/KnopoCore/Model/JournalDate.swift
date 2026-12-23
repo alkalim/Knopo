@@ -47,13 +47,15 @@ public struct JournalDate: Equatable, Hashable, Comparable, Sendable {
     /// format - what Logseq writes into note text - in the same category as
     /// `2026_06_10`, not the user's display setting.
     static func parseFriendly(_ s: String) -> (year: Int, month: Int, day: Int)? {
-        let months = ["jan", "feb", "mar", "apr", "may", "jun",
-                      "jul", "aug", "sep", "oct", "nov", "dec"]
+        let months = ["january", "february", "march", "april", "may", "june", "july",
+                      "august", "september", "october", "november", "december"]
         let tokens = s.lowercased()
             .replacingOccurrences(of: ",", with: " ")
             .split(separator: " ").map(String.init)
+        // Only the full name or its three letters: "Marble 3 2024" is not a date.
         guard tokens.count == 3,
-              let month = months.firstIndex(where: { tokens[0].hasPrefix($0) }).map({ $0 + 1 })
+              let month = months.firstIndex(where: { $0 == tokens[0] || $0.prefix(3) == tokens[0] })
+                .map({ $0 + 1 })
         else { return nil }
         let digits = tokens[1].prefix { $0.isNumber }
         let suffix = String(tokens[1].dropFirst(digits.count))

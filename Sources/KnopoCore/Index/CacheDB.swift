@@ -166,7 +166,8 @@ public final class CacheDB: @unchecked Sendable {
     /// v8: recognize dash-less headings as outline blocks.
     /// v9: index bracket tasks and respect Markdown code and link delimiters.
     /// v10: index references and tags inside underscore emphasis.
-    public static let indexVersion: Int = 10
+    /// v11: a friendly date needs a real month name, so "Marble 3 2024" is a page.
+    public static let indexVersion: Int = 11
 
     /// True when SQLite reports the file itself as corrupt or not a database.
     /// A busy database or a full disk is not damage.

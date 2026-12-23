@@ -159,6 +159,7 @@ extension GraphStore {
     /// Visiting an empty page or today's journal can add a writing row only in memory.
     private func mergeInput(named name: String) throws -> PageDocument {
         var doc = page(named: name)
+        guard !doc.isUnreadable else { throw GraphError.pageUnreadable(doc.name) }
         if doc.isDirty, doc.fileExists, doc.blocks.last?.isEmptyWritingRow == true {
             var saved = doc
             saved.blocks.removeLast()

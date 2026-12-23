@@ -8,6 +8,7 @@ public enum GraphError: LocalizedError {
     case pageAlreadyExists(String)
     case pageNotFound(String)
     case pageChanged(String)
+    case pageUnreadable(String)
 
     public var errorDescription: String? {
         switch self {
@@ -15,6 +16,7 @@ public enum GraphError: LocalizedError {
         case .pageAlreadyExists(let n): return "A page named “\(n)” already exists"
         case .pageNotFound(let n): return "No page named “\(n)”"
         case .pageChanged(let n): return "The page “\(n)” has changed."
+        case .pageUnreadable(let n): return "The file of “\(n)” can’t be read as UTF-8 text."
         }
     }
 }
@@ -69,6 +71,9 @@ public final class GraphStore {
         /// and each rewrite is a new version for file-versioning cloud storage.
         private let writtenLock = NSLock()
         private var writtenDigests: [String: SHA256Digest] = [:]
+        /// Files found by a directory search because their names differ from
+        /// `PageName.fileName`. Kept so each save does not search again.
+        private var foreignFiles: [String: URL] = [:]
 
         fileprivate init(root: URL, cache: CacheDB) {
             self.root = root
@@ -83,8 +88,7 @@ public final class GraphStore {
             let text = PageSerializer.serialize(preamble: doc.preamble, blocks: doc.blocks)
             let directory = doc.isJournal
                 ? GraphStore.journalsDir(at: root) : GraphStore.pagesDir(at: root)
-            let url = directory
-                .appendingPathComponent(PageName.fileName(for: doc.name))
+            let url = fileURL(forPageNamed: doc.name, in: directory, expected: doc.fileExists)
             let data = Data(text.utf8)
             let digest = SHA256.hash(data: data)
 
@@ -96,15 +100,39 @@ public final class GraphStore {
             if unchanged, let stamp = GraphStore.stamp(of: url) { return stamp }
 
             try data.write(to: url, options: .atomic)
-            writtenLock.lock()
-            writtenDigests[doc.nameKey] = digest
-            writtenLock.unlock()
-
             doc.fileExists = true
             doc.isDirty = false
             let stamp = GraphStore.stamp(of: url)
             try cache.indexPage(doc, stamp: stamp)
+            // Only after indexing: a retry of a failed index must not be skipped as unchanged.
+            writtenLock.lock()
+            writtenDigests[doc.nameKey] = digest
+            writtenLock.unlock()
             return stamp
+        }
+
+        /// The file to read and write for a page. A file from another tool can
+        /// spell the name differently, such as `Salt%26Pepper.md` for
+        /// "Salt&Pepper". `expected` says a file should exist, so a missing
+        /// canonical name is worth a directory search.
+        func fileURL(
+            forPageNamed name: String, in directory: URL, expected: @autoclosure () -> Bool
+        ) -> URL {
+            let fm = FileManager.default
+            let url = directory.appendingPathComponent(PageName.fileName(for: name))
+            guard !fm.fileExists(atPath: url.path) else { return url }
+            let key = PageName.key(name)
+            writtenLock.lock()
+            let known = foreignFiles[key]
+            writtenLock.unlock()
+            if let known, fm.fileExists(atPath: known.path) { return known }
+            guard expected() else { return url }
+            let found = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil))?
+                .first { PageName.name(fromFileName: $0.lastPathComponent).map(PageName.key) == key }
+            writtenLock.lock()
+            foreignFiles[key] = found
+            writtenLock.unlock()
+            return found ?? url
         }
 
         /// Forgets a page's digest — after a rename or delete, where the next
@@ -112,6 +140,7 @@ public final class GraphStore {
         func forget(pageKey: String) {
             writtenLock.lock()
             writtenDigests[pageKey] = nil
+            foreignFiles[pageKey] = nil
             writtenLock.unlock()
         }
     }
@@ -168,7 +197,7 @@ public final class GraphStore {
         // Earlier versions changed page identity and need a full rebuild.
         let previousVersion = cache.indexVersion
         let staleIndex = previousVersion != CacheDB.indexVersion
-        let repairParsing = (6...9).contains(previousVersion) && CacheDB.indexVersion == 10
+        let repairParsing = (6...10).contains(previousVersion) && CacheDB.indexVersion == 11
         let onDisk = try synchronizeIndexFiles(at: root, cache: cache,
             force: staleIndex && !repairParsing, parsingVersion: repairParsing ? previousVersion : nil)
         if staleIndex { try cache.setIndexVersion(CacheDB.indexVersion) }
@@ -224,7 +253,12 @@ public final class GraphStore {
                 text = try? String(contentsOf: url, encoding: .utf8)
                 guard let text, needsReindex(text, from: parsingVersion) else { continue }
             }
-            var doc = Self.read(url: url, name: name, isJournal: isJournal, text: text)
+            guard var doc = try? Self.read(url: url, name: name, isJournal: isJournal, text: text) else {
+                // Listed as a page with no blocks, so it can be found and opened.
+                // No stamp, so the next scan reads the file again.
+                try cache.indexPage(unreadablePage(name: name, isJournal: isJournal), stamp: nil)
+                continue
+            }
             if known[key] == stamp {
                 try cache.reuseIndexedIDs(in: &doc, stamp: stamp)
             }
@@ -234,6 +268,9 @@ public final class GraphStore {
     }
 
     private static func needsReindex(_ source: String, from version: Int) -> Bool {
+        // Version 10 read "[[Marble 3 2024]]" as a date. Reindex links shaped like that.
+        if source.contains(#/\[\[[A-Za-z]{4,}[ ,]+\d{1,2}(?:st|nd|rd|th)?[ ,]+\d{4}\]\]/#) { return true }
+        guard version < 10 else { return false }
         // Emphasis can expose a tag or turn a URL containing brackets into an autolink.
         if source.contains("_"), source.contains("#") || source.localizedCaseInsensitiveContains("_http") {
             return true
@@ -304,13 +341,23 @@ public final class GraphStore {
         return CacheDB.FileStamp(mtime: mtime.timeIntervalSince1970, size: size)
     }
 
-    private static func read(url: URL, name: String, isJournal: Bool, text: String? = nil) -> PageDocument {
-        let text = text ?? (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+    /// Throws when the file is not readable UTF-8. Callers must not treat that
+    /// as an empty page: saving it would replace the file.
+    private static func read(
+        url: URL, name: String, isJournal: Bool, text: String? = nil
+    ) throws -> PageDocument {
+        let text = try text ?? String(contentsOf: url, encoding: .utf8)
         let parsed = PageParser.parse(text)
         return PageDocument(
             name: name, blocks: parsed.blocks, preamble: parsed.preamble,
             isJournal: isJournal, fileExists: true
         )
+    }
+
+    private static func unreadablePage(name: String, isJournal: Bool) -> PageDocument {
+        var doc = PageDocument(name: name, isJournal: isJournal, fileExists: true)
+        doc.isUnreadable = true
+        return doc
     }
 
     // MARK: - Page access
@@ -330,9 +377,10 @@ public final class GraphStore {
     }
 
     public func fileURL(forPageNamed name: String) -> URL {
-        let isJournal = JournalDate(pageName: name) != nil
-        return (isJournal ? journalsDir : pagesDir)
-            .appendingPathComponent(PageName.fileName(for: name))
+        // Search only for a file the index knows. A stub has none.
+        pagePersistence.fileURL(
+            forPageNamed: name, in: JournalDate(pageName: name) != nil ? journalsDir : pagesDir,
+            expected: (try? cache.page(key: PageName.key(name)))?.fileExists == true)
     }
 
     /// Loads a page, or materializes an in-memory stub if no file exists.
@@ -343,8 +391,9 @@ public final class GraphStore {
         let url = fileURL(forPageNamed: name)
         var doc: PageDocument
         if FileManager.default.fileExists(atPath: url.path) {
-            doc = Self.read(url: url, name: name,
-                            isJournal: JournalDate(pageName: name) != nil)
+            let isJournal = JournalDate(pageName: name) != nil
+            doc = (try? Self.read(url: url, name: name, isJournal: isJournal))
+                ?? Self.unreadablePage(name: name, isJournal: isJournal)
             try? cache.reuseIndexedIDs(in: &doc, stamp: Self.stamp(of: url))
         } else {
             // New page/stub. A journal stub canonicalizes to its ISO name, so a
@@ -379,6 +428,8 @@ public final class GraphStore {
 
     /// Replaces the in-memory document (marks dirty). Call `savePage` to flush.
     public func updatePage(_ doc: PageDocument, numberingChanged: Bool = true) {
+        // Nothing may replace a file that could not be read.
+        guard !doc.isUnreadable, loaded[doc.nameKey]?.isUnreadable != true else { return }
         var d = doc
         d.isDirty = true
         loaded[d.nameKey] = d
@@ -398,7 +449,7 @@ public final class GraphStore {
     /// of `loaded` and can be serialized/indexed by a background writer.
     public func pageSaveSnapshot(named name: String) -> PageSaveSnapshot? {
         let key = pageIdentity(for: name).key
-        guard let doc = loaded[key] else { return nil }
+        guard let doc = loaded[key], !doc.isUnreadable else { return nil }
         if !doc.fileExists && doc.isEffectivelyEmpty {
             // Empty journal days and reference stubs remain file-less (§10).
             return nil
@@ -531,7 +582,9 @@ public final class GraphStore {
         let oldKey = PageName.key(oldName)
         let newKey = PageName.key(newName)
         let targetKey = try cache.canonicalPageKey(for: newName)
-        if targetKey != oldKey, let existing = try cache.page(key: targetKey), existing.fileExists {
+        // An unreadable file is on disk but not in the index.
+        if targetKey != oldKey, try cache.page(key: targetKey)?.fileExists == true
+            || FileManager.default.fileExists(atPath: fileURL(forPageNamed: newName).path) {
             throw GraphError.pageAlreadyExists(newName)
         }
 
@@ -657,13 +710,17 @@ public final class GraphStore {
             if let inMemory = loaded[key], inMemory.isDirty {
                 try saveConflictCopy(of: inMemory)
             }
-            let doc = Self.read(url: url, name: name, isJournal: isJournal)
+            let read = try? Self.read(url: url, name: name, isJournal: isJournal)
+            // Still unreadable: nothing new to show.
+            if read == nil, loaded[key]?.isUnreadable == true { continue }
+            let doc = read ?? Self.unreadablePage(name: name, isJournal: isJournal)
             loaded[key] = doc
             loadedNumbering[key] = nil
             loadedRevisions[key, default: 0] &+= 1
             // The file changed outside the app: whatever we last wrote is moot.
             pagePersistence.forget(pageKey: key)
-            try cache.indexPage(doc, stamp: stamp)
+            // No stamp for an unreadable file, so the next scan reads it again.
+            try cache.indexPage(doc, stamp: read == nil ? nil : stamp)
             affected.insert(key)
         }
         for listing in try cache.allPages() where listing.fileExists && !onDisk.contains(listing.nameKey) {

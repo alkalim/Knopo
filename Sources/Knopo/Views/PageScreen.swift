@@ -31,16 +31,20 @@ struct PageScreen: View {
             if zoom != nil {
                 BreadcrumbBar(pageName: pageName, zoom: zoom)
             }
-            VStack(alignment: .leading, spacing: 0) {
-                if zoom == nil {
-                    PageMetadataView(pageName: pageName, session: propertySession, addRequest: localPropertyRequest ?? addPropertyRequest,
-                                     onRequestHandled: {
-                        localPropertyRequest = nil
-                        onPropertyRequestHandled()
-                    })
+            if doc.isUnreadable {
+                UnreadablePageNotice(pageName: pageName)
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    if zoom == nil {
+                        PageMetadataView(pageName: pageName, session: propertySession, addRequest: localPropertyRequest ?? addPropertyRequest,
+                                         onRequestHandled: {
+                            localPropertyRequest = nil
+                            onPropertyRequestHandled()
+                        })
+                    }
+                    OutlineEditorView(pageName: pageName, zoom: zoom, inPane: inPane,
+                                      initialWidth: initialOutlineWidth, pagePropertySession: zoom == nil ? propertySession : nil)
                 }
-                OutlineEditorView(pageName: pageName, zoom: zoom, inPane: inPane,
-                                  initialWidth: initialOutlineWidth, pagePropertySession: zoom == nil ? propertySession : nil)
             }
             if !inPane {
                 Divider().padding(.vertical, 8)
@@ -173,5 +177,21 @@ struct BreadcrumbBar: View {
     private func snippet(_ content: String) -> String {
         let plain = BlockRenderer.breadcrumbTitle(content)
         return plain.count > 40 ? String(plain.prefix(40)) + "…" : plain
+    }
+}
+
+/// Stands in for the outline when the page's file is not readable text.
+/// There is no editor, so nothing can replace the file.
+struct UnreadablePageNotice: View {
+    @EnvironmentObject var app: AppState
+    let pageName: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("This page’s file can’t be read", systemImage: "exclamationmark.triangle")
+            Text("Knopo reads pages as UTF-8 text. The file is left as it is.")
+                .foregroundStyle(.secondary)
+            Button("Reveal in Finder") { PageActions.revealInFinder(pageName, app: app) }
+        }
     }
 }

@@ -279,6 +279,9 @@ extension NSAlert {
         case .pageNotFound(let name):
             return String(localized: "No page named “\(name)”",
                           comment: "Error alert; the placeholder is the page name")
+        case .pageUnreadable(let name):
+            return String(localized: "The file of “\(name)” can’t be read as UTF-8 text.",
+                          comment: "Error alert; the placeholder is the page name")
         case nil:
             return error.localizedDescription
         }

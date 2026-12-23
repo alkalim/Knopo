@@ -15,6 +15,14 @@ import Testing
         expectNil(JournalDate(pageName: "not_a_date"))
     }
 
+    @Test func friendlyFormNeedsARealMonthName() {
+        expectEqual(JournalDate(pageName: "Dec 12th, 2025")?.pageName, "2025-12-12")
+        expectEqual(JournalDate(pageName: "december 12 2025")?.pageName, "2025-12-12")
+        // Ordinary page names that only start like a month.
+        expectNil(JournalDate(pageName: "Novel 7 2022"))
+        expectNil(JournalDate(pageName: "Marble 3 2024"))
+    }
+
     @Test func displayNameUsesTheRequestedFormat() throws {
         let day = try #require(JournalDate(pageName: "2026-06-10"))
         expectEqual(day.displayName(using: JournalDateFormat(rawValue: "MMM d{ordinal}, yyyy"),

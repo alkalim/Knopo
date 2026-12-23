@@ -149,6 +149,8 @@ Rules:
 - An unclosed code fence is closed when its block is written, so it cannot take the block's properties and children as code.
 - A soft line that would read as a bullet or as a `key:: value` property is written with one leading backslash (`\- item`). Reading removes one backslash from such a line.
 - When one page repeats an `id::`, the first block keeps the id. The others get a new unpersisted id and keep their source bytes until edited.
+- A page file that is not valid UTF-8 is never shown as empty and never written. The page shows a notice in place of the outline.
+- A file whose name percent-encodes more than `%`, `/` and `:` (`Salt%26Pepper.md`) is the page with the decoded name and is read and saved in place.
 - `config.json` that cannot be parsed is moved aside as `config-damaged-<timestamp>.json` before defaults are saved. A corrupt `cache.db` is deleted and rebuilt.
 
 ---
@@ -467,7 +469,7 @@ The reference index updates with the page (same cadence) and on external file ch
 
 - One journal page per calendar day, named by ISO date `2026-06-10`, displayed using the user's date format setting (by default the locale's own abbreviated form, `Jun 10, 2026` in US English), stored in `journals/`. New journals are created with ISO filenames.
 - **Logseq compatibility:** journal files written by Logseq use the `yyyy_MM_dd` (underscore) filename form. These are recognized as journals and read normally.
-- **Date identity is canonical.** Any spelling of a day — `2026-06-10`, `2026_06_10` — resolves to one journal identity (keyed by the ISO date). So an ISO `[[2026-06-10]]` reference links to an imported underscore-named journal file, with working backlinks, and navigation finds the existing file regardless of separator. The friendly display form — `[[Jun 10th, 2026]]`, which is what Logseq writes into imported notes — folds to the same identity too: it resolves to the day's file with working backlinks instead of becoming a separate stub. Only the one fixed spelling is read (abbreviated or full month, optional ordinal suffix and comma); the display format itself stays a display concern.
+- **Date identity is canonical.** Any spelling of a day — `2026-06-10`, `2026_06_10` — resolves to one journal identity (keyed by the ISO date). So an ISO `[[2026-06-10]]` reference links to an imported underscore-named journal file, with working backlinks, and navigation finds the existing file regardless of separator. The friendly display form — `[[Jun 10th, 2026]]`, which is what Logseq writes into imported notes — folds to the same identity too: it resolves to the day's file with working backlinks instead of becoming a separate stub. Only the one fixed spelling is read (three-letter or full month name, optional ordinal suffix and comma), so a page named `Marble 3 2024` is an ordinary page; the display format itself stays a display concern.
 - **Today's page is the app's home view.** The journal home lists days in descending date order and opens at today. Future days with content appear above today; previous days appear below, infinite-scrolling backwards. Empty days are skipped except for today, which appears even when empty.
 - Today's page (and only today's) is created lazily: the file is written on first content, but the page is always navigable.
 - **Today opens ready to write** (§5.4): the caret starts in an empty block at the end of the day, since a journal is somewhere you go to write rather than read. Past days open quiet.
