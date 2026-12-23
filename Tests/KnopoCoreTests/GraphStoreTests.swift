@@ -251,6 +251,20 @@ import GRDB
         expectEqual(Set(ids).count, 2)
     }
 
+    @Test func damagedCacheIsRebuiltOnOpen() throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("knopo-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        try fm.createDirectory(at: root.appendingPathComponent("pages"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: root.appendingPathComponent(".knopo"), withIntermediateDirectories: true)
+        try Data("- soup\n".utf8).write(to: root.appendingPathComponent("pages/Menu.md"))
+        try Data(repeating: 0x5A, count: 4096).write(to: root.appendingPathComponent(".knopo/cache.db"))
+
+        let store = try GraphStore(root: root)
+        expectEqual(try store.cache.searchBlocks("soup", limit: 10).count, 1)
+    }
+
     @Test func indexAndBacklinks() throws {
         let store = try makeGraph([
             "Project X": "- the project\n- TODO ship it #urgent\n",

@@ -33,6 +33,7 @@ Blue	Block background color
 Body font weight
 Cancel
 Cancel Task
+Can’t open the graph “%@”
 Can’t redo this merge	Merge redo alert title
 Can’t undo this merge	Merge undo alert title
 Choose a graph folder (or create a new one). It will hold your pages as Markdown files.	Open-graph file picker explanation

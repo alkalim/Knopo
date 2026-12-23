@@ -146,19 +146,33 @@ public final class GraphStore {
                     root.appendingPathComponent(".knopo", isDirectory: true)] {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
-        let cache = try CacheDB(url: root.appendingPathComponent(".knopo/cache.db"))
-        self.cache = cache
-        self.pagePersistence = PagePersistence(root: root, cache: cache)
+        let index: (cache: CacheDB, onDisk: Set<String>)
+        do {
+            index = try Self.openIndex(at: root)
+        } catch where CacheDB.isDamaged(error) {
+            // The cache can be rebuilt from the files. Drop a damaged one and try once more.
+            let path = root.appendingPathComponent(".knopo/cache.db").path
+            for suffix in ["", "-wal", "-shm"] { try? fm.removeItem(atPath: path + suffix) }
+            index = try Self.openIndex(at: root)
+        }
+        self.cache = index.cache
+        self.pagePersistence = PagePersistence(root: root, cache: index.cache)
         self.config = GraphConfig.load(from: root.appendingPathComponent(".knopo/config.json"))
+        pruneStaleFavourites(onDisk: index.onDisk)
+    }
+
+    /// Opens the cache and brings it up to date with the files.
+    private static func openIndex(at root: URL) throws -> (cache: CacheDB, onDisk: Set<String>) {
+        let cache = try CacheDB(url: root.appendingPathComponent(".knopo/cache.db"))
         // Parser upgrades scan existing files but only reindex affected pages.
         // Earlier versions changed page identity and need a full rebuild.
         let previousVersion = cache.indexVersion
         let staleIndex = previousVersion != CacheDB.indexVersion
         let repairParsing = (6...9).contains(previousVersion) && CacheDB.indexVersion == 10
-        let onDisk = try Self.synchronizeIndexFiles(at: root, cache: cache,
+        let onDisk = try synchronizeIndexFiles(at: root, cache: cache,
             force: staleIndex && !repairParsing, parsingVersion: repairParsing ? previousVersion : nil)
-        pruneStaleFavourites(onDisk: onDisk)
         if staleIndex { try cache.setIndexVersion(CacheDB.indexVersion) }
+        return (cache, onDisk)
     }
 
     // MARK: - Index synchronization

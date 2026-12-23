@@ -21,7 +21,7 @@ import KnopoCore
         let request = WindowRequest(root: root, target: target)
         let handle = GraphHandle(manager: manager, request: request)
         #expect(handle.app === app)
-        let window = Navigator(app: handle.app, initialTarget: handle.initialTarget)
+        let window = Navigator(app: try #require(handle.app), initialTarget: handle.initialTarget)
         #expect(window.current == target)
         #expect(!window.canGoBack)
         #expect(window.rightPanes.isEmpty)

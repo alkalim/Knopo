@@ -149,6 +149,7 @@ Rules:
 - An unclosed code fence is closed when its block is written, so it cannot take the block's properties and children as code.
 - A soft line that would read as a bullet or as a `key:: value` property is written with one leading backslash (`\- item`). Reading removes one backslash from such a line.
 - When one page repeats an `id::`, the first block keeps the id. The others get a new unpersisted id and keep their source bytes until edited.
+- `config.json` that cannot be parsed is moved aside as `config-damaged-<timestamp>.json` before defaults are saved. A corrupt `cache.db` is deleted and rebuilt.
 
 ---
 

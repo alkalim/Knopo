@@ -44,24 +44,20 @@ public struct GraphConfig: Codable, Equatable, Sendable {
 
     static let legacyOnlyCodingKeys: Set<CodingKeys> = [.legacyTheme, .legacyDateFormat]
 
-    // Decode field-by-field so older config files (predating a field) still
-    // load with defaults instead of failing the whole decode.
+    // Decode field by field. A missing or wrongly typed field falls back to
+    // its default and the rest of the file still loads.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        favourites = try c.decodeIfPresent([String].self, forKey: .favourites) ?? []
-        favouriteTags = try c.decodeIfPresent([String].self, forKey: .favouriteTags) ?? []
-        favouriteTagPositions = try c.decodeIfPresent([Int].self, forKey: .favouriteTagPositions) ?? []
-        if let raw = try? c.decode(String.self, forKey: .legacyDateFormat),
-           let decodedFormat = JournalDateFormat(validating: raw) {
-            legacyDateFormat = decodedFormat
-        } else {
-            legacyDateFormat = .default
-        }
-        legacyTheme = try c.decodeIfPresent(String.self, forKey: .legacyTheme) ?? "system"
-        rightPanes = try c.decodeIfPresent([String].self, forKey: .rightPanes) ?? []
-        rightPaneFraction = try c.decodeIfPresent(Double.self, forKey: .rightPaneFraction)
-        allPagesCollapsedSections =
-            try c.decodeIfPresent([String].self, forKey: .allPagesCollapsedSections) ?? []
+        func value<T: Decodable>(_ key: CodingKeys) -> T? { try? c.decodeIfPresent(T.self, forKey: key) }
+        favourites = value(.favourites) ?? []
+        favouriteTags = value(.favouriteTags) ?? []
+        favouriteTagPositions = value(.favouriteTagPositions) ?? []
+        legacyDateFormat = (value(.legacyDateFormat) as String?)
+            .flatMap(JournalDateFormat.init(validating:)) ?? .default
+        legacyTheme = value(.legacyTheme) ?? "system"
+        rightPanes = value(.rightPanes) ?? []
+        rightPaneFraction = value(.rightPaneFraction)
+        allPagesCollapsedSections = value(.allPagesCollapsedSections) ?? []
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -74,11 +70,18 @@ public struct GraphConfig: Codable, Equatable, Sendable {
         try c.encode(allPagesCollapsedSections, forKey: .allPagesCollapsedSections)
     }
 
+    /// Defaults only when there is no file. A file that cannot be read or
+    /// parsed is moved aside first, so the next save does not replace it.
     public static func load(from url: URL) -> GraphConfig {
-        guard let data = try? Data(contentsOf: url),
-              let config = try? JSONDecoder().decode(GraphConfig.self, from: data)
-        else { return GraphConfig() }
-        return config
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return GraphConfig() }
+        if let data = try? Data(contentsOf: url),
+           let config = try? JSONDecoder().decode(GraphConfig.self, from: data) {
+            return config
+        }
+        let name = "config-damaged-\(GraphStore.conflictStamp(for: Date())).json"
+        try? fm.moveItem(at: url, to: url.deletingLastPathComponent().appendingPathComponent(name))
+        return GraphConfig()
     }
 
     public func save(to url: URL) throws {

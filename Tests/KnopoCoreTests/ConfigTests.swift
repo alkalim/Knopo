@@ -4,6 +4,36 @@ import Foundation
 
 @Suite struct ConfigTests {
 
+    /// A file that does not parse is kept under another name, not replaced.
+    @Test func damagedConfigIsMovedAsideBeforeDefaultsAreSaved() throws {
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("knopo-cfg-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("config.json")
+        let damaged = Data("{ \"favourites\": [\"Recipes\"],\n<<<<<<< ours\n".utf8)
+        try damaged.write(to: url)
+
+        let loaded = GraphConfig.load(from: url)
+        expectEqual(loaded, GraphConfig())
+        try loaded.save(to: url)
+
+        let kept = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+            .filter { $0.hasPrefix("config-damaged-") }
+        expectEqual(kept.count, 1)
+        expectEqual(try Data(contentsOf: dir.appendingPathComponent(try #require(kept.first))), damaged)
+    }
+
+    @Test func oneWrongFieldDoesNotResetTheOthers() throws {
+        let url = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("knopo-cfg-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data(#"{"favourites": ["Recipes"], "rightPaneFraction": "wide"}"#.utf8).write(to: url)
+        let loaded = GraphConfig.load(from: url)
+        expectEqual(loaded.favourites, ["Recipes"])
+        expectNil(loaded.rightPaneFraction)
+    }
+
     /// New layout fields round-trip through JSON (SPEC §12).
     @Test func layoutFieldsRoundTrip() throws {
         var config = GraphConfig()

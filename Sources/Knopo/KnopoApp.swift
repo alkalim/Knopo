@@ -47,12 +47,6 @@ final class GraphManager: ObservableObject {
         return app
     }
 
-    /// `acquire` for the initial window, which has no graph to fall back to.
-    func acquireOrFatal(_ root: URL) -> AppState {
-        do { return try acquire(root) }
-        catch { fatalError("Cannot open graph at \(root.path): \(error)") }
-    }
-
     func rememberLast(_ root: URL) {
         UserDefaults.standard.set(root.path, forKey: Self.lastGraphKey)
     }
@@ -153,7 +147,9 @@ final class GraphManager: ObservableObject {
 @MainActor
 final class GraphHandle: ObservableObject {
     private let manager: GraphManager
-    @Published private(set) var app: AppState
+    /// Nil when the folder could not be opened. The window then shows `openError`.
+    @Published private(set) var app: AppState?
+    @Published private(set) var openError: String?
     @Published private(set) var root: URL
 
     let openedSeparately: Bool
@@ -166,7 +162,9 @@ final class GraphHandle: ObservableObject {
         let root = request?.root ?? GraphManager.rootForNewWindow(
             inheriting: ActiveGraph.shared.actions?.app.store.root)
         self.root = root
-        self.app = manager.acquireOrFatal(root)
+        // No alert here: this runs inside a SwiftUI update, where a modal crashes.
+        do { self.app = try manager.acquire(root) }
+        catch { self.openError = error.localizedDescription }
         self.initialTarget = request?.target
         self.openedSeparately = request != nil
     }
@@ -175,6 +173,7 @@ final class GraphHandle: ObservableObject {
         guard let url = GraphManager.runOpenPanel() else { return }
         do {
             app = try manager.acquire(url)
+            openError = nil
             initialTarget = nil
             root = url
             manager.rememberLast(url)
@@ -337,8 +336,21 @@ struct WindowRoot: View {
 
     var body: some View {
         let minimum = WindowGeometry.minimumSize(openedSeparately: handle.openedSeparately)
-        GraphView(app: handle.app, initialTarget: handle.initialTarget, openGraph: handle.openGraph)
-            .id(ObjectIdentifier(handle.app))
+        Group {
+            if let app = handle.app {
+                GraphView(app: app, initialTarget: handle.initialTarget, openGraph: handle.openGraph)
+                    .id(ObjectIdentifier(app))
+            } else {
+                ContentUnavailableView {
+                    Label("Can’t open the graph “\(handle.root.lastPathComponent)”",
+                          systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(verbatim: handle.openError ?? "")
+                } actions: {
+                    Button("Open Graph…", action: handle.openGraph)
+                }
+            }
+        }
             .background(WindowGeometry(openedSeparately: handle.openedSeparately))
             .frame(minWidth: handle.openedSeparately ? nil : minimum.width, minHeight: minimum.height)
     }

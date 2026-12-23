@@ -168,6 +168,13 @@ public final class CacheDB: @unchecked Sendable {
     /// v10: index references and tags inside underscore emphasis.
     public static let indexVersion: Int = 10
 
+    /// True when SQLite reports the file itself as corrupt or not a database.
+    /// A busy database or a full disk is not damage.
+    static func isDamaged(_ error: Error) -> Bool {
+        guard let code = (error as? DatabaseError)?.resultCode else { return false }
+        return code == .SQLITE_CORRUPT || code == .SQLITE_NOTADB
+    }
+
     /// The index version this cache was last built with (PRAGMA user_version,
     /// independent of the schema migrator). 0 on a fresh/old database.
     public var indexVersion: Int {
