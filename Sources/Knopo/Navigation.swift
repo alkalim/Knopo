@@ -254,6 +254,14 @@ extension NSAlert {
         addButton(withTitle: L("OK"))
     }
 
+    /// Delete is destructive and not the default, so Return does not delete.
+    func addDeleteAndCancelButtons() {
+        let delete = addButton(withTitle: L("Delete"))
+        delete.hasDestructiveAction = true
+        delete.keyEquivalent = ""
+        addButton(withTitle: L("Cancel"))
+    }
+
     private static func message(for error: Error) -> String {
         if let error = error as? AssetImportError {
             switch error {
@@ -322,11 +330,10 @@ enum PageActions {
             localized: "The file moves to the Trash. Links to this page become stubs. \(refCount) block references into this page will break.",
             comment: "Delete-page confirmation body; the count clause disappears at zero"
         )
-        alert.addButton(withTitle: L("Delete"))
-        alert.addButton(withTitle: L("Cancel"))
-        if alert.runModal() == .alertFirstButtonReturn {
-            try? nav.deletePage(named: doc.name)
-        }
+        alert.addDeleteAndCancelButtons()
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        do { try nav.deletePage(named: doc.name) }
+        catch { NSAlert(for: error).runModal() }
     }
 
     static func confirmMerge(from source: String, into destination: String) -> Bool {

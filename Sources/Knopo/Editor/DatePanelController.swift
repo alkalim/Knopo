@@ -107,7 +107,10 @@ final class DatePanelController: NSObject {
 
     /// Double-clicking a day confirms immediately; a single click just selects.
     @objc private func dateClicked() {
-        if NSApp.currentEvent?.clickCount ?? 1 >= 2 { confirm() }
+        // The action also fires for arrow keys, and `clickCount` raises on a key event.
+        guard let event = NSApp.currentEvent,
+              event.type == .leftMouseDown || event.type == .leftMouseUp else { return }
+        if event.clickCount >= 2 { confirm() }
     }
 
     @objc private func confirm() {

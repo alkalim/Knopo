@@ -112,7 +112,7 @@ struct AllPagesView: View {
             }
             Divider()
             Button("Delete…", role: .destructive) {
-                try? nav.deletePage(named: listing.displayName)
+                PageActions.confirmDelete(listing.displayName, app: app, nav: nav)
             }
         }
     }

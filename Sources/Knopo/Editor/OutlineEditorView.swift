@@ -2525,8 +2525,7 @@ final class OutlineEditorController: NSObject {
             localized: "\(blocks) blocks are referenced in \(places) places. Delete anyway?",
             comment: "Delete-block confirmation; both counts are pluralized"
         )
-        alert.addButton(withTitle: L("Delete"))
-        alert.addButton(withTitle: L("Cancel"))
+        alert.addDeleteAndCancelButtons()
         return alert.runModal() == .alertFirstButtonReturn
     }
 
