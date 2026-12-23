@@ -5,6 +5,116 @@ import KnopoCore
 
 @Suite struct AppStateTests {
     @MainActor
+    @Test func failedSaveIsReportedOnceAndRetried() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("knopo-failed-save-\(UUID().uuidString)")
+        let store = try GraphStore(root: root)
+        let pages = store.pagesDir.path
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: pages)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let app = AppState(store: store, saveDebounce: 0.05, saveCeiling: 0.2)
+        defer { app.shutdown() }
+        var reported: [[String]] = []
+        app.onSaveFailure = { names, _ in reported.append(names) }
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: pages)
+        var doc = try store.createPage(named: "Notes")
+        doc.blocks[0].content = "kept in memory"
+        app.commit(doc)
+        app.flushPendingSaves()
+        app.flushPendingSaves()
+        #expect(reported == [["Notes"]])
+        #expect(app.unsavedPageNames == ["Notes"])
+        #expect(store.page(named: "Notes").isDirty)
+
+        // No further edit: the retry alone must write the page.
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: pages)
+        let url = store.fileURL(forPageNamed: "Notes")
+        try await waitUntil { (try? String(contentsOf: url, encoding: .utf8)) == "- kept in memory\n" }
+        try await waitUntil { app.unsavedPageNames.isEmpty }
+        #expect(reported.count == 1)
+    }
+
+    @MainActor
+    @Test func pageRenamedAfterAFailedFirstSaveIsStillSaved() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("knopo-failed-rename-\(UUID().uuidString)")
+        let store = try GraphStore(root: root)
+        let pages = store.pagesDir.path
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: pages)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let app = AppState(store: store, saveDebounce: 0.05, saveCeiling: 0.2)
+        defer { app.shutdown() }
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: pages)
+        var doc = try store.createPage(named: "Notes")
+        doc.blocks[0].content = "never written"
+        app.commit(doc)
+        app.flushPendingSaves()
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: pages)
+        try app.renamePage(from: "Notes", to: "Ideas")
+        app.flushPendingSaves()
+
+        let saved = try String(contentsOf: store.fileURL(forPageNamed: "Ideas"), encoding: .utf8)
+        #expect(saved == "- never written\n")
+        #expect(app.unsavedPageNames.isEmpty)
+    }
+
+    /// Dropping a merge from history must also drop older edits of the merged
+    /// pages. Their snapshots predate the merge and would undo it by half.
+    @MainActor
+    @Test func olderEditIsNotUndoneOnceItsMergeLeftTheHistory() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("knopo-undo-merge-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try GraphStore(root: root)
+        for (name, text) in [("Oak", "moved block"), ("Elm", "kept"), ("Index", "see [[Oak]]")] {
+            var doc = try store.createPage(named: name)
+            doc.blocks[0].content = text
+            store.updatePage(doc)
+            try store.savePage(named: name)
+        }
+        let app = AppState(store: store, saveDebounce: 0.05, saveCeiling: 0.2)
+        defer { app.shutdown() }
+
+        var elm = store.page(named: "Elm")
+        elm.blocks[0].content = "kept, edited"
+        app.commit(elm, undoLabel: "Edit Block")
+        app.flushPendingSaves()
+        try app.mergePage(from: "Oak", into: "Elm")
+        try app.deletePage(named: "Index")
+        app.undo()
+
+        #expect(store.page(named: "Elm").blocks.map(\.content) == ["kept, edited", "moved block"])
+    }
+
+    @MainActor
+    @Test func undoAfterRenameDoesNotBringBackTheOldPage() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("knopo-undo-rename-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try GraphStore(root: root)
+        let app = AppState(store: store, saveDebounce: 0.05, saveCeiling: 0.2)
+        defer { app.shutdown() }
+
+        var doc = try store.createPage(named: "Draft")
+        doc.blocks[0].content = "first"
+        app.commit(doc, undoLabel: "Edit Block")
+        doc.blocks[0].content = "second"
+        app.commit(doc, undoLabel: "Edit Block")
+        app.flushPendingSaves()
+        try app.renamePage(from: "Draft", to: "Final")
+        app.undo()
+        app.flushPendingSaves()
+
+        #expect(!FileManager.default.fileExists(atPath: store.pagesDir.appendingPathComponent("Draft.md").path))
+        #expect(store.page(named: "Final").blocks.map(\.content) == ["second"])
+    }
+    @MainActor
     @Test func debouncedSaveThenFlushPersistsAndIndexesLatestEdit() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("knopo-async-save-\(UUID().uuidString)")

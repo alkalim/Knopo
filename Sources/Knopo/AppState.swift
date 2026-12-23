@@ -32,6 +32,10 @@ final class AppState: ObservableObject {
     private var dirtySaveNames: [String: String] = [:]
     private var saveGenerations: [String: UInt64] = [:]
     private var internallySavedStamps: [String: CacheDB.FileStamp] = [:]
+    /// Pages whose last write failed. Each is reported once until a write succeeds.
+    private var failedSaveKeys: Set<String> = []
+    /// Called with the names of pages that could not be written.
+    var onSaveFailure: ((_ pages: [String], _ error: Error) -> Void)?
 
     // Memoized journal-home day list (see `journalDays()`): rebuilt only when
     // the day *set* changes, not on every content edit.
@@ -104,7 +108,8 @@ final class AppState: ObservableObject {
             .dropFirst()
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &preferenceObservers)
-        store.onExternalChange = { [weak self] _ in
+        store.onExternalChange = { [weak self] keys in
+            self?.forgetUndo(forPages: keys)
             self?.dataVersion += 1
         }
         let watcher = FileWatcher(
@@ -340,7 +345,12 @@ final class AppState: ObservableObject {
         generation: UInt64,
         result: Result<CacheDB.FileStamp?, Error>
     ) {
-        guard case .success(let stamp) = result else { return }
+        let stamp: CacheDB.FileStamp?
+        switch result {
+        case .success(let written): stamp = written
+        case .failure(let error): return saveFailed([(key, snapshot.document.name)], error: error)
+        }
+        failedSaveKeys.remove(key)
         // Record the stamp even when a newer edit superseded this snapshot: the
         // write still happened, and its FSEvent is still ours. Skipping it here
         // made every superseded save — common while typing — look external and
@@ -391,8 +401,18 @@ final class AppState: ObservableObject {
             }
         }
         var changed = false
+        var failed: [(key: String, name: String)] = []
+        var failure: Error?
         for (job, result) in results {
-            guard case .success(let stamp) = result else { continue }
+            let stamp: CacheDB.FileStamp?
+            switch result {
+            case .success(let written): stamp = written
+            case .failure(let error):
+                failed.append((job.key, job.snapshot.document.name))
+                failure = failure ?? error
+                continue
+            }
+            failedSaveKeys.remove(job.key)
             recordInternalSave(of: job.snapshot.document, stamp: stamp)
             let isCurrent = store.finishPageSave(job.snapshot)
             guard dirtySaveNames[job.key] != nil,
@@ -402,6 +422,26 @@ final class AppState: ObservableObject {
             changed = true
         }
         if changed { dataVersion += 1 }
+        if let failure { saveFailed(failed, error: failure) }
+    }
+
+    /// The pages stay dirty. Reports them once and tries again after a while,
+    /// since no further edit may come to trigger a save.
+    private func saveFailed(_ pages: [(key: String, name: String)], error: Error) {
+        for page in pages where pendingSaves[page.key] == nil {
+            let retry = DispatchWorkItem { [weak self] in
+                self?.performScheduledSave(key: page.key)
+            }
+            pendingSaves[page.key] = retry
+            DispatchQueue.main.asyncAfter(deadline: .now() + saveCeiling, execute: retry)
+        }
+        let unreported = pages.filter { failedSaveKeys.insert($0.key).inserted }
+        if !unreported.isEmpty { onSaveFailure?(unreported.map(\.name), error) }
+    }
+
+    /// Pages with edits that could not be written to disk.
+    var unsavedPageNames: [String] {
+        failedSaveKeys.compactMap { dirtySaveNames[$0] }.sorted()
     }
 
     private func recordInternalSave(
@@ -518,15 +558,27 @@ final class AppState: ObservableObject {
         } catch let error as GraphError {
             // Older snapshots of either page could overwrite the merged outline.
             // Keep undo available for edits to independent pages.
-            let pages = Set(merge.before.map(\.nameKey)).union([merge.source.nameKey])
-            func touchesMerge(_ entry: UndoEntry) -> Bool {
-                entry.before.contains { pages.contains($0.nameKey) }
-                    || entry.after.contains { pages.contains($0.nameKey) }
-            }
-            undoStack.removeAll(where: touchesMerge)
-            redoStack.removeAll(where: touchesMerge)
+            forgetUndo(forPages: Set(merge.before.map(\.nameKey)).union([merge.source.nameKey]))
             throw error
         }
+    }
+
+    /// Drops undo and redo entries for pages that changed outside the undo
+    /// stack. Their snapshots would bring back old names, links or text.
+    private func forgetUndo(forPages keys: Set<String>) {
+        // Both stacks are applied from the end. An entry behind a dropped one
+        // builds on it, so it goes too when they share a page (a merge spans several).
+        func prune(_ stack: inout [UndoEntry]) {
+            var stale = keys
+            var kept: [UndoEntry] = []
+            for entry in stack.reversed() {
+                let pages = Set((entry.before + entry.after).map(\.nameKey))
+                if pages.isDisjoint(with: stale) { kept.append(entry) } else { stale.formUnion(pages) }
+            }
+            stack = kept.reversed()
+        }
+        prune(&undoStack)
+        prune(&redoStack)
     }
 
     private func restoreEditor(_ state: OutlineEditorUndo?, undo: Bool) {
@@ -541,7 +593,10 @@ final class AppState: ObservableObject {
     // MARK: - Page operations
 
     func renamePage(from old: String, to new: String) throws {
-        try store.renamePage(from: old, to: new)
+        let oldKey = PageName.key(store.canonicalPageName(for: old))
+        forgetUndo(forPages: try store.renamePage(from: old, to: new))
+        // A page whose first save failed has no file to move. Save it under the new name.
+        if dirtySaveNames.removeValue(forKey: oldKey) != nil { scheduleSave(new) }
         dataVersion += 1
     }
 
@@ -566,12 +621,14 @@ final class AppState: ObservableObject {
     /// Flushes pending edits so the index includes newly typed tags.
     func renameTag(from old: String, to new: String) throws {
         flushPendingSaves()
-        _ = try store.renameTag(from: old, to: new)
+        forgetUndo(forPages: try store.renameTag(from: old, to: new))
         dataVersion += 1
     }
 
     func deletePage(named name: String) throws {
+        let key = PageName.key(store.canonicalPageName(for: name))
         try store.deletePage(named: name)
+        forgetUndo(forPages: [key])
         dataVersion += 1
     }
 

@@ -151,6 +151,7 @@ Rules:
 - When one page repeats an `id::`, the first block keeps the id. The others get a new unpersisted id and keep their source bytes until edited.
 - A page file that is not valid UTF-8 is never shown as empty and never written. The page shows a notice in place of the outline.
 - A file whose name percent-encodes more than `%`, `/` and `:` (`Salt%26Pepper.md`) is the page with the decoded name and is read and saved in place.
+- A failed save keeps the page dirty, is reported once, and is retried. Quit asks before losing such changes.
 - `config.json` that cannot be parsed is moved aside as `config-damaged-<timestamp>.json` before defaults are saved. A corrupt `cache.db` is deleted and rebuilt.
 
 ---

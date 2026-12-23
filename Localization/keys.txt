@@ -114,6 +114,7 @@ No page named “%@”	Error alert; the placeholder is the page name
 No results
 No unlinked references.
 None	Background-color submenu: clears the color
+Not saved: %@	Save error alert; the placeholder is the list of page names
 Numbered List
 Numeric	Journal date format: digits only, 6/10/2026
 OK
@@ -135,6 +136,8 @@ Previous (⇧⌘G) / Next (⌘G)
 Previous match
 Purple	Block background color
 Quick Look
+Quit Anyway
+Quit without saving?	Quit confirmation title
 Rebuild Index
 Rebuilding…
 Recents
@@ -156,15 +159,18 @@ Search pages and blocks…
 Select All
 Settings
 Show brackets around page links
+Some changes could not be saved	Save error alert title
 Some files could not be imported.	Alert title after failed image or PDF imports
 Start typing, or / for commands	Placeholder in the only, empty block of a page
 System	Appearance theme
 System follows the macOS Reduce Motion setting.
 Tags
 That name belongs to a built-in format.	Custom journal date pattern: it spells a built-in style's name
+The changes stay in memory and Knopo keeps trying to save them.	Save error alert; what happens to the unsaved changes
 The file moves to the Trash. Links to this page become stubs. %lld block references into this page will break.	Delete-page confirmation body; the count clause disappears at zero
 The file of “%@” can’t be read as UTF-8 text.	Error alert; the placeholder is the page name
 The index is rebuilt from the Markdown files. Recent pages are preserved.
+The latest changes to these pages could not be saved and will be lost: %@	Quit confirmation body; the placeholder is the list of page names
 The only supported placeholder is {ordinal}.	Custom journal date pattern. {ordinal} is literal syntax - do not translate it
 The page “%@” has changed.	Merge conflict. The placeholder is the page name.
 Theme

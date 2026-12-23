@@ -43,8 +43,48 @@ final class GraphManager: ObservableObject {
         let key = root.standardizedFileURL.path
         if let existing = apps[key] { return existing }
         let app = AppState(store: try openStore(at: root), preferences: preferences)
+        app.onSaveFailure = Self.reportSaveFailure
         apps[key] = app
         return app
+    }
+
+    /// Not modal from here: a flush can run in the middle of navigation or undo.
+    private static func reportSaveFailure(pages: [String], error: Error) {
+        DispatchQueue.main.async {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = String(localized: "Some changes could not be saved",
+                                       comment: "Save error alert title")
+            var lines = [error.localizedDescription]
+            // The system text names only the first file. List them when there are more.
+            if pages.count > 1 {
+                lines.append(String(localized: "Not saved: \(ListFormatter.localizedString(byJoining: pages))",
+                                    comment: "Save error alert; the placeholder is the list of page names"))
+            }
+            lines.append(String(localized: "The changes stay in memory and Knopo keeps trying to save them.",
+                                comment: "Save error alert; what happens to the unsaved changes"))
+            alert.informativeText = lines.joined(separator: "\n\n")
+            alert.addButton(withTitle: L("OK"))
+            alert.runModal()
+        }
+    }
+
+    /// Saves everything, then asks before quitting with edits that are still not on disk.
+    func confirmQuit() -> Bool {
+        flushAll()
+        let unsaved = apps.values.flatMap(\.unsavedPageNames)
+        guard !unsaved.isEmpty else { return true }
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = String(localized: "Quit without saving?", comment: "Quit confirmation title")
+        alert.informativeText = String(
+            localized: "The latest changes to these pages could not be saved and will be lost: \(ListFormatter.localizedString(byJoining: unsaved))",
+            comment: "Quit confirmation body; the placeholder is the list of page names")
+        let quit = alert.addButton(withTitle: L("Quit Anyway"))
+        quit.hasDestructiveAction = true
+        quit.keyEquivalent = ""
+        alert.addButton(withTitle: L("Cancel"))
+        return alert.runModal() == .alertFirstButtonReturn
     }
 
     func rememberLast(_ root: URL) {
@@ -215,15 +255,27 @@ extension FocusedValues {
     }
 }
 
+/// Holds back Quit while edits could not be written to disk.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    @MainActor static weak var manager: GraphManager?
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        Self.manager?.confirmQuit() == false ? .terminateCancel : .terminateNow
+    }
+}
+
 @main
 struct KnopoApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var preferences: Preferences
     @StateObject private var manager: GraphManager
 
     init() {
         let preferences = Preferences.standard
+        let manager = GraphManager(preferences: preferences)
         _preferences = StateObject(wrappedValue: preferences)
-        _manager = StateObject(wrappedValue: GraphManager(preferences: preferences))
+        _manager = StateObject(wrappedValue: manager)
+        MainActor.assumeIsolated { AppDelegate.manager = manager }
         // KNOPO_BENCH=1: run the headless perf harness and exit (see Bench.swift).
         MainActor.assumeIsolated { Bench.runIfRequested() }
         MainActor.assumeIsolated { TabShortcuts.install() }
