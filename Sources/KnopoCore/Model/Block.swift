@@ -19,10 +19,13 @@ public struct RawSource: Equatable, Sendable {
     public var text: String
     /// Outline depth at parse time (0 = top level).
     public var depth: Int
+    /// Width of the bullet's indentation as the parser counted it.
+    public var indent: Int
 
-    public init(text: String, depth: Int) {
+    public init(text: String, depth: Int, indent: Int) {
         self.text = text
         self.depth = depth
+        self.indent = indent
     }
 }
 

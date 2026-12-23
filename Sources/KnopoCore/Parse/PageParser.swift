@@ -41,9 +41,15 @@ public enum PageParser {
         var fence: CodeFence?
         var protectedThrough = -1
         var hasList = false
+        var seenIDs = Set<UUID>()
 
         func finishCurrent() {
-            guard let pending = current else { return }
+            guard var pending = current else { return }
+            // A copied block can repeat an `id::`. Only the first one keeps it.
+            if let id = pending.id, !seenIDs.insert(id).inserted {
+                pending.id = nil
+                pending.idPersisted = false
+            }
             let block = pending.build(preserveID: !plainLinesAsBlocks)
             if plainLinesAsBlocks, pending.parentPath.isEmpty { rootMarkers.append(pending.marker) }
             insert(block, at: pending.parentPath, into: &roots)
@@ -119,7 +125,7 @@ public enum PageParser {
                     marker: bullet.marker
                 )
                 pending.appendRaw(line)
-                pending.acceptFirstLine(bullet.text)
+                pending.acceptFirstLine(bullet.text, unescape: !plainLinesAsBlocks)
                 fence = CodeFence(bullet.text)
                 current = pending
             } else if var pending = current {
@@ -135,7 +141,8 @@ public enum PageParser {
                 } else if let prop = matchProperty(propertySource) {
                     pending.acceptProperty(prop)
                 } else {
-                    pending.appendContentLine(plainLinesAsBlocks ? unescapeClipboardMarker(stripped) : stripped)
+                    pending.appendContentLine(plainLinesAsBlocks ? unescapeClipboardMarker(stripped)
+                                              : unescapeContentLine(stripped, first: false))
                 }
                 current = pending
             } else {
@@ -169,13 +176,13 @@ public enum PageParser {
 
         mutating func appendRaw(_ line: Substring) { rawText += line }
 
-        mutating func acceptFirstLine(_ text: String) {
+        mutating func acceptFirstLine(_ text: String, unescape: Bool) {
             // A bullet line that is itself a `key:: value` line (page-properties
             // block style) counts as a property, not content.
             if let prop = PageParser.matchProperty(text) {
                 acceptProperty(prop)
             } else {
-                contentLines.append(text)
+                contentLines.append(unescape ? PageParser.unescapeContentLine(text, first: true) : text)
             }
         }
 
@@ -208,7 +215,7 @@ public enum PageParser {
                 collapsed: collapsed,
                 idPersisted: preserveID && idPersisted,
                 properties: properties,
-                raw: RawSource(text: rawText, depth: depth)
+                raw: RawSource(text: rawText, depth: depth, indent: indent)
             )
             if marker == .numbered { block.setNumbered(true) }
             return block
@@ -322,6 +329,21 @@ public enum PageParser {
         let position = line.index(line.startIndex, offsetBy: indent + digits)
         let suffix = line[position...].drop { $0 == "\\" }
         return isClipboardMarker(suffix, digits: digits) ? position : nil
+    }
+
+    /// True for content the file parser would read as a child bullet or a property.
+    /// Leading backslashes are skipped, so escaping adds and removes one layer.
+    private static func readsAsMarkup(_ line: String, first: Bool) -> Bool {
+        let body = line.drop { $0 == "\\" }
+        return (!first && matchBullet(body) != nil) || matchProperty(String(body)) != nil
+    }
+
+    static func escapeContentLine(_ line: String, first: Bool) -> String {
+        readsAsMarkup(line, first: first) ? "\\" + line : line
+    }
+
+    static func unescapeContentLine(_ line: String, first: Bool) -> String {
+        line.hasPrefix("\\") && readsAsMarkup(line, first: first) ? String(line.dropFirst()) : line
     }
 
     /// Matches `^(\s*)- (.*)$` or a bare `^(\s*)-$` (empty block).

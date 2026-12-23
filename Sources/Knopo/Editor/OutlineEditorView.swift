@@ -1269,7 +1269,7 @@ final class OutlineEditorController: NSObject {
         let source = SourceNumbering(app: app, canonicalPage: doc.name)
         let markers = source.markers
         let geometry = OutlineMarkerLayout.geometry(rows: visible, markers: markers, widths: source.widths)
-        let oldByID = oldRows.map { Dictionary(uniqueKeysWithValues: $0.map { ($0.block.id, $0) }) }
+        let oldByID = oldRows.map { Dictionary($0.map { ($0.block.id, $0) }) { first, _ in first } }
         rows = visible.map { visibleRow in
             let old = oldByID?[visibleRow.block.id]
             let layout = geometry[visibleRow.id]!
@@ -2430,7 +2430,7 @@ final class OutlineEditorController: NSObject {
         // Rebase selected rows to the shallowest selected depth. Include hidden children
         // of collapsed blocks because the user cannot select those children individually.
         let doc = app.document(for: pageName)
-        let liveByID = Dictionary(uniqueKeysWithValues: doc.blocks.flattened.map { ($0.id, $0) })
+        let liveByID = Dictionary(doc.blocks.flattened.map { ($0.id, $0) }) { first, _ in first }
         let selected = selectedRows.sorted().filter {
             rows.indices.contains($0) && (includingZoomRoot || rows[$0].block.id != zoom)
         }

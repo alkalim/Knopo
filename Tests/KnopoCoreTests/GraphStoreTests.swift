@@ -238,6 +238,19 @@ import GRDB
         return try GraphStore(root: root)
     }
 
+    @Test func movedCopyOfABlockDoesNotShareItsIDAfterReopening() throws {
+        let line = "  id:: 6f1c9e2a-3b4d-4c5e-8f90-1a2b3c4d5e6f\n"
+        let store = try makeGraph(["List": "- original\n\(line)- copy\n\(line)"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        var doc = store.page(named: "List")
+        doc.blocks.swapAt(0, 1)
+        store.updatePage(doc)
+        try store.savePage(named: "List")
+
+        let ids = try GraphStore(root: store.root).page(named: "List").blocks.map(\.id)
+        expectEqual(Set(ids).count, 2)
+    }
+
     @Test func indexAndBacklinks() throws {
         let store = try makeGraph([
             "Project X": "- the project\n- TODO ship it #urgent\n",

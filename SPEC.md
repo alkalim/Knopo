@@ -145,6 +145,10 @@ Rules:
 - Files edited externally are detected via file-watcher and reloaded; if the page is open with unsaved changes, last-writer-wins with the losing version saved to `.knopo/conflicts/`.
 - The app must **round-trip** files byte-stably: opening and saving a page without edits must not change the file.
 - Untouched blocks retain their original source bytes, including line endings. Edited blocks and blocks moved to a different depth serialize canonically with LF line endings. Editing a CRLF file can therefore leave it with mixed line endings.
+- A canonical block uses the indentation of its siblings in the file (tabs in a Logseq file, 2 spaces in a new one), so the outline is the same after a reload. An untouched block whose indentation would no longer nest it under its parent is also written canonically.
+- An unclosed code fence is closed when its block is written, so it cannot take the block's properties and children as code.
+- A soft line that would read as a bullet or as a `key:: value` property is written with one leading backslash (`\- item`). Reading removes one backslash from such a line.
+- When one page repeats an `id::`, the first block keeps the id. The others get a new unpersisted id and keep their source bytes until edited.
 
 ---
 

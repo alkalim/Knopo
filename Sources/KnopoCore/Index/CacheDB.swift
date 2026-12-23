@@ -1464,13 +1464,15 @@ public final class CacheDB: @unchecked Sendable {
         guard flat.count == rows.count, zip(flat, rows).allSatisfy({
             $0.content == $1["content"] && $0.raw?.depth == $1["depth"]
         }) else { return }
+        // A moved copy can leave an indexed id that another block now owns in the file.
+        let persisted = Set(flat.lazy.filter(\.idPersisted).map(\.id))
         var position = 0
         func restore(_ blocks: inout [Block]) {
             for i in blocks.indices {
                 let block = blocks[i]
                 let id = UUID(uuidString: rows[position]["id"])
                 position += 1
-                if !block.idPersisted, let id {
+                if !block.idPersisted, let id, !persisted.contains(id) {
                     blocks[i] = Block(id: id, content: block.content, children: block.children,
                         collapsed: block.collapsed, idPersisted: false,
                         properties: block.properties, raw: block.raw)
