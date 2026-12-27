@@ -66,7 +66,11 @@ public struct JournalDate: Equatable, Hashable, Comparable, Sendable {
         return (year, month, day)
     }
 
-    public init(date: Date, calendar: Calendar = .current) {
+    /// The Gregorian day of `date`, whatever calendar the system uses. With the
+    /// system's Buddhist calendar the year would be 2569, and the file with it.
+    public init(date: Date, timeZone: TimeZone = .current) {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
         let c = calendar.dateComponents([.year, .month, .day], from: date)
         self.year = c.year!; self.month = c.month!; self.day = c.day!
     }

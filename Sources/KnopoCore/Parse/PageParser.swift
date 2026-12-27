@@ -137,7 +137,9 @@ public enum PageParser {
                 if CodeFence.consume(stripped, active: &fence) {
                     pending.appendContentLine(stripped)
                 } else if stripped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    // Blank line: kept in raw for round-trip, not part of content.
+                    // Always kept in raw. Part of the content only when another
+                    // content line of a bullet follows, as the serializer writes it.
+                    if !plainLinesAsBlocks, pending.marker == .bullet { pending.noteBlankLine() }
                 } else if let prop = matchProperty(propertySource) {
                     pending.acceptProperty(prop)
                 } else {
@@ -173,8 +175,16 @@ public enum PageParser {
         var idPersisted = false
         var collapsed = false
         var properties: [BlockProperty] = []
+        /// Blank lines since the last content line. The next content line takes
+        /// them in. A property line, the next block or the end of the file drops them.
+        private var pendingBlanks = 0
+        private var lastLineWasContent = false
 
         mutating func appendRaw(_ line: Substring) { rawText += line }
+
+        mutating func noteBlankLine() {
+            if lastLineWasContent { pendingBlanks += 1 }
+        }
 
         mutating func acceptFirstLine(_ text: String, unescape: Bool) {
             // A bullet line that is itself a `key:: value` line (page-properties
@@ -183,14 +193,20 @@ public enum PageParser {
                 acceptProperty(prop)
             } else {
                 contentLines.append(unescape ? PageParser.unescapeContentLine(text, first: true) : text)
+                lastLineWasContent = true
             }
         }
 
         mutating func appendContentLine(_ line: String) {
+            contentLines += Array(repeating: "", count: pendingBlanks)
+            pendingBlanks = 0
+            lastLineWasContent = true
             contentLines.append(PageParser.chomp(line))
         }
 
         mutating func acceptProperty(_ prop: BlockProperty) {
+            pendingBlanks = 0
+            lastLineWasContent = false
             switch prop.key {
             case "id":
                 if let uuid = UUID(uuidString: prop.value) {

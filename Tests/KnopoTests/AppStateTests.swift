@@ -5,6 +5,42 @@ import KnopoCore
 
 @Suite struct AppStateTests {
     @MainActor
+    @Test func failedConfigWriteIsReported() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("knopo-failed-config-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try GraphStore(root: root)
+        let app = AppState(store: store)
+        defer { app.shutdown() }
+        var reports = 0
+        app.onConfigSaveFailure = { _ in reports += 1 }
+        let fm = FileManager.default
+        func blockConfig() throws {
+            try? fm.removeItem(at: store.configURL)
+            try fm.createDirectory(at: store.configURL, withIntermediateDirectories: false)
+        }
+
+        try blockConfig()
+        // Layout is saved often: one report for the whole run of failures.
+        app.persistRightPaneFraction(0.3)
+        app.persistRightPaneFraction(0.4)
+        #expect(reports == 1)
+        // A favourite is a direct request: every failure is reported.
+        app.toggleFavourite("Bread")
+        app.toggleFavourite("Bread")
+        #expect(reports == 3)
+        #expect(store.config.favourites.isEmpty)
+
+        try fm.removeItem(at: store.configURL)
+        app.toggleFavourite("Bread")
+        #expect(reports == 3)
+        #expect(GraphConfig.load(from: store.configURL).favourites == ["Bread"])
+        try blockConfig()
+        app.persistRightPaneFraction(0.5)
+        #expect(reports == 4)
+    }
+
+    @MainActor
     @Test func failedSaveIsReportedOnceAndRetried() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("knopo-failed-save-\(UUID().uuidString)")

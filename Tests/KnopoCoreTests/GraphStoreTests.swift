@@ -286,6 +286,26 @@ import GRDB
         expectEqual(reopened.cache.indexStats.full, 1)
     }
 
+    @Test func blankLinesInsideBlocksAreReindexedOnce() throws {
+        let store = try makeGraph([
+            "Hike": "- Walk\r\n\r\n  then rest\r\n", "Camp": "- Pitch\n\nthe tent\n",
+            "Other": "- unaffected\n\n- still\n",
+        ])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        let db = try DatabaseQueue(path: store.dotDir.appendingPathComponent("cache.db").path)
+        // What version 11 stored for these blocks.
+        try db.write { db in
+            try db.execute(sql: "UPDATE blocks SET content = 'Walk\nthen rest' WHERE content LIKE 'Walk%'")
+            try db.execute(sql: "UPDATE blocks SET content = 'Pitch\nthe tent' WHERE content LIKE 'Pitch%'")
+        }
+        try store.cache.setIndexVersion(11)
+        let reopened = try GraphStore(root: store.root)
+        expectEqual(try reopened.cache.searchBlocks("Walk").map(\.content), ["Walk\n\nthen rest"])
+        expectEqual(try reopened.cache.searchBlocks("Pitch").map(\.content), ["Pitch\n\nthe tent"])
+        expectEqual(reopened.cache.indexStats.full, 2)
+        expectEqual(reopened.cache.indexVersion, CacheDB.indexVersion)
+    }
+
     @Test func fileNamedByAnotherToolIsLoadedAndSavedInPlace() throws {
         let store = try makeGraph(["Menu": "- soup\n"])
         defer { try? FileManager.default.removeItem(at: store.root) }
@@ -579,6 +599,131 @@ import GRDB
         expectEqual(a.blocks[2].content, "but #wip-extra differs")
     }
 
+    @Test func renameLeavesCodeURLsAndPlainTextAlone() throws {
+        let untouched = [
+            "https://example.com/plants#soil and peat#soil",
+            "`#soil` and `[[Garden]]`",
+            "note\n```\n#soil [[Garden]]\n```",
+            "```\n#soil [[Garden]]\n```",
+        ]
+        let store = try makeGraph([
+            "Garden": "- beds\n",
+            "Log": "- #soil and [[Garden]] in **bold [[Garden]] #soil**\n"
+                + "- {{query (and [[Garden]] #soil)}} {{embed [[Garden]]}}\n"
+                + untouched.map { "- " + $0.replacingOccurrences(of: "\n", with: "\n  ") + "\n" }.joined(),
+        ])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        expectEqual(Array(store.page(named: "Log").blocks.map(\.content).dropFirst(2)), untouched)
+        try store.renameTag(from: "soil", to: "earth")
+        try store.renamePage(from: "Garden", to: "Orchard")
+        expectEqual(store.page(named: "Log").blocks.map(\.content), [
+            "#earth and [[Orchard]] in **bold [[Orchard]] #earth**",
+            "{{query (and [[Orchard]] #earth)}} {{embed [[Orchard]]}}",
+        ] + untouched)
+    }
+
+    @Test func saveKeepsFileMetadata() throws {
+        let store = try makeGraph(["Recipe": "- flour\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        let fm = FileManager.default
+        let url = store.fileURL(forPageNamed: "Recipe")
+        let created = Date(timeIntervalSince1970: 1_500_000_000)
+        try fm.setAttributes([.creationDate: created], ofItemAtPath: url.path)
+        expectEqual(setxattr(url.path, "com.example.label", "red", 3, 0, 0), 0)
+
+        var doc = store.page(named: "Recipe")
+        doc.blocks[0].content += " and eggs"
+        store.updatePage(doc)
+        try store.savePage(named: "Recipe")
+        expectEqual(try String(contentsOf: url, encoding: .utf8), "- flour and eggs\n")
+        expectEqual(getxattr(url.path, "com.example.label", nil, 0, 0, 0), 3)
+        expectEqual(try fm.attributesOfItem(atPath: url.path)[.creationDate] as? Date, created)
+    }
+
+    /// The favourites file is written last, so blocking it fails a rename after every page is written.
+    private func blockingConfig<T>(of store: GraphStore, _ body: () throws -> T) throws -> T {
+        let fm = FileManager.default
+        try fm.removeItem(at: store.configURL)
+        try fm.createDirectory(at: store.configURL, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: store.configURL) }
+        return try body()
+    }
+
+    @Test func failedPageRenameRestoresEverythingAndCanBeRetried() throws {
+        let id = UUID()
+        let files = ["River": "- flows past [[River]]\n  id:: \(id.uuidString.lowercased())\n", "Map": "- shows [[River]]\n",
+                     "Trip": "- along [[river]]\n"]
+        let store = try makeGraph(files)
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        try store.updateConfig { $0.toggleFavourite("River") }
+        try store.cache.recordVisit(pageKey: "river")
+        func text(_ name: String) -> String? {
+            try? String(contentsOf: store.fileURL(forPageNamed: name), encoding: .utf8)
+        }
+        try blockingConfig(of: store) {
+            #expect(throws: (any Error).self) { try store.renamePage(from: "River", to: "Stream") }
+        }
+        for (name, source) in files { expectEqual(text(name), source) }
+        expectFalse(FileManager.default.fileExists(atPath: store.fileURL(forPageNamed: "Stream").path))
+        expectEqual(store.page(named: "Map").blocks.map(\.content), ["shows [[River]]"])
+        expectEqual(store.page(named: "River").blocks.map(\.content), ["flows past [[River]]"])
+        expectEqual(try store.cache.locateBlock(id)?.pageKey, "river")
+        expectEqual(try store.cache.backlinks(of: "river").count, 2)
+        expectEqual(try store.cache.backlinks(of: "stream").count, 0)
+        expectEqual(store.config.favourites, ["River"])
+        expectEqual(try store.cache.recentPageKeys(), ["river"])
+
+        try store.renamePage(from: "River", to: "Stream")
+        expectEqual(try store.cache.recentPageKeys(), ["stream"])
+        expectEqual(text("Stream"), "- flows past [[Stream]]\n  id:: \(id.uuidString.lowercased())\n")
+        expectEqual(text("Map"), "- shows [[Stream]]\n")
+        expectEqual(try store.cache.locateBlock(id)?.pageKey, "stream")
+        expectEqual(store.config.favourites, ["Stream"])
+    }
+
+    @Test func renameReachesPagesThatOnlyQueryTheName() throws {
+        let store = try makeGraph(["Garden": "- beds #soil\n", "Board": "- {{query (and [[Garden]] #soil)}}\n",
+                                   "Other": "- {{query #seeds}}\n", "Grove": "- trees\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        expectEqual(try store.renameTag(from: "soil", to: "earth"), ["garden", "board"])
+        try store.renamePage(from: "Garden", to: "Orchard")
+        expectEqual(store.page(named: "Board").blocks.map(\.content), ["{{query (and [[Orchard]] #earth)}}"])
+        try store.mergePage(from: "Orchard", into: "Grove")
+        expectEqual(store.page(named: "Board").blocks.map(\.content), ["{{query (and [[Grove]] #earth)}}"])
+    }
+
+    @Test func renameOntoAnUnsavedPageIsRefused() throws {
+        let store = try makeGraph(["River": "- water\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        var draft = store.page(named: "Stream")
+        draft.blocks = [Block(content: "typed, not saved yet")]
+        store.updatePage(draft)
+        #expect(throws: GraphError.self) { try store.renamePage(from: "River", to: "Stream") }
+        expectEqual(store.page(named: "Stream").blocks.map(\.content), ["typed, not saved yet"])
+        expectEqual(store.page(named: "River").blocks.map(\.content), ["water"])
+    }
+
+    @Test func failedTagRenameRestoresPages() throws {
+        let files = ["Sketch": "- first #draft\n", "Poem": "tags:: draft\n- second #draft\n"]
+        let store = try makeGraph(files)
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        try store.updateConfig { $0.toggleFavouriteTag("draft") }
+        try blockingConfig(of: store) {
+            #expect(throws: (any Error).self) { try store.renameTag(from: "draft", to: "final") }
+        }
+        for (name, source) in files {
+            expectEqual(try String(contentsOf: store.fileURL(forPageNamed: name), encoding: .utf8), source)
+        }
+        expectEqual(store.page(named: "Sketch").blocks.map(\.content), ["first #draft"])
+        expectEqual(try store.cache.pagesUsingTag("draft").count, 2)
+        expectEqual(try store.cache.pagesUsingTag("final").count, 0)
+        expectTrue(store.config.isFavouriteTag("draft"))
+
+        try store.renameTag(from: "draft", to: "final")
+        expectEqual(try store.cache.pagesUsingTag("final").count, 2)
+        expectTrue(store.config.isFavouriteTag("final"))
+    }
+
     @Test func deletePageRemovesIndexAndFavourite() throws {
         let store = try makeGraph(["Doomed": "- bye\n", "Other": "- [[Doomed]]\n"])
         try store.updateConfig { $0.toggleFavourite("Doomed") }
@@ -660,6 +805,26 @@ import GRDB
         expectEqual(conflicts.count, 1)
         let saved = try String(contentsOf: conflicts[0], encoding: .utf8)
         expectTrue(saved.contains("my unsaved edit"))
+    }
+
+    @Test func conflictCopiesKeepTheNameAndDoNotReplaceEachOther() throws {
+        let store = try makeGraph(["plan.md.old": "- start\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        let url = store.fileURL(forPageNamed: "plan.md.old")
+        for (round, edit) in ["first draft", "second draft"].enumerated() {
+            var doc = store.page(named: "plan.md.old")
+            doc.blocks[0].content = edit
+            store.updatePage(doc)
+            try Data("- from outside \(round)\n".utf8).write(to: url, options: .atomic)
+            try FileManager.default.setAttributes(
+                [.modificationDate: Date().addingTimeInterval(Double(5 + round))], ofItemAtPath: url.path)
+            try store.handleExternalChanges()
+        }
+        let copies = try FileManager.default.contentsOfDirectory(at: store.conflictsDir, includingPropertiesForKeys: nil)
+        expectEqual(copies.count, 2)
+        expectTrue(copies.allSatisfy { $0.lastPathComponent.hasPrefix("plan.md.old-") })
+        expectEqual(Set(try copies.map { try String(contentsOf: $0, encoding: .utf8) }),
+                    ["- first draft\n", "- second draft\n"])
     }
 
     @Test func incomingRefCount() throws {

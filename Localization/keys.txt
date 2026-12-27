@@ -70,6 +70,7 @@ Example: %@
 Expanded
 Favourite
 Favourites
+Favourites and layout could not be saved	Alert title when the graph's config.json cannot be written
 Filter pages…
 Find Next
 Find Previous

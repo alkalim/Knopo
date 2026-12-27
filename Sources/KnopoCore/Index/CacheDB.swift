@@ -167,7 +167,8 @@ public final class CacheDB: @unchecked Sendable {
     /// v9: index bracket tasks and respect Markdown code and link delimiters.
     /// v10: index references and tags inside underscore emphasis.
     /// v11: a friendly date needs a real month name, so "Marble 3 2024" is a page.
-    public static let indexVersion: Int = 11
+    /// v12: a blank line between two content lines of a bullet is part of the block.
+    public static let indexVersion: Int = 12
 
     /// True when SQLite reports the file itself as corrupt or not a database.
     /// A busy database or a full disk is not damage.
@@ -1612,6 +1613,13 @@ public final class CacheDB: @unchecked Sendable {
                 sql: "SELECT DISTINCT page_key FROM page_refs WHERE target_key = ?",
                 arguments: [pageKey]
             )
+        }
+    }
+
+    /// Page keys of every page with a `{{query …}}` block. Rename only: this reads every block.
+    public func pagesWithQueries() throws -> [String] {
+        try dbQueue.read { db in
+            try String.fetchAll(db, sql: "SELECT DISTINCT page_key FROM blocks WHERE content LIKE '%{{%query%'")
         }
     }
 

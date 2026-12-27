@@ -99,7 +99,7 @@ public final class GraphStore {
             // a page deleted or restored behind our back must be rewritten.
             if unchanged, let stamp = GraphStore.stamp(of: url) { return stamp }
 
-            try data.write(to: url, options: .atomic)
+            try GraphStore.write(data, to: url)
             doc.fileExists = true
             doc.isDirty = false
             let stamp = GraphStore.stamp(of: url)
@@ -197,7 +197,7 @@ public final class GraphStore {
         // Earlier versions changed page identity and need a full rebuild.
         let previousVersion = cache.indexVersion
         let staleIndex = previousVersion != CacheDB.indexVersion
-        let repairParsing = (6...10).contains(previousVersion) && CacheDB.indexVersion == 11
+        let repairParsing = (6...11).contains(previousVersion) && CacheDB.indexVersion == 12
         let onDisk = try synchronizeIndexFiles(at: root, cache: cache,
             force: staleIndex && !repairParsing, parsingVersion: repairParsing ? previousVersion : nil)
         if staleIndex { try cache.setIndexVersion(CacheDB.indexVersion) }
@@ -268,6 +268,14 @@ public final class GraphStore {
     }
 
     private static func needsReindex(_ source: String, from version: Int) -> Bool {
+        // Version 11 dropped a blank line inside a block. Reindex files with a
+        // blank line before a line that is not a bullet, which is where one can sit.
+        // Matched as NSString. A Swift string reads CRLF as one character, and a
+        // match that begins inside it is lost.
+        let blankThenText = (source as NSString).range(
+            of: #"\n[ \t]*\r?\n[ \t]*(?!- )\S"#, options: .regularExpression)
+        if blankThenText.location != NSNotFound { return true }
+        guard version < 11 else { return false }
         // Version 10 read "[[Marble 3 2024]]" as a date. Reindex links shaped like that.
         if source.contains(#/\[\[[A-Za-z]{4,}[ ,]+\d{1,2}(?:st|nd|rd|th)?[ ,]+\d{4}\]\]/#) { return true }
         guard version < 10 else { return false }
@@ -332,6 +340,23 @@ public final class GraphStore {
             }
         }
         return regular + journals.map { (key, j) in (j.url, j.name, key, true) }
+    }
+
+    /// Writes a page file in one step. An existing file keeps its Finder tags,
+    /// comment, creation date and permissions, which a plain atomic write drops.
+    static func write(_ data: Data, to url: URL) throws {
+        let fm = FileManager.default
+        // Only a plain file has something to keep. A new file takes the atomic
+        // write. So does a symlink, which `replaceItemAt` cannot swap, and a
+        // folder in the way, which must fail and not be replaced.
+        guard (try? fm.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType == .typeRegular,
+              let scratch = try? fm.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                        appropriateFor: url, create: true)
+        else { return try data.write(to: url, options: .atomic) }
+        defer { try? fm.removeItem(at: scratch) }
+        let copy = scratch.appendingPathComponent(url.lastPathComponent)
+        try data.write(to: copy)
+        _ = try fm.replaceItemAt(url, withItemAt: copy)
     }
 
     public static func stamp(of url: URL) -> CacheDB.FileStamp? {
@@ -587,51 +612,69 @@ public final class GraphStore {
             || FileManager.default.fileExists(atPath: fileURL(forPageNamed: newName).path) {
             throw GraphError.pageAlreadyExists(newName)
         }
-
-        var touched: Set<String> = []
-        let regex = try InlineReferenceEditing.pagePattern(oldName)
-        for sourceKey in try cache.pagesReferencing(pageKey: oldKey) where sourceKey != oldKey {
-            guard let display = try cache.page(key: sourceKey)?.displayName else { continue }
-            var doc = page(named: display)
-            if rewriteBlocks(&doc.blocks, regex: regex, replacement: "[[\(newName)]]") {
-                updatePage(doc)
-                try savePage(named: doc.name)
-                touched.insert(sourceKey)
-            }
+        // A page typed but not yet saved has no file and no index row. It still must not be replaced.
+        if newKey != oldKey, let unsaved = loaded[newKey], unsaved.isDirty, !unsaved.isEffectivelyEmpty {
+            throw GraphError.pageAlreadyExists(newName)
         }
 
-        // Rename the page itself (file + in-memory + index + config).
-        var doc = page(named: oldName)
-        _ = rewriteBlocks(&doc.blocks, regex: regex, replacement: "[[\(newName)]]") // self-refs
-        let oldURL = fileURL(forPageNamed: doc.name)
-        let renamedRevision = loadedRevisions.removeValue(forKey: oldKey) ?? 0
-        loaded.removeValue(forKey: oldKey)
-        loadedNumbering[oldKey] = nil
-        loadedNumbering[newKey] = nil
-        pagePersistence.forget(pageKey: oldKey)
+        let regex = try InlineReferenceEditing.pagePattern(oldName)
+        let replacement = "[[\(newName)]]"
+        let candidates = try renameCandidates(cache.pagesReferencing(pageKey: oldKey)).filter { $0 != oldKey }
+        let rewrites = try rewrites(inPages: candidates) {
+            rewriteBlocks(&$0.blocks, regex: regex, replacement: replacement)
+        }
+        let original = page(named: oldName)
+        var doc = original
+        _ = rewriteBlocks(&doc.blocks, regex: regex, replacement: replacement) // self-refs
         doc.name = newName
         doc.isJournal = JournalDate(pageName: newName) != nil
-        loaded[newKey] = doc
-        loadedRevisions[newKey] = renamedRevision &+ 1
-        // Clear the old page from the index *before* re-indexing the same blocks
-        // under the new key. Block ids are globally unique (`blocks.id` PRIMARY
-        // KEY); a loaded page keeps its ids across the rename, so re-indexing
-        // while the old rows survive collides ("UNIQUE constraint: blocks.id").
-        try cache.removePage(key: oldKey)
-        if doc.fileExists {
-            let newURL = fileURL(forPageNamed: newName)
-            if FileManager.default.fileExists(atPath: oldURL.path), oldURL != newURL {
-                try FileManager.default.moveItem(at: oldURL, to: newURL)
+        let oldURL = fileURL(forPageNamed: original.name)
+        let revision = loadedRevisions[oldKey] ?? 0
+
+        // The page itself goes last, so a failure before it leaves its file alone.
+        try write(rewrites) {
+            var movedTo: URL?
+            var recentsRenamed = false
+            do {
+                unloadPage(oldKey)
+                loadedNumbering[newKey] = nil
+                loaded[newKey] = doc
+                loadedRevisions[newKey] = revision &+ 1
+                // Clear the old page from the index *before* re-indexing the same blocks
+                // under the new key. Block ids are globally unique (`blocks.id` PRIMARY
+                // KEY); a loaded page keeps its ids across the rename, so re-indexing
+                // while the old rows survive collides ("UNIQUE constraint: blocks.id").
+                // Recents go first: removing a page also removes its recents entry.
+                try cache.renameInRecents(oldKey: oldKey, newKey: newKey)
+                recentsRenamed = true
+                try cache.removePage(key: oldKey)
+                if doc.fileExists {
+                    let newURL = fileURL(forPageNamed: newName)
+                    if FileManager.default.fileExists(atPath: oldURL.path), oldURL != newURL {
+                        try FileManager.default.moveItem(at: oldURL, to: newURL)
+                        movedTo = newURL
+                    }
+                    updatePage(doc)
+                    try savePage(named: newName) // writes the file and re-indexes under newKey
+                }
+                config.renameFavourite(from: oldName, to: newName)
+                try saveConfig()
+            } catch {
+                // Put the page back under its old name. `write` restores the rest.
+                unloadPage(newKey)
+                if recentsRenamed { try? cache.renameInRecents(oldKey: newKey, newKey: oldKey) }
+                try? cache.removePage(key: newKey)
+                if let movedTo { try? FileManager.default.moveItem(at: movedTo, to: oldURL) }
+                loadedRevisions[oldKey] = revision &+ 1
+                if original.fileExists {
+                    try? restorePage(original)
+                } else {
+                    loaded[oldKey] = original
+                }
+                throw error
             }
-            updatePage(doc)
-            try savePage(named: newName) // writes the file and re-indexes under newKey
         }
-        try cache.renameInRecents(oldKey: oldKey, newKey: newKey)
-        config.renameFavourite(from: oldName, to: newName)
-        try saveConfig()
-        touched.insert(oldKey)
-        touched.insert(newKey)
-        return touched
+        return Set(rewrites.map(\.original.nameKey)).union([oldKey, newKey])
     }
 
     /// Rewrites `#old` / `#[[old]]` to the new tag everywhere (SPEC §8.2).
@@ -641,12 +684,8 @@ public final class GraphStore {
         let new = newTag.lowercased()
         let replacement = new.contains(where: { $0.isWhitespace }) ? "#[[\(new)]]" : "#\(new)"
         let regex = try InlineReferenceEditing.tagPattern(old)
-        var touched: Set<String> = []
-        for sourceKey in try cache.pagesUsingTag(old) {
-            guard let display = try cache.page(key: sourceKey)?.displayName else { continue }
-            var doc = page(named: display)
-            var changed = rewriteBlocks(&doc.blocks, regex: regex, replacement: replacement,
-                                        ignoringEmphasis: true)
+        let rewrites = try rewrites(inPages: renameCandidates(cache.pagesUsingTag(old))) { doc in
+            var changed = rewriteBlocks(&doc.blocks, regex: regex, replacement: replacement, tags: true)
             for (index, property) in doc.preambleProperties.enumerated() where property.key.lowercased() == "tags" {
                 let value = PageTagValue.rename(old, to: new, in: property.value)
                 if value != property.value {
@@ -654,37 +693,88 @@ public final class GraphStore {
                     changed = true
                 }
             }
-            if changed {
-                updatePage(doc)
-                try savePage(named: doc.name)
-                touched.insert(sourceKey)
+            return changed
+        }
+        try write(rewrites) {
+            // A favourited tag follows the rename (§11.1, extended to tags).
+            if config.isFavouriteTag(old) {
+                config.renameFavouriteTag(from: old, to: new)
+                try saveConfig()
             }
         }
-        // A favourited tag follows the rename (§11.1, extended to tags).
-        if config.isFavouriteTag(old) {
-            config.renameFavouriteTag(from: old, to: new)
-            try saveConfig()
-        }
-        return touched
+        return Set(rewrites.map(\.original.nameKey))
     }
 
+    private typealias PageRewrite = (original: PageDocument, rewritten: PageDocument)
+
+    /// A query names its pages and tags without being indexed as a reference
+    /// (SPEC §17). So every page with a query is checked as well.
+    func renameCandidates(_ indexed: [String]) throws -> [String] {
+        let known = Set(indexed)
+        return indexed + (try cache.pagesWithQueries()).filter { !known.contains($0) }
+    }
+
+    /// Works out the new text of each page without writing anything.
+    private func rewrites(
+        inPages keys: [String], _ rewrite: (inout PageDocument) -> Bool
+    ) throws -> [PageRewrite] {
+        try keys.compactMap { key in
+            guard let display = try cache.page(key: key)?.displayName else { return nil }
+            let original = page(named: display)
+            var rewritten = original
+            return rewrite(&rewritten) ? (original, rewritten) : nil
+        }
+    }
+
+    /// Writes the pages, then runs `rest`. If anything fails, the pages already
+    /// written and the config go back to what they were, and the error is rethrown.
+    private func write(_ rewrites: [PageRewrite], then rest: () throws -> Void) throws {
+        let previousConfig = config
+        var written: [PageDocument] = []
+        do {
+            for rewrite in rewrites {
+                written.append(rewrite.original)
+                updatePage(rewrite.rewritten)
+                try savePage(named: rewrite.rewritten.name)
+            }
+            try rest()
+        } catch {
+            if config != previousConfig {
+                config = previousConfig
+                try? saveConfig()
+            }
+            for original in written { try? restorePage(original) }
+            throw error
+        }
+    }
+
+    /// Applies the regex only inside what the parser reads as a reference.
+    /// Code, URLs and plain text are left alone, as in the index.
     func rewriteBlocks(
-        _ blocks: inout [Block], regex: NSRegularExpression, replacement: String, ignoringEmphasis: Bool = false
+        _ blocks: inout [Block], regex: NSRegularExpression, replacement: String, tags: Bool = false
     ) -> Bool {
         var changed = false
         for i in blocks.indices {
             let content = blocks[i].content
-            let range = NSRange(content.startIndex..., in: content)
-            let source = ignoringEmphasis ? InlineParser.maskingUnderscoreMarkers(in: content) : content
-            let matches = regex.matches(in: source, range: range)
-            if !matches.isEmpty {
-                let rewritten = NSMutableString(string: content)
-                for match in matches.reversed() { rewritten.replaceCharacters(in: match.range, with: replacement) }
-                blocks[i].content = rewritten as String
-                changed = true
+            // Every match needs this marker. Most blocks have none and skip the parser.
+            if content.contains(tags ? "#" : "[["), BlockKind.openingFence(in: content) == nil {
+                var rewritten: NSMutableString?
+                for span in InlineParser.referenceSpans(content).reversed() {
+                    switch span.node {
+                    case .tag where tags, .pageRef where !tags, .embed where !tags, .query: break
+                    default: continue
+                    }
+                    for match in regex.matches(in: content, range: span.range).reversed() {
+                        if rewritten == nil { rewritten = NSMutableString(string: content) }
+                        rewritten?.replaceCharacters(in: match.range, with: replacement)
+                    }
+                }
+                if let rewritten {
+                    blocks[i].content = rewritten as String
+                    changed = true
+                }
             }
-            if rewriteBlocks(&blocks[i].children, regex: regex, replacement: replacement,
-                             ignoringEmphasis: ignoringEmphasis) {
+            if rewriteBlocks(&blocks[i].children, regex: regex, replacement: replacement, tags: tags) {
                 changed = true
             }
         }
@@ -748,14 +838,19 @@ public final class GraphStore {
     }
 
     private func saveConflictCopy(of doc: PageDocument) throws {
-        try FileManager.default.createDirectory(at: conflictsDir, withIntermediateDirectories: true)
-        let stampStr = Self.conflictStamp(for: Date())
-        let fileName = PageName.fileName(for: doc.name)
-            .replacingOccurrences(of: ".md", with: "-\(stampStr).md")
+        let fm = FileManager.default
+        try fm.createDirectory(at: conflictsDir, withIntermediateDirectories: true)
+        // Only the extension goes. A page can have ".md" inside its name.
+        let stem = PageName.fileName(for: doc.name).dropLast(3) + "-" + Self.conflictStamp(for: Date())
+        // The stamp counts whole seconds. Another copy in the same second gets a number.
+        var url = conflictsDir.appendingPathComponent("\(stem).md")
+        var copy = 2
+        while fm.fileExists(atPath: url.path) {
+            url = conflictsDir.appendingPathComponent("\(stem)-\(copy).md")
+            copy += 1
+        }
         let text = PageSerializer.serialize(preamble: doc.preamble, blocks: doc.blocks)
-        try Data(text.utf8).write(
-            to: conflictsDir.appendingPathComponent(fileName), options: .atomic
-        )
+        try Data(text.utf8).write(to: url, options: .atomic)
     }
 
     // MARK: - Config

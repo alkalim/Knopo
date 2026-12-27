@@ -730,8 +730,23 @@ final class OutlineEditorController: NSObject {
     }
 
     @objc private func windowKeyChanged(_ notification: Notification) {
-        guard hasSelection, notification.object as? NSWindow === tableView.window else { return }
-        tableView.redrawBlockSelection()
+        guard notification.object as? NSWindow === tableView.window else { return }
+        if hasSelection { tableView.redrawBlockSelection() }
+        guard let id = focusedBlockID else { return }
+        guard notification.name == NSWindow.didBecomeKeyNotification else {
+            // Record the typing now. Another window may edit this block next,
+            // and its undo entries must come after this one. A slash-command
+            // panel only borrows the focus, and its insert belongs to the same typing.
+            if !suppressFocusLoss { flushEditSessionUndo() }
+            return
+        }
+        takeUndoOwnership()
+        // Another window can have edited the focused block while this one was in the background.
+        let stored = app.document(for: pageName).blocks.block(id: id)
+        let shown = rows.first { $0.block.id == id }?.block
+        if stored?.content != shown?.content || stored?.properties != shown?.properties {
+            refreshIfChanged()
+        }
     }
 
     private func setUpAutocomplete() {
@@ -1256,16 +1271,21 @@ final class OutlineEditorController: NSObject {
         return true
     }
 
+    /// Ends a typing session whose text no longer matches its block. Something
+    /// else changed the block, so the session's text must not be written back.
+    private func dropStaleEditSession(in doc: PageDocument) {
+        guard let state = editSession?.current, let block = doc.blocks.block(id: state.id) else { return }
+        var expected = block
+        expected.setEditableSource(state.text, numberingSnapshot: state.numberingSnapshot)
+        if expected.content != block.content || expected.properties != block.properties {
+            editSession = nil
+        }
+    }
+
     private func rebuildRows(reusingStaticRendersFrom oldRows: [Row]? = nil) {
         let doc = app.document(for: pageName)
         let visible = OutlineOps.visibleRows(in: doc.blocks, zoomRoot: zoom)
-        if let state = editSession?.current, let block = doc.blocks.block(id: state.id) {
-            var expected = block
-            expected.setEditableSource(state.text, numberingSnapshot: state.numberingSnapshot)
-            if expected.content != block.content || expected.properties != block.properties {
-                editSession = nil
-            }
-        }
+        dropStaleEditSession(in: doc)
         let source = SourceNumbering(app: app, canonicalPage: doc.name)
         let markers = source.markers
         let geometry = OutlineMarkerLayout.geometry(rows: visible, markers: markers, widths: source.widths)
@@ -2155,6 +2175,16 @@ final class OutlineEditorController: NSObject {
 
     private func attachEditor(to id: UUID, selection: NSRange?, startSession: Bool) {
         guard let index = rows.firstIndex(where: { $0.block.id == id }) else { return }
+        // Another view of this page can have edited the block since these rows
+        // were built. Start from the stored block, or typing here replaces that edit.
+        let doc = app.document(for: pageName)
+        guard let live = doc.blocks.block(id: id) else {
+            // Deleted in another view. An editor here would save nothing.
+            reloadAndFocus(nil, selection: nil)
+            return
+        }
+        rows[index].block = live
+        dropStaleEditSession(in: doc)
         let block = rows[index].block
         if editSession?.current.id != id {
             let state = OutlineEditorSnapshot(block: block, selection: selection ?? NSRange(location: 0, length: 0))
@@ -2166,9 +2196,7 @@ final class OutlineEditorController: NSObject {
         }
         focusedBlockID = id
         endOtherEditing()
-        // Undo/redo has to be able to close this typing run first (§13).
-        app.closePendingEdit = { [weak self] in self?.closeEditSessionForUndo() }
-        app.focusedOutline = self
+        takeUndoOwnership()
         // A hint only on the sole block of an otherwise-empty page (SPEC §5.4);
         // set on every attach, so a reused editor never carries a stale one.
         editor.emptyHint = rows.count == 1 ? BlockRenderer.emptyBlockHint : nil
@@ -2197,6 +2225,16 @@ final class OutlineEditorController: NSObject {
             guard let self, self.focusedBlockID == id else { return }
             self.editor.revealCaret()
         }
+    }
+
+    /// Undo/redo has to be able to close this typing run first (§13). A refresh
+    /// can reattach the editor of a background window. That must not take undo
+    /// from the editor in the key window.
+    private func takeUndoOwnership() {
+        if let owner = app.focusedOutline, owner !== self, owner.focusedBlockID != nil,
+           let window = owner.tableView.window, window.isKeyWindow, window !== tableView.window { return }
+        app.closePendingEdit = { [weak self] in self?.closeEditSessionForUndo() }
+        app.focusedOutline = self
     }
 
     /// Each window has one active block editor. If its outline was released, the editor's

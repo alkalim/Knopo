@@ -44,6 +44,7 @@ final class GraphManager: ObservableObject {
         if let existing = apps[key] { return existing }
         let app = AppState(store: try openStore(at: root), preferences: preferences)
         app.onSaveFailure = Self.reportSaveFailure
+        app.onConfigSaveFailure = Self.reportConfigSaveFailure
         apps[key] = app
         return app
     }
@@ -64,6 +65,19 @@ final class GraphManager: ObservableObject {
             lines.append(String(localized: "The changes stay in memory and Knopo keeps trying to save them.",
                                 comment: "Save error alert; what happens to the unsaved changes"))
             alert.informativeText = lines.joined(separator: "\n\n")
+            alert.addButton(withTitle: L("OK"))
+            alert.runModal()
+        }
+    }
+
+    /// Not modal from here: layout is saved while SwiftUI updates its views.
+    private static func reportConfigSaveFailure(error: Error) {
+        DispatchQueue.main.async {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = String(localized: "Favourites and layout could not be saved",
+                                       comment: "Alert title when the graph's config.json cannot be written")
+            alert.informativeText = error.localizedDescription
             alert.addButton(withTitle: L("OK"))
             alert.runModal()
         }

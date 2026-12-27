@@ -76,6 +76,27 @@ import Testing
         }
     }
 
+    @Test func blankLinesInsideABlockSurviveReload() {
+        for content in ["Walk\n\nthen rest", "Walk\n\n\nthen rest\n\nand eat"] {
+            let original = Block(content: content, children: [Block(content: "child")],
+                                 idPersisted: true, properties: [BlockProperty(key: "pace", value: "slow")])
+            let loaded = reload([original])
+            expectEqual(loaded.first?.content, content)
+            expectEqual(loaded.first?.id, original.id)
+            expectEqual(loaded.first?.properties, original.properties)
+            expectEqual(loaded.first?.children.map(\.content), ["child"])
+        }
+    }
+
+    @Test func onlyBlankLinesBetweenContentLinesOfABulletAreContent() {
+        // Between blocks, before a property, at the end and under a dash-less heading they are not.
+        let source = "# Trail\n\nopens in May\n- Walk\n  \n  then rest\n\n- Camp\n\n  pace:: slow\n\n"
+        let page = PageParser.parse(source)
+        expectEqual(page.blocks.map(\.content), ["# Trail\nopens in May", "Walk\n\nthen rest", "Camp"])
+        expectEqual(page.blocks.last?.properties, [BlockProperty(key: "pace", value: "slow")])
+        expectEqual(PageSerializer.serialize(page), source)
+    }
+
     @Test func repeatedIDKeepsOnlyTheFirstBlock() {
         let source = """
         - original

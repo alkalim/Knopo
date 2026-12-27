@@ -259,6 +259,12 @@ public enum InlineParser {
         tokenize(text).spans
     }
 
+    /// Page links, tags, embeds and queries with their source ranges, at any
+    /// emphasis depth. Code, URLs and plain text hold none.
+    public static func referenceSpans(_ text: String) -> [InlineSpan] {
+        tokenize(text).references
+    }
+
     /// Source styling keeps the markup inside macros, images and math visible.
     /// The same scanner returns flat ranges instead of building the node tree.
     static func sourceSyntax(_ line: String, offset: Int) -> [MarkdownSyntax.Span] {
@@ -271,6 +277,7 @@ public enum InlineParser {
         var syntax: [MarkdownSyntax.Span] = []
         var underscores: [UnderscoreRange] = []
         var images: [(range: NSRange, alt: String, src: String)] = []
+        var references: [InlineSpan] = []
     }
 
     private static func tokenize(
@@ -313,8 +320,10 @@ public enum InlineParser {
             flush()
             let node = node()
             result.spans.append(InlineSpan(node: node, range: range))
-            if case .image(let alt, let src, _) = node {
-                result.images.append((range, alt, src))
+            switch node {
+            case .image(let alt, let src, _): result.images.append((range, alt, src))
+            case .pageRef, .tag, .embed, .query: result.references.append(InlineSpan(node: node, range: range))
+            default: break
             }
         }
 
@@ -323,6 +332,7 @@ public enum InlineParser {
             result.syntax += inner.syntax
             result.underscores += inner.underscores
             result.images += inner.images
+            result.references += inner.references
             return inner.spans.map(\.node)
         }
 

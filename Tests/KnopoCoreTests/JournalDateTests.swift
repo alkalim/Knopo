@@ -15,6 +15,20 @@ import Testing
         expectNil(JournalDate(pageName: "not_a_date"))
     }
 
+    @Test func dayOfAnInstantIsGregorianInTheGivenTimeZone() throws {
+        // 2025-03-09 23:30 UTC.
+        let instant = Date(timeIntervalSince1970: 1_741_563_000)
+        expectEqual(JournalDate(date: instant, timeZone: try #require(TimeZone(identifier: "UTC"))).pageName,
+                    "2025-03-09")
+        expectEqual(JournalDate(date: instant, timeZone: try #require(TimeZone(identifier: "Asia/Bangkok"))).pageName,
+                    "2025-03-10")
+        // The system calendar may be Buddhist, Islamic or Persian. Today's name must not be.
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = .current
+        let now = Date()
+        expectEqual(JournalDate(date: now).year, gregorian.component(.year, from: now))
+    }
+
     @Test func friendlyFormNeedsARealMonthName() {
         expectEqual(JournalDate(pageName: "Dec 12th, 2025")?.pageName, "2025-12-12")
         expectEqual(JournalDate(pageName: "december 12 2025")?.pageName, "2025-12-12")

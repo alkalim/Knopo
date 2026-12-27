@@ -68,7 +68,7 @@ extension GraphStore {
         if source.fileExists { merged.blocks += source.blocks }
         _ = rewriteBlocks(&merged.blocks, regex: regex, replacement: replacement)
         var changes = [(before: target, after: merged)]
-        for key in try cache.pagesReferencing(pageKey: source.nameKey)
+        for key in try renameCandidates(cache.pagesReferencing(pageKey: source.nameKey))
             where key != source.nameKey && key != target.nameKey {
             guard let display = try cache.page(key: key)?.displayName else { continue }
             let original = try mergeInput(named: display)
@@ -135,19 +135,7 @@ extension GraphStore {
                 try FileManager.default.trashItem(at: sourceURL, resultingItemURL: nil)
                 unloadPage(source.nameKey)
             }
-            for original in originalsToRestore {
-                // A failed atomic write can leave a read-only original intact.
-                // Restore its index and loaded state without writing it again.
-                let url = fileURL(forPageNamed: original.name)
-                if let bytes = try? Data(contentsOf: url), original.matchesFile(bytes) {
-                    updatePage(original)
-                    pagePersistence.forget(pageKey: original.nameKey)
-                    try cache.indexPage(original, stamp: Self.stamp(of: url))
-                    if let snapshot = pageSaveSnapshot(named: original.name) { finishPageSave(snapshot) }
-                } else {
-                    try writeMergeDocument(original)
-                }
-            }
+            for original in originalsToRestore { try restorePage(original) }
             if !undo && source.fileExists {
                 try cache.indexPage(source, stamp: Self.stamp(of: sourceURL))
             }
@@ -190,6 +178,21 @@ extension GraphStore {
             if adjusted.matchesFile(bytes) { return adjusted }
         }
         throw GraphError.pageChanged(expected.name)
+    }
+
+    /// Puts a page back after a failed change that spans several pages.
+    func restorePage(_ original: PageDocument) throws {
+        // A failed atomic write can leave a read-only original intact.
+        // Restore its index and loaded state without writing it again.
+        let url = fileURL(forPageNamed: original.name)
+        if let bytes = try? Data(contentsOf: url), original.matchesFile(bytes) {
+            updatePage(original)
+            pagePersistence.forget(pageKey: original.nameKey)
+            try cache.indexPage(original, stamp: Self.stamp(of: url))
+            if let snapshot = pageSaveSnapshot(named: original.name) { finishPageSave(snapshot) }
+        } else {
+            try writeMergeDocument(original)
+        }
     }
 
     private func writeMergeDocument(_ doc: PageDocument) throws {

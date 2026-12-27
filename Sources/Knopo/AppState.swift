@@ -36,6 +36,9 @@ final class AppState: ObservableObject {
     private var failedSaveKeys: Set<String> = []
     /// Called with the names of pages that could not be written.
     var onSaveFailure: ((_ pages: [String], _ error: Error) -> Void)?
+    /// Called when favourites or layout could not be written to `config.json`.
+    var onConfigSaveFailure: ((Error) -> Void)?
+    private var configSaveFailed = false
 
     // Memoized journal-home day list (see `journalDays()`): rebuilt only when
     // the day *set* changes, not on every content edit.
@@ -632,13 +635,25 @@ final class AppState: ObservableObject {
         dataVersion += 1
     }
 
+    /// Changes `config.json` and reports a failed write. Layout is written on
+    /// many small UI changes, so it reports once until a write works again.
+    private func updateConfig(reportEveryFailure: Bool = false, _ transform: (inout GraphConfig) -> Void) {
+        do {
+            try store.updateConfig(transform)
+            configSaveFailed = false
+        } catch {
+            if reportEveryFailure || !configSaveFailed { onConfigSaveFailure?(error) }
+            configSaveFailed = true
+        }
+    }
+
     func toggleFavourite(_ name: String) {
-        try? store.updateConfig { $0.toggleFavourite(name) }
+        updateConfig(reportEveryFailure: true) { $0.toggleFavourite(name) }
         dataVersion += 1
     }
 
     func toggleFavouriteTag(_ tag: String) {
-        try? store.updateConfig { $0.toggleFavouriteTag(tag) }
+        updateConfig(reportEveryFailure: true) { $0.toggleFavouriteTag(tag) }
         dataVersion += 1
     }
 
@@ -720,19 +735,17 @@ final class AppState: ObservableObject {
             collapsed.insert(encoded)
         }
         allPagesCollapsedSections = collapsed
-        try? store.updateConfig {
-            $0.allPagesCollapsedSections = collapsed.sorted()
-        }
+        updateConfig { $0.allPagesCollapsedSections = collapsed.sorted() }
     }
 
     /// Encoded open panes, persisted per graph. No `dataVersion` bump — this is
     /// pure layout, not graph data, so it shouldn't trigger view rebuilds.
     func persistRightPanes(_ encoded: [String]) {
-        try? store.updateConfig { $0.rightPanes = encoded }
+        updateConfig { $0.rightPanes = encoded }
     }
 
     func persistRightPaneFraction(_ fraction: CGFloat?) {
-        try? store.updateConfig { $0.rightPaneFraction = fraction.map(Double.init) }
+        updateConfig { $0.rightPaneFraction = fraction.map(Double.init) }
     }
 
     // MARK: - Derived lists (sidebar)
