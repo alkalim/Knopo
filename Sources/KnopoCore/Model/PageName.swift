@@ -11,7 +11,18 @@ public enum PageName {
     /// an imported underscore-named journal file.
     public static func key(_ name: String) -> String {
         if let date = JournalDate(pageName: name) { return date.pageName }
-        return name.lowercased()
+        return composed(name.lowercased())
+    }
+
+    /// One spelling for letters that Unicode writes two ways: "é" as one code
+    /// point, or as "e" plus an accent. Swift compares the two as equal. SQLite
+    /// compares bytes, and macOS writes file names in the second form.
+    public static func composed(_ text: String) -> String {
+        text.utf8.allSatisfy { $0 < 0x80 } ? text : text.precomposedStringWithCanonicalMapping
+    }
+
+    static func isComposed(_ text: String) -> Bool {
+        text.utf8.elementsEqual(composed(text).utf8)
     }
 
     public static func isValid(_ name: String) -> Bool {
@@ -56,6 +67,6 @@ public enum PageName {
     public static func name(fromFileName fileName: String) -> String? {
         guard fileName.lowercased().hasSuffix(".md") else { return nil }
         let stem = String(fileName.dropLast(3))
-        return stem.removingPercentEncoding ?? stem
+        return composed(stem.removingPercentEncoding ?? stem)
     }
 }

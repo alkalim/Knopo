@@ -15,4 +15,11 @@ import Testing
         expectEqual(PageName.name(fromFileName: "Plain.md"), "Plain")
         expectNil(PageName.name(fromFileName: "not-a-page.txt"))
     }
+
+    @Test func keyAndFileNameDoNotDependOnHowAnAccentIsWritten() {
+        let composed = "Jalape\u{F1}o", decomposed = "Jalapen\u{303}o"
+        expectEqual(Array(PageName.key(decomposed).utf8), Array("jalape\u{F1}o".utf8))
+        expectEqual(Array(PageName.key(composed).utf8), Array("jalape\u{F1}o".utf8))
+        expectEqual(PageName.name(fromFileName: decomposed + ".md").map { Array($0.utf8) }, Array(composed.utf8))
+    }
 }

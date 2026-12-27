@@ -168,7 +168,8 @@ public final class CacheDB: @unchecked Sendable {
     /// v10: index references and tags inside underscore emphasis.
     /// v11: a friendly date needs a real month name, so "Marble 3 2024" is a page.
     /// v12: a blank line between two content lines of a bullet is part of the block.
-    public static let indexVersion: Int = 12
+    /// v13: page keys are composed (NFC), whatever spelling the file name or link has.
+    public static let indexVersion: Int = 13
 
     /// True when SQLite reports the file itself as corrupt or not a database.
     /// A busy database or a full disk is not damage.

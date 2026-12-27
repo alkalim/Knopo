@@ -291,11 +291,8 @@ import KnopoCore
         app.recordVisit(toPageNamed: cafe)
         app.recordVisit(toPageNamed: "Cabin")
         app.recordVisit(toPageNamed: decomposedCafe)
-        // SQLite keeps both spellings, but Swift considers their keys equal.
-        let recentKeys = try store.cache.recentPageKeys()
-        try #require(recentKeys.count == 3)
-        #expect(recentKeys[0] == recentKeys[2])
-        #expect(!recentKeys[0].utf8.elementsEqual(recentKeys[2].utf8))
+        // Both spellings are one key, so the last visit moves the page to the top.
+        #expect(try store.cache.recentPageKeys() == [PageName.key(cafe), "cabin"])
 
         #expect(Array(app.pageNames(matching: "").prefix(2)) == [cafe, "Cabin"])
         #expect(app.pageNames(matching: "Ca") == [cafe, "Cabin"])

@@ -197,7 +197,7 @@ public final class GraphStore {
         // Earlier versions changed page identity and need a full rebuild.
         let previousVersion = cache.indexVersion
         let staleIndex = previousVersion != CacheDB.indexVersion
-        let repairParsing = (6...11).contains(previousVersion) && CacheDB.indexVersion == 12
+        let repairParsing = (6...12).contains(previousVersion) && CacheDB.indexVersion == 13
         let onDisk = try synchronizeIndexFiles(at: root, cache: cache,
             force: staleIndex && !repairParsing, parsingVersion: repairParsing ? previousVersion : nil)
         if staleIndex { try cache.setIndexVersion(CacheDB.indexVersion) }
@@ -238,20 +238,29 @@ public final class GraphStore {
     ) throws -> Set<String> {
         let files = resolvedFiles(at: root)
         let onDisk = Set(files.map(\.key))
-        let known = try cache.fileStamps()
         // Free persisted block IDs under obsolete page keys before inserting
         // their current pages. Forced rebuilds also repair orphaned rows.
-        for listing in try cache.allPages() where !onDisk.contains(listing.nameKey) {
+        // A key from index version 12 or older can be decomposed. Swift finds it
+        // in `onDisk`, SQLite keeps it as a second page, so it goes as well.
+        // Recents move to the composed key first, or they would go with the page.
+        for key in try cache.recentPageKeys() where !PageName.isComposed(key) {
+            try cache.renameInRecents(oldKey: key, newKey: PageName.composed(key))
+        }
+        for listing in try cache.allPages()
+        where !onDisk.contains(listing.nameKey) || !PageName.isComposed(listing.nameKey) {
             try cache.removePage(key: listing.nameKey)
         }
         if force { try cache.removeOrphanedRows() }
+        let known = try cache.fileStamps()
         for (url, name, key, isJournal) in files {
             guard let stamp = Self.stamp(of: url) else { continue }
             var text: String?
             if !force, known[key] == stamp {
                 guard let parsingVersion else { continue }
                 text = try? String(contentsOf: url, encoding: .utf8)
-                guard let text, needsReindex(text, from: parsingVersion) else { continue }
+                // Version 12 could index one file under two keys. Read it again under the composed one.
+                let hadTwoKeys = !PageName.isComposed(url.lastPathComponent)
+                guard let text, hadTwoKeys || needsReindex(text, from: parsingVersion) else { continue }
             }
             guard var doc = try? Self.read(url: url, name: name, isJournal: isJournal, text: text) else {
                 // Listed as a page with no blocks, so it can be found and opened.
@@ -268,6 +277,9 @@ public final class GraphStore {
     }
 
     private static func needsReindex(_ source: String, from version: Int) -> Bool {
+        // Version 12 kept a decomposed link or alias under its own key.
+        if !PageName.isComposed(source) { return true }
+        guard version < 12 else { return false }
         // Version 11 dropped a blank line inside a block. Reindex files with a
         // blank line before a line that is not a bullet, which is where one can sit.
         // Matched as NSString. A Swift string reads CRLF as one character, and a

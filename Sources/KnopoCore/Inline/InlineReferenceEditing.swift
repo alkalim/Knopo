@@ -135,8 +135,12 @@ public enum InlineReferenceEditing {
     }
 
     /// Renames also cover literal spellings inside queries and embeds.
+    /// A name can be written composed or decomposed and is the same page
+    /// (`PageName.key`). The regex compares code points, so it gets both.
     static func pagePattern(_ name: String) throws -> NSRegularExpression {
-        let pattern = #"(?<!#)\[\[\s*\#(NSRegularExpression.escapedPattern(for: name))\s*\]\]"#
+        let spellings = [name.precomposedStringWithCanonicalMapping, name.decomposedStringWithCanonicalMapping]
+            .map(NSRegularExpression.escapedPattern(for:)).joined(separator: "|")
+        let pattern = #"(?<!#)\[\[\s*(?:\#(spellings))\s*\]\]"#
         return try NSRegularExpression(pattern: pattern, options: .caseInsensitive)
     }
 

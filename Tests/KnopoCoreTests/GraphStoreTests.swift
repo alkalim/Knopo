@@ -306,6 +306,77 @@ import GRDB
         expectEqual(reopened.cache.indexVersion, CacheDB.indexVersion)
     }
 
+    // "ñ" as one code point, and as "n" plus a tilde. macOS writes file names the second way.
+    private static let composedName = "Jalape\u{F1}o"
+    private static let decomposedName = "Jalapen\u{303}o"
+
+    @Test func accentedPageNameIsOnePageHoweverItIsSpelled() throws {
+        let composed = Self.composedName
+        let store = try makeGraph([
+            composed: "- goes in [[Salsa]]\n",
+            "Tacos": "- add [[\(composed)]]\n- more [[\(Self.decomposedName)]]\n",
+        ])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        let key = Array(PageName.key(composed).utf8)
+        func check(_ store: GraphStore) throws {
+            let listed = try store.cache.allPages().filter { $0.displayName == composed }
+            expectEqual(listed.map { Array($0.nameKey.utf8) }, [key])
+            expectEqual(listed.map { Array($0.displayName.utf8) }, [Array(composed.utf8)])
+            expectEqual(try store.cache.backlinks(of: PageName.key(composed)).count, 2)
+            expectEqual(try store.cache.backlinks(of: "salsa").count, 1)
+            expectEqual(try store.cache.stubPageNames(), ["Salsa"])
+        }
+        try check(store)
+        try store.indexMaintenance.rebuild()
+        try check(store)
+        try Data("- goes in [[Salsa]]\n- hot\n".utf8).write(to: store.fileURL(forPageNamed: composed))
+        try check(GraphStore(root: store.root))
+    }
+
+    @Test func renameRewritesALinkSpelledDecomposed() throws {
+        let store = try makeGraph([Self.composedName: "- hot\n", "Tacos": "- add [[\(Self.decomposedName)]]\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        try store.renamePage(from: Self.composedName, to: "Chili")
+        expectEqual(store.page(named: "Tacos").blocks.map(\.content), ["add [[Chili]]"])
+    }
+
+    @Test func decomposedKeysOfAnOlderIndexAreRepaired() throws {
+        let composed = Self.composedName
+        let id = UUID()
+        let store = try makeGraph([
+            composed: "- goes in [[Salsa]]\n  id:: \(id.uuidString.lowercased())\n",
+            "Tacos": "- add [[\(Self.decomposedName)]]\n",
+            "Rice": "- plain\n",
+        ])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        let key = PageName.key(composed)
+        let oldKey = key.decomposedStringWithCanonicalMapping
+        try store.cache.recordVisit(pageKey: key)
+        // What version 12 stored: the page under its file name, the link as typed.
+        let db = try DatabaseQueue(path: store.dotDir.appendingPathComponent("cache.db").path)
+        try db.write { db in
+            for (table, column) in [("pages", "name_key"), ("blocks", "page_key"), ("page_refs", "page_key"),
+                                    ("page_refs", "target_key"), ("recents", "page_key")] {
+                try db.execute(sql: "UPDATE \(table) SET \(column) = ? WHERE \(column) = ?", arguments: [oldKey, key])
+            }
+        }
+        // A save from the app then added the same page under the composed key.
+        store.updatePage(store.page(named: composed))
+        try store.savePage(named: composed)
+        expectEqual(try store.cache.backlinks(of: "salsa").count, 2)
+        try store.cache.setIndexVersion(12)
+
+        let reopened = try GraphStore(root: store.root)
+        let listed = try reopened.cache.allPages().filter { $0.displayName == composed }
+        expectEqual(listed.map { Array($0.nameKey.utf8) }, [Array(key.utf8)])
+        expectEqual(try reopened.cache.backlinks(of: "salsa").count, 1)
+        expectEqual(try reopened.cache.backlinks(of: key).count, 1)
+        expectEqual(try reopened.cache.locateBlock(id).map { Array($0.pageKey.utf8) }, Array(key.utf8))
+        expectEqual(try reopened.cache.recentPageKeys().map { Array($0.utf8) }, [Array(key.utf8)])
+        expectEqual(reopened.cache.indexStats.full, 2)
+        expectEqual(reopened.cache.indexVersion, CacheDB.indexVersion)
+    }
+
     @Test func fileNamedByAnotherToolIsLoadedAndSavedInPlace() throws {
         let store = try makeGraph(["Menu": "- soup\n"])
         defer { try? FileManager.default.removeItem(at: store.root) }
