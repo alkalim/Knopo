@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import GRDB
 @testable import KnopoCore
 
 /// Indexing internals that are easy to get subtly wrong: the per-block ref cache
@@ -213,5 +214,86 @@ import Foundation
         // …and the text really did change.
         expectEqual(try cache.searchBlocks("two", limit: 5).count, 1)
         expectTrue(try cache.searchBlocks("one", limit: 5).isEmpty)
+    }
+
+    // MARK: - Search rows
+
+    private func cacheOnDisk() throws -> (cache: CacheDB, url: URL, db: DatabaseQueue) {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("knopo-fts-\(UUID().uuidString)/cache.db")
+        let cache = try CacheDB(url: url)
+        return (cache, url, try DatabaseQueue(path: url.path))
+    }
+
+    private func searchRowCount(_ db: DatabaseQueue) throws -> Int {
+        try db.read { try Int.fetchOne($0, sql: "SELECT count(*) FROM blocks_fts") ?? 0 }
+    }
+
+    /// The search table cannot be indexed by page. Removing a page must reach its
+    /// rows by rowid, or every save and removal reads the search rows of the whole graph.
+    @Test func removingAPageDoesNotScanTheSearchTable() throws {
+        let (_, url, db) = try cacheOnDisk()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let plan = try db.read { db in
+            try Row.fetchAll(db, sql: "EXPLAIN QUERY PLAN " + CacheDB.deletePageSearchRows, arguments: ["x"])
+                .map { $0["detail"] as String }
+        }
+        // "INDEX 0:" with nothing after it is a full scan. A rowid lookup reads "INDEX 0:=".
+        expectEqual(plan.filter { $0.contains("blocks_fts") }, ["SCAN blocks_fts VIRTUAL TABLE INDEX 0:="])
+        expectEqual(plan.filter { $0.contains(" blocks ") }, ["SEARCH blocks USING INDEX blocks_page (page_key=?)"])
+    }
+
+    @Test func searchRowsFollowEditsRebuildsAndRemoval() throws {
+        let (cache, url, db) = try cacheOnDisk()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let shared = UUID()
+        var harbor = page("Harbor", blocks: [block("boats at anchor", id: shared), block("nets drying")])
+        try cache.indexPage(harbor, stamp: nil)
+        // The same persisted id in a second page gets a new id in the index.
+        try cache.indexPage(page("Market", blocks: [block("fish stalls", id: shared)]), stamp: nil)
+
+        harbor.blocks[0].content = "boats at sea"
+        try cache.indexPage(harbor, stamp: nil)
+        expectTrue(try cache.searchBlocks("anchor").isEmpty)
+        expectEqual(try cache.searchBlocks("sea").map(\.content), ["boats at sea"])
+
+        harbor.blocks.append(block("gulls overhead"))
+        try cache.indexPage(harbor, stamp: nil)
+        harbor.blocks[0].content = "boats ashore"
+        try cache.indexPage(harbor, stamp: nil)
+        try cache.indexPage(harbor, stamp: nil, force: true)
+        expectEqual(try cache.searchBlocks("nets").count, 1)
+        expectEqual(try cache.searchBlocks("ashore").count, 1)
+        expectTrue(try cache.searchBlocks("sea").isEmpty)
+        expectEqual(try searchRowCount(db), 4)
+
+        try cache.removePage(key: "harbor")
+        expectTrue(try cache.searchBlocks("boats").isEmpty)
+        expectEqual(try cache.searchBlocks("fish").map(\.content), ["fish stalls"])
+        expectEqual(try searchRowCount(db), 1)
+    }
+
+    /// An index from before the mapping gets it on open, and loses search rows no block owns.
+    @Test func olderIndexGetsItsSearchRowsMapped() throws {
+        let (cache, url, db) = try cacheOnDisk()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        var harbor = page("Harbor", blocks: [block("boats at anchor"), block("nets drying")])
+        try cache.indexPage(harbor, stamp: nil)
+        try cache.indexPage(page("Market", blocks: [block("fish stalls")]), stamp: nil)
+        // An edit gives the block a new search row, so block and search rowids differ.
+        harbor.blocks[0].content = "boats at sea"
+        try cache.indexPage(harbor, stamp: nil)
+        try db.write { db in
+            try db.execute(sql: "ALTER TABLE blocks DROP COLUMN fts_rowid")
+            try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'v10-block-fts-rowid'")
+            try db.execute(sql: "INSERT INTO blocks_fts (content, block_id, page_key) VALUES ('stray boats', 'gone', 'harbor')")
+        }
+
+        let reopened = try CacheDB(url: url)
+        expectEqual(try searchRowCount(db), 3)
+        try reopened.removePage(key: "harbor")
+        expectTrue(try reopened.searchBlocks("boats").isEmpty)
+        expectEqual(try reopened.searchBlocks("fish").map(\.content), ["fish stalls"])
+        expectEqual(try searchRowCount(db), 1)
     }
 }

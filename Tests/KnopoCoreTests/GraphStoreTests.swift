@@ -377,6 +377,22 @@ import GRDB
         expectEqual(reopened.cache.indexVersion, CacheDB.indexVersion)
     }
 
+    @Test func blocksIndexedByAnOlderVersionGetTheirSearchRowsBack() throws {
+        let store = try makeGraph(["Harbor": "- boats at anchor\n"])
+        defer { try? FileManager.default.removeItem(at: store.root) }
+        // An older app version rebuilt the index in between. It records no search row.
+        let db = try DatabaseQueue(path: store.dotDir.appendingPathComponent("cache.db").path)
+        try db.write { try $0.execute(sql: "UPDATE blocks SET fts_rowid = NULL") }
+        try store.cache.setIndexVersion(11)
+
+        let reopened = try GraphStore(root: store.root)
+        var doc = reopened.page(named: "Harbor")
+        doc.blocks.append(Block(content: "nets drying"))
+        reopened.updatePage(doc)
+        try reopened.savePage(named: "Harbor")
+        expectEqual(try reopened.cache.searchBlocks("boats").count, 1)
+    }
+
     @Test func fileNamedByAnotherToolIsLoadedAndSavedInPlace() throws {
         let store = try makeGraph(["Menu": "- soup\n"])
         defer { try? FileManager.default.removeItem(at: store.root) }

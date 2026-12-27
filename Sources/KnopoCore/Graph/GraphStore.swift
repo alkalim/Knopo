@@ -198,6 +198,7 @@ public final class GraphStore {
         let previousVersion = cache.indexVersion
         let staleIndex = previousVersion != CacheDB.indexVersion
         let repairParsing = (6...12).contains(previousVersion) && CacheDB.indexVersion == 13
+        if staleIndex { try cache.repairSearchRows() }
         let onDisk = try synchronizeIndexFiles(at: root, cache: cache,
             force: staleIndex && !repairParsing, parsingVersion: repairParsing ? previousVersion : nil)
         if staleIndex { try cache.setIndexVersion(CacheDB.indexVersion) }

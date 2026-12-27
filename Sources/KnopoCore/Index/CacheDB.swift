@@ -395,7 +395,36 @@ public final class CacheDB: @unchecked Sendable {
                                arguments: [block["id"] as String])
             }
         }
+        // FTS cannot index `page_key`, so finding a page's search rows by page
+        // read the whole table. Each block now records its search row.
+        migrator.registerMigration("v10-block-fts-rowid") { db in
+            try db.execute(sql: "ALTER TABLE blocks ADD COLUMN fts_rowid INTEGER")
+            try Self.mapSearchRows(db)
+        }
         try migrator.migrate(dbQueue)
+    }
+
+    /// An older app version that opened this index in between wrote blocks
+    /// without their search row. Called when the index version has changed.
+    func repairSearchRows() throws {
+        try dbQueue.write { try Self.mapSearchRows($0) }
+    }
+
+    /// Records the search row of every block that has one, in one pass over the search table.
+    static func mapSearchRows(_ db: Database) throws {
+        try db.execute(sql: """
+            UPDATE blocks SET fts_rowid = f.rowid
+            FROM (SELECT rowid, block_id FROM blocks_fts) AS f WHERE blocks.id = f.block_id
+            """)
+        try deleteUnmappedSearchRows(db)
+    }
+
+    /// A search row that no block points to can no longer be found by its page.
+    private static func deleteUnmappedSearchRows(_ db: Database) throws {
+        try db.execute(sql: """
+            DELETE FROM blocks_fts
+            WHERE rowid NOT IN (SELECT fts_rowid FROM blocks WHERE fts_rowid IS NOT NULL)
+            """)
     }
 
     private static func storedAliases(_ db: Database) throws -> [(pageKey: String, name: String)] {
@@ -577,17 +606,17 @@ public final class CacheDB: @unchecked Sendable {
 
         var updated = skeleton
         let updateBlock = try db.cachedStatement(
-            sql: "UPDATE blocks SET content = ?, todo = ?, collapsed = ? WHERE id = ?")
+            sql: "UPDATE blocks SET content = ?, todo = ?, collapsed = ?, fts_rowid = ? WHERE id = ?")
         let deleteFTS = try db.cachedStatement(sql: "DELETE FROM blocks_fts WHERE rowid = ?")
         let statements = try FacetStatements(db)
 
         for (index, flat) in plan.enumerated()
         where flat.digest != skeleton.entries[index].digest {
             let bid = flat.id.uuidString.lowercased()
-            try updateBlock.execute(arguments: [flat.content, flat.todo, flat.collapsed, bid])
             try deleteFTS.execute(arguments: [skeleton.entries[index].ftsRowID])
             try statements.insertFTS.execute(arguments: [flat.content, bid, key])
             let ftsRowID = db.lastInsertedRowID
+            try updateBlock.execute(arguments: [flat.content, flat.todo, flat.collapsed, ftsRowID, bid])
             let refs = cachedRefs(for: flat.id, content: flat.content)
             let facets = Self.facetDigest(refs: refs, properties: flat.properties)
             if facets != skeleton.entries[index].facetDigest {
@@ -724,6 +753,7 @@ public final class CacheDB: @unchecked Sendable {
             sql: "INSERT OR IGNORE INTO blocks \(blockColumns) \(blockValues)")
         let insertBlockPlain = try db.cachedStatement(
             sql: "INSERT INTO blocks \(blockColumns) \(blockValues)")
+        let setSearchRow = try db.cachedStatement(sql: "UPDATE blocks SET fts_rowid = ? WHERE rowid = ?")
         let statements = try FacetStatements(db)
 
         var entries: [SkeletonEntry] = []
@@ -757,13 +787,16 @@ public final class CacheDB: @unchecked Sendable {
                 reminted = true
                 try insertBlock(orIgnore: false)
             }
+            let blockRowID = db.lastInsertedRowID
             try statements.insertFTS.execute(arguments: [flat.content, bid, key])
+            let ftsRowID = db.lastInsertedRowID
+            try setSearchRow.execute(arguments: [ftsRowID, blockRowID])
             let refs = cachedRefs(for: flat.id, content: flat.content)
             entries.append(SkeletonEntry(
                 id: flat.id, parent: flat.parent, depth: flat.depth,
                 digest: flat.digest,
                 facetDigest: Self.facetDigest(refs: refs, properties: flat.properties),
-                ftsRowID: db.lastInsertedRowID, numbered: Block(properties: flat.properties).isNumbered))
+                ftsRowID: ftsRowID, numbered: Block(properties: flat.properties).isNumbered))
             try statements.insertFacets(
                 refs: refs, properties: flat.properties, blockID: bid, pageKey: key)
         }
@@ -808,10 +841,15 @@ public final class CacheDB: @unchecked Sendable {
         invalidateNumbering(key)
     }
 
+    /// By rowid, so the cost follows the page and not the size of the graph.
+    static let deletePageSearchRows =
+        "DELETE FROM blocks_fts WHERE rowid IN (SELECT fts_rowid FROM blocks WHERE page_key = ?)"
+
     private static func deletePageRows(_ db: Database, key: String) throws {
         try db.execute(sql: "DELETE FROM pages WHERE name_key = ?", arguments: [key])
+        // Search rows go first. They are found through the blocks.
+        try db.execute(sql: deletePageSearchRows, arguments: [key])
         try db.execute(sql: "DELETE FROM blocks WHERE page_key = ?", arguments: [key])
-        try db.execute(sql: "DELETE FROM blocks_fts WHERE page_key = ?", arguments: [key])
         try db.execute(sql: "DELETE FROM page_refs WHERE page_key = ?", arguments: [key])
         try db.execute(sql: "DELETE FROM block_refs WHERE page_key = ?", arguments: [key])
         try db.execute(sql: "DELETE FROM tags WHERE page_key = ?", arguments: [key])
@@ -870,9 +908,10 @@ public final class CacheDB: @unchecked Sendable {
     /// A forced rebuild must also remove rows whose owning page is missing.
     func removeOrphanedRows() throws {
         try dbQueue.write { db in
-            for table in ["blocks", "blocks_fts", "page_refs", "block_refs", "tags", "props", "page_props", "page_tags", "page_aliases"] {
+            for table in ["blocks", "page_refs", "block_refs", "tags", "props", "page_props", "page_tags", "page_aliases"] {
                 try db.execute(sql: "DELETE FROM \(table) WHERE page_key NOT IN (SELECT name_key FROM pages)")
             }
+            try Self.deleteUnmappedSearchRows(db)
         }
     }
 
