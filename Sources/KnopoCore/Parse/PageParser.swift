@@ -177,8 +177,8 @@ public enum PageParser {
         var properties: [BlockProperty] = []
         /// Blank lines since the last content line. The next content line takes
         /// them in. A property line, the next block or the end of the file drops them.
-        private var pendingBlanks = 0
-        private var lastLineWasContent = false
+        var pendingBlanks = 0
+        var lastLineWasContent = false
 
         mutating func appendRaw(_ line: Substring) { rawText += line }
 
