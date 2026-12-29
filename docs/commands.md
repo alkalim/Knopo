@@ -71,7 +71,7 @@ These commands apply while the text caret is inside a block.
 | `Tab` | Indent the block under the sibling above. Inside a fenced code block, insert a tab. |
 | `⇧Tab` | Outdent the block. Inside a fenced code block, remove one leading tab or up to two spaces from the line. |
 | `⌥↑` / `⌥↓` | Move the block and its subtree among its siblings. |
-| `⌘Enter` | Add `TODO` to a plain block, complete an open task, or reopen a `DONE` or `CANCELLED` task. |
+| `⌘Enter` | Add `TODO` to a plain block, complete an open task, or reopen a completed or cancelled task. Markdown tasks toggle between `[ ]` and `[x]`. |
 | `⌘B` | Wrap the selection in `**` for bold, or insert an empty bold pair. |
 | `⌘I` | Wrap the selection in `*` for italics, or insert an empty italic pair. |
 | `Esc` | Leave text editing and select the block. |
@@ -82,19 +82,19 @@ These commands apply while the text caret is inside a block.
 | `⌘C` with no text selected | Copy the current block and its subtree as indented Markdown. |
 
 Standard macOS text commands such as `⌘X`, `⌘C`, `⌘V`, and `⌘A` work on a text
-selection. Pasting Markdown list structure creates a corresponding block tree;
-plain multiline text creates one block per line. Multiline paste stays inside a
-quote, fenced-code, or table block, and pasting table-shaped text keeps it in
-one block.
+selection. Pasting a numbered list or a list with `-`, `*`, or `+` bullets
+preserves its nesting. Plain multiline text creates one block per line.
+Multiline paste stays inside a quote, fenced-code, or table block. Pasting
+table-shaped text keeps it in one block.
 
 Type `1. ` in an empty ordinary block to start a numbered list. New siblings
 continue the numbering. `Enter` on an empty numbered item with no children
 outdents it if its parent is numbered and the move stays within the current zoom;
 otherwise it removes numbering. See [Numbered lists](features.md#numbered-lists).
 
-Typing any of these opening markers over selected text wraps it and keeps the
-inner text selected: `[`, backtick, `*`, `~`, `=`, or `$`. Press the marker a
-second time to double it. For example, `*` twice produces bold markers.
+Type `[`, a backtick, `*`, `_`, `~`, `=`, or `$` to wrap selected text and keep
+it selected. Press the marker a second time to double it. For example, `*`
+twice produces bold markers.
 
 ## Selecting whole blocks
 
@@ -169,8 +169,8 @@ Rebuilding the index lives in Graph Settings.
 | Drag a bullet or number between rows | Move the block or current block selection before the row below the gap. |
 | Drag a bullet or number onto a row | Make the dragged block or selection that row's first child. |
 | Right-click a bullet or number | Toggle Numbered List, copy a block reference, copy subtree Markdown, choose a background color, or delete. |
-| Right-click a `TODO` block’s bullet or number | Choose **Cancel Task** to mark it `CANCELLED`. |
-| Click a page reference, block reference, embed row, query result, or tag result | Navigate to its source. |
+| Right-click an open task’s bullet or number | Choose **Cancel Task** to mark it `CANCELLED`. |
+| Click a page reference, block reference, unlinked mention, embed row, query result, or tag result | Navigate to its source. |
 | Double-click a linked-reference block | Edit that backlink in place. Click its bullet or number to navigate to the source block. |
 | `⌘`-click or `⇧`-click navigable content | Open it in the right sidebar. |
 | Drag image files from Finder | Import the images and insert blocks at the drop location. |

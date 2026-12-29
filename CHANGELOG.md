@@ -2,6 +2,37 @@
 
 Notable changes per release, newest first.
 
+## v0.11.0 (2026-12-29)
+
+Markdown checkboxes, table cell wrapping, better Unlinked References, and usability improvements.
+
+**New**
+
+- Blocks starting with `[ ]` or `[x]` are now tasks. Clicking the checkbox or pressing `⌘Enter` toggles the task. `{{query TODO}}` finds open tasks and `{{query DONE}}` finds completed ones.
+- Underscores mark `_italics_` and `__bold__` but stay literal inside words.
+- Unlinked References groups mentions by source page and shows each block’s breadcrumbs. Clicking a mention opens the source block. `⌘`-clicking opens it in the right sidebar.
+
+**Improved**
+
+- Pasted lists with `*` or `+` bullets keep their nesting.
+- Table cells wrap long text.
+- Tables appear as grids in Linked References, Unlinked References, tag results and embeds.
+- Page properties use two columns in wide panes and one in narrow panes.
+- Deleting a page from All Pages requires confirmation.
+- If a save fails, Knopo keeps your edits in memory and retries. Before quitting, it lists any unsaved pages and asks whether to quit anyway.
+- `Enter` resumes editing the last selected block after `Esc` clears the selection.
+- Knopo warns you if it can’t read a page as UTF-8 and leaves the file untouched.
+
+**Fixes**
+
+- Saving a page preserves its Finder tags, creation date and permissions.
+- Renaming a page or tag updates queries without changing code or URLs. A failed rename restores the original files.
+- Edited blocks retain their nesting and blank lines after reopening.
+- Duplicate block IDs no longer crash Knopo.
+- Different Unicode spellings of accented names resolve to the same page.
+- Knopo rebuilds a damaged search index at launch.
+- Journal headings are no longer cut off on macOS 15.
+
 ## v0.10.1 (2026-12-09)
 
 Better undo and task cancellation.

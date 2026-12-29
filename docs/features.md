@@ -67,19 +67,19 @@ empty block if you clear a page's file or zoom into a block with no children.
 ### Editing and Markdown
 
 The focused block shows its raw Markdown source. Unfocused blocks show rendered
-content. Knopo supports:
+content. Knopo supports the following Markdown forms.
 
-- `**bold**`, `*italic*`, `~~strikethrough~~`, and `==highlight==`
-- inline code with backticks and fenced code blocks
-- headings (`#` through `######`), quotes (`> `), and horizontal rules (`---`)
-- `[label](https://example.com)` links and bare `http://` or `https://` URLs
+- `**bold**` or `__bold__`, `*italic*` or `_italic_`, `~~strikethrough~~`, and `==highlight==`
+- inline code with backticks and code blocks fenced with three or more backticks or tildes
+- headings (`#` through `######`), quotes (`> `), and horizontal rules (`---`, `***`, or `___`)
+- `[label](https://example.com)` links, bare HTTP and HTTPS URLs, and links such as `<https://example.com>` and `<name@example.com>`
 - images, including optional display sizes
-- `TODO`, `DONE`, and `CANCELLED` task markers at the start of a block
+- task markers (`TODO`, `DONE`, `CANCELLED`, `[ ]`, `[x]`, or `[X]`) at the start of a block
 - GitHub-style pipe tables (see [Tables](#tables) below)
 - inline `$math$`, currently displayed as styled source rather than typeset math
 
-Underscores do not create emphasis, so names such as `file_name.md` remain
-literal. Put a backslash before a Markdown trigger to escape it; for example,
+Underscores inside words stay literal, as in `file_name.md`.
+Put a backslash before a Markdown marker to escape it. For example,
 `\#not-a-tag` displays as `#not-a-tag` without creating a tag.
 
 Knopo preserves Setext headings, footnotes, and HTML as plain text.
@@ -243,8 +243,10 @@ breadcrumbs showing where each block sits in its outline. Edit a block here
 to update its source page.
 
 Expand **Unlinked References** to find plain-text mentions of the page name.
-The header stays visible even when there are no matches. Choose **Link** beside
-a result to wrap that mention in `[[...]]` in the source block.
+The header stays visible even when there are no matches. Results are grouped
+by source page. Click a mention to open its block, or `⌘`-click or `⇧`-click
+to open it in the right sidebar. Choose **Link** beside a result to wrap that
+mention in `[[...]]` in the source block.
 
 ## Tags
 
@@ -290,6 +292,10 @@ text. Press `⌘Enter` on a plain block to make it a `TODO`. To cancel an open t
 right-click its bullet and choose **Cancel Task**. A cancelled task has an × in its
 checkbox. Clicking the checkbox or pressing `⌘Enter` completes an open task or
 reopens a completed or cancelled one.
+
+You can also start a block with `[ ]` for an open task or `[x]` or `[X]` for a
+completed task. Clicking the checkbox or pressing `⌘Enter` switches between
+`[ ]` and `[x]`. **Cancel Task** replaces the marker with `CANCELLED`.
 
 A property is a `key:: value` line. In a block, put property lines after the
 block's content:
@@ -390,9 +396,10 @@ Deleting or undoing the block does not delete the imported asset file.
 
 ## Your files and external edits
 
-Pages are Markdown bullet lists; two-space indentation stores the outline tree.
-Knopo preserves untouched source byte-for-byte, including Markdown it does not
-interpret. Headings without a leading dash (`-`) are editable outline blocks.
+Pages are Markdown bullet lists. Knopo indents new outlines by two spaces per
+level and follows the existing indentation when you edit a list. It preserves
+untouched source unless the indentation needs to change to keep a block under
+its parent. Headings without a leading dash (`-`) are editable outline blocks.
 They keep their original source until edited, then save as `- # Heading`.
 
 Click a property above the outline to edit it. An empty editor shows the
@@ -413,6 +420,11 @@ the losing version is saved under `.knopo/conflicts/`.
 Knopo saves a couple of seconds after you stop typing and at least every ten
 seconds while you type. It saves immediately when you quit or switch apps.
 If your edits leave the page as it was at the last save, Knopo skips the write.
+If a save fails, Knopo alerts you, keeps your edits in memory, and retries.
+Quitting while changes are still unsaved discards them after you confirm.
+
+Knopo reads pages as UTF-8. If it can’t read a file, it shows a notice and
+leaves the file untouched.
 
 The SQLite index at `.knopo/cache.db` is rebuildable from **Graph Settings**. If
 you delete it manually, remove its `cache.db-wal` and `cache.db-shm` companions

@@ -33,7 +33,8 @@ no account and no lock-in. The app is just a fast index and editor over a folder
 - **Windows & tabs** - open several graphs at once, each in its own native window
   or tab (`⌘T` for a tab, **Open Graph…** to repoint one). The same graph open in
   two places stays in sync.
-- **TODO / DONE / CANCELLED** blocks and **slash commands** (`/link`, `/date`, `/embed`, …).
+- **Tasks** with Markdown checkboxes or `TODO`, `DONE`, and `CANCELLED` markers.
+- **Slash commands** (`/link`, `/date`, `/embed`, …).
 
 Some smaller things: favourites & recents, content zoom, adjustable text display, block background colors, and more.
 
@@ -90,11 +91,11 @@ A graph is a directory:
   pages/         # one Markdown file per page
   journals/      # one file per day
   assets/        # pasted/linked images and files
-  .knopo/        # rebuildable cache (SQLite index, config) - safe to delete
+  .knopo/        # search index and graph settings
 ```
 
-The Markdown files are the source of truth; `.knopo/` is derived and can be
-regenerated at any time.
+Knopo can rebuild the search index from your Markdown files. Back up
+`.knopo/config.json` with the graph to keep your favourites and layout.
 
 ## Build / test / run
 

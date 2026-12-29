@@ -78,6 +78,7 @@ particular block reference.
 ### Task state
 
 `TODO`, `DONE`, and `CANCELLED` match a task marker at the beginning of a block.
+`TODO` also matches `[ ]` and `DONE` also matches `[x]` or `[X]`.
 The structured `task` form matches any of the listed states.
 
 ```markdown
